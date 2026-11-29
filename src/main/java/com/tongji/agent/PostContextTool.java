@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.knowpost.mapper.KnowPostMapper;
 import com.tongji.knowpost.model.KnowPost;
 import org.springframework.ai.document.Document;
@@ -10,12 +11,25 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.regex.Pattern;
 
 @Component
-public class PostContextTool {
+public class PostContextTool implements AgentTool<PostContextTool.Arguments, PostContextTool.Observation> {
 
     private static final int MAX_CHUNKS = 3;
     private static final int MAX_CHUNK_LENGTH = 1000;
+    private static final Pattern POST_ID = Pattern.compile("[1-9][0-9]{0,18}");
+    private static final ToolDefinition DEFINITION = new ToolDefinition(
+            "search_post_context",
+            "回答、总结、核对或比较指定帖子正文前，先用此工具检索相关帖子。"
+                    + "每次只检索一篇已发布且公开帖子的已索引正文。"
+                    + "帖子不可用或无正文片段时应说明证据不足，不得编造正文。",
+            List.of(
+                    new ToolParameter("postId", "string",
+                            "用户提供的十进制正整数帖子 ID，必须用字符串表示且在 Long 范围内；不得猜测，缺少时请用户补充。",
+                            true),
+                    new ToolParameter("query", "string", "非空检索问题。", true)));
 
     private final KnowPostMapper knowPostMapper;
     private final VectorStore vectorStore;
@@ -25,15 +39,47 @@ public class PostContextTool {
         this.vectorStore = vectorStore;
     }
 
-    public Observation search(long postId, String query) {
-        KnowPost post = knowPostMapper.findById(postId);
-        if (post == null || !"published".equals(post.getStatus()) || !"public".equals(post.getVisible())) {
-            return new Observation("unavailable", List.of());
+    @Override
+    public ToolDefinition definition() {
+        return DEFINITION;
+    }
+
+    @Override
+    public Optional<Arguments> parseArguments(ObjectNode rawArgs) {
+        if (rawArgs == null || rawArgs.size() != 2 || !rawArgs.has("postId") || !rawArgs.has("query")) {
+            return Optional.empty();
         }
 
-        String id = Long.toString(postId);
+        var postIdNode = rawArgs.get("postId");
+        var queryNode = rawArgs.get("query");
+        if (!postIdNode.isTextual() || !queryNode.isTextual() || queryNode.textValue().isBlank()) {
+            return Optional.empty();
+        }
+        String postIdText = postIdNode.textValue();
+        if (!POST_ID.matcher(postIdText).matches()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(new Arguments(Long.parseLong(postIdText), queryNode.textValue()));
+        } catch (NumberFormatException exception) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public Optional<Observation> authorizationRejection(Arguments arguments, ToolInvocationContext context) {
+        KnowPost post = knowPostMapper.findById(arguments.postId());
+        if (post == null || !"published".equals(post.getStatus()) || !"public".equals(post.getVisible())) {
+            return Optional.of(new Observation(Long.toString(arguments.postId()), "unavailable", List.of()));
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public Observation execute(Arguments arguments) {
+        String id = Long.toString(arguments.postId());
         SearchRequest request = SearchRequest.builder()
-                .query(query)
+                .query(arguments.query())
                 .topK(MAX_CHUNKS)
                 .filterExpression(new FilterExpressionBuilder().eq("postId", id).build())
                 .build();
@@ -55,10 +101,16 @@ public class PostContextTool {
             }
         }
 
-        return new Observation(chunks.isEmpty() ? "no_context" : "ok", List.copyOf(chunks));
+        return new Observation(id, chunks.isEmpty() ? "no_context" : "ok", chunks);
     }
 
-    public record Observation(String status, List<Chunk> chunks) {
+    public record Arguments(long postId, String query) {
+    }
+
+    public record Observation(String postId, String status, List<Chunk> chunks) {
+        public Observation {
+            chunks = List.copyOf(chunks);
+        }
     }
 
     public record Chunk(String postId, String chunkId, String text) {

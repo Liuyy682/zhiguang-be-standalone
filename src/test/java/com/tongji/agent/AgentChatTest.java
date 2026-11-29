@@ -1,10 +1,14 @@
 package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tongji.auth.config.AuthProperties;
 import com.tongji.auth.config.SecurityConfig;
+import com.tongji.auth.token.JwtService;
 import com.tongji.knowpost.mapper.KnowPostMapper;
 import com.tongji.knowpost.model.KnowPost;
 import com.tongji.llm.LlmConfig;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -24,9 +28,12 @@ import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.ResponseCreator;
 import org.springframework.test.web.client.match.MockRestRequestMatchers;
@@ -36,6 +43,9 @@ import org.springframework.web.client.RestClient;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -55,9 +65,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(AgentController.class)
-@Import({AgentLoop.class, PostContextTool.class, LlmConfig.class, SecurityConfig.class})
+@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, LlmConfig.class,
+        SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
+    private static final long USER_ID = 971L;
 
     @Autowired
     private MockMvc mvc;
@@ -69,9 +81,20 @@ class AgentChatTest {
     @MockBean
     private JwtDecoder jwtDecoder;
     @MockBean
+    private JwtEncoder jwtEncoder;
+    @MockBean
+    private AuthProperties authProperties;
+    @MockBean
     private KnowPostMapper posts;
     @MockBean
     private VectorStore vectors;
+    @Autowired
+    private IdentityRequiredTool identityRequiredTool;
+
+    @BeforeEach
+    void resetTestTool() {
+        identityRequiredTool.reset();
+    }
 
     @Test
     void requiresLoginBeforeCallingModel() throws Exception {
@@ -105,7 +128,8 @@ class AgentChatTest {
         var deepSeekApi = DeepSeekApi.builder().apiKey("test-key").baseUrl("http://deepseek.test")
                 .completionsPath("/chat/completions").restClientBuilder(transport).build();
         var deepSeek = DeepSeekChatModel.builder().deepSeekApi(deepSeekApi).build();
-        var loop = new AgentLoop(new LlmConfig().chatClient(deepSeek), objectMapper, new PostContextTool(posts, vectors));
+        var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
+        var loop = new AgentLoop(new LlmConfig().chatClient(deepSeek), objectMapper, registry);
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));
 
@@ -120,8 +144,42 @@ class AgentChatTest {
                         .value(containsString("沿河向北")))
                 .andRespond(completion("{\"type\":\"final\",\"answer\":\"沿河向北\"}"));
 
-        assertThat(loop.run("帖子 123 的路线怎么走？")).isEqualTo(new AgentLoop.Result("completed", "沿河向北"));
+        assertThat(loop.run("帖子 123 的路线怎么走？", USER_ID))
+                .isEqualTo(new AgentLoop.Result("completed", "沿河向北"));
         server.verify();
+    }
+
+    @Test
+    void discoversAndInvokesTestOnlySpringToolWithAuthenticatedUserId() throws Exception {
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply(identityDecision("hello")), reply("{\"type\":\"final\",\"answer\":\"完成\"}"));
+
+        chat("执行身份检查")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer").value("完成"));
+
+        assertThat(identityRequiredTool.lastUserId()).isEqualTo(USER_ID);
+        assertThat(identityRequiredTool.authorizationCalls()).isEqualTo(1);
+        assertThat(identityRequiredTool.executionCalls()).isEqualTo(1);
+
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(2)).call(prompts.capture());
+        assertThat(messages(prompts.getAllValues().get(0))).contains("identity_echo", "phrase");
+        assertThat(messages(prompts.getAllValues().get(1))).contains("identity verified:hello");
+    }
+
+    @Test
+    void invalidFourthActionStillReturnsServerError() throws Exception {
+        when(model.call(any(Prompt.class))).thenReturn(reply(identityDecision("first")),
+                reply(identityDecision("second")), reply(identityDecision("third")),
+                reply("{\"type\":\"action\",\"tool\":\"unknown\",\"value\":\"fourth\"}"));
+
+        chat("执行四次身份检查")
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"));
+
+        assertThat(identityRequiredTool.authorizationCalls()).isEqualTo(3);
+        assertThat(identityRequiredTool.executionCalls()).isEqualTo(3);
     }
 
     @Test
@@ -196,7 +254,8 @@ class AgentChatTest {
             "invalid json",
             "{\"type\":\"final\",\"answer\":\"好\"} {\"type\":\"final\",\"answer\":\"嗯\"}",
             "{\"type\":\"action\",\"tool\":\"delete_post\",\"postId\":\"123\",\"query\":\"路线\"}",
-            "{\"type\":\"action\",\"tool\":\"search_post_context\",\"postId\":\"9223372036854775808\",\"query\":\"路线\"}"
+            "{\"type\":\"action\",\"tool\":\"search_post_context\",\"postId\":\"9223372036854775808\",\"query\":\"路线\"}",
+            "{\"type\":\"action\",\"tool\":\"search_post_context\",\"postId\":\"123\",\"query\":\"路线\",\"userId\":1}"
     })
     void invalidModelDecisionFailsBeforeRetrieval(String output) throws Exception {
         when(model.call(any(Prompt.class))).thenReturn(reply(output));
@@ -229,8 +288,15 @@ class AgentChatTest {
     }
 
     private ResultActions chat(String message) throws Exception {
-        return mvc.perform(post(CHAT_PATH).with(jwt()).contentType(APPLICATION_JSON)
+        return mvc.perform(post(CHAT_PATH).with(jwt().jwt(token -> token.claim("uid", USER_ID)))
+                .contentType(APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(Map.of("message", message))));
+    }
+
+    private static String identityDecision(String phrase) {
+        return """
+                {"type":"action","tool":"identity_echo","phrase":"%s"}
+                """.formatted(phrase);
     }
 
     private static ChatResponse search(String postId) {
@@ -256,6 +322,75 @@ class AgentChatTest {
 
     private static Document chunk(String postId, String chunkId, String text) {
         return new Document(text, Map.of("postId", postId, "chunkId", chunkId));
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class TestToolsConfiguration {
+        @Bean
+        IdentityRequiredTool identityRequiredTool() {
+            return new IdentityRequiredTool();
+        }
+    }
+
+    static final class IdentityRequiredTool implements AgentTool<IdentityArguments, IdentityResult> {
+        private static final long REQUIRED_USER_ID = USER_ID;
+        private final AtomicInteger authorizationCalls = new AtomicInteger();
+        private final AtomicInteger executionCalls = new AtomicInteger();
+        private final AtomicLong lastUserId = new AtomicLong();
+
+        @Override
+        public ToolDefinition definition() {
+            return new ToolDefinition("identity_echo", "Checks the authenticated user and echoes a phrase.",
+                    List.of(new ToolParameter("phrase", "string", "Phrase to echo.", true)));
+        }
+
+        @Override
+        public Optional<IdentityArguments> parseArguments(ObjectNode rawArgs) {
+            if (rawArgs.size() != 1 || !rawArgs.path("phrase").isTextual()) {
+                return Optional.empty();
+            }
+            return Optional.of(new IdentityArguments(rawArgs.path("phrase").textValue()));
+        }
+
+        @Override
+        public Optional<IdentityResult> authorizationRejection(IdentityArguments args,
+                                                                 ToolInvocationContext context) {
+            authorizationCalls.incrementAndGet();
+            lastUserId.set(context.userId());
+            return context.userId() == REQUIRED_USER_ID
+                    ? Optional.empty()
+                    : Optional.of(new IdentityResult("identity rejected"));
+        }
+
+        @Override
+        public IdentityResult execute(IdentityArguments args) {
+            executionCalls.incrementAndGet();
+            return new IdentityResult("identity verified:" + args.phrase());
+        }
+
+        int authorizationCalls() {
+            return authorizationCalls.get();
+        }
+
+        int executionCalls() {
+            return executionCalls.get();
+        }
+
+        long lastUserId() {
+            return lastUserId.get();
+        }
+
+        void reset() {
+            authorizationCalls.set(0);
+            executionCalls.set(0);
+            lastUserId.set(0L);
+        }
+    }
+
+    private record IdentityArguments(String phrase) {
+    }
+
+    private record IdentityResult(String result) {
     }
 
     private static String messages(Prompt prompt) {

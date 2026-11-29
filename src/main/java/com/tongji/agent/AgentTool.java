@@ -1,0 +1,18 @@
+package com.tongji.agent;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.util.Optional;
+
+public interface AgentTool<A, R extends Record> {
+
+    ToolDefinition definition();
+
+    /** 参数不符合工具定义时返回空值。 */
+    Optional<A> parseArguments(ObjectNode rawArgs);
+
+    /** 允许执行时返回空值，拒绝执行时返回可提供给模型的结果。 */
+    Optional<R> authorizationRejection(A arguments, ToolInvocationContext context);
+
+    R execute(A arguments);
+}
