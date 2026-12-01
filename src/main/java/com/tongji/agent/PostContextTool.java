@@ -27,7 +27,7 @@ public class PostContextTool implements AgentTool<PostContextTool.Arguments, Pos
                     + "帖子不可用或无正文片段时应说明证据不足，不得编造正文。",
             List.of(
                     new ToolParameter("postId", "string",
-                            "用户提供的十进制正整数帖子 ID，必须用字符串表示且在 Long 范围内；不得猜测，缺少时请用户补充。",
+                            "用户提供或 search_posts 返回的十进制正整数帖子 ID，必须用字符串表示且在 Long 范围内；ID 未知时先尝试站内关键词搜索，不得猜测。",
                             true),
                     new ToolParameter("query", "string", "非空检索问题。", true)));
 

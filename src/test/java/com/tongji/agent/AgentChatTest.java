@@ -5,9 +5,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.auth.config.AuthProperties;
 import com.tongji.auth.config.SecurityConfig;
 import com.tongji.auth.token.JwtService;
+import com.tongji.knowpost.api.dto.FeedItemResponse;
 import com.tongji.knowpost.mapper.KnowPostMapper;
 import com.tongji.knowpost.model.KnowPost;
 import com.tongji.llm.LlmConfig;
+import com.tongji.search.api.dto.SearchResponse;
+import com.tongji.search.service.SearchService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -65,7 +68,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(AgentController.class)
-@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, LlmConfig.class,
+@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, SearchPostsTool.class, LlmConfig.class,
         SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
@@ -86,6 +89,8 @@ class AgentChatTest {
     private AuthProperties authProperties;
     @MockBean
     private KnowPostMapper posts;
+    @MockBean
+    private SearchService searchService;
     @MockBean
     private VectorStore vectors;
     @Autowired
@@ -147,6 +152,49 @@ class AgentChatTest {
         assertThat(loop.run("帖子 123 的路线怎么走？", USER_ID))
                 .isEqualTo(new AgentLoop.Result("completed", "沿河向北"));
         server.verify();
+    }
+
+    @Test
+    void searchesByTopicThenUsesTheReturnedPostIdToLoadPublicContext() throws Exception {
+        when(searchService.search("东京咖啡馆", 5, null, null, null)).thenReturn(new SearchResponse(
+                List.of(new FeedItemResponse("314", "上野咖啡馆", "东京上野站附近", null,
+                        List.of("东京", "咖啡"), null, null, null, null, null, null, null, null)), null, false));
+        when(posts.findById(314L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
+        when(vectors.similaritySearch(any(SearchRequest.class)))
+                .thenReturn(List.of(chunk("314", "314#0", "店铺位于上野站东口，步行约三分钟。")));
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("""
+                        {"type":"action","tool":"search_posts","query":"东京咖啡馆"}
+                        """),
+                reply("""
+                        {"type":"action","tool":"search_post_context","postId":"314","query":"店铺位置"}
+                        """),
+                reply("{\"type\":\"final\",\"answer\":\"正文片段显示，店铺位于上野站东口。\"}"));
+
+        chat("东京咖啡馆")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer").value("正文片段显示，店铺位于上野站东口。"));
+
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(3)).call(prompts.capture());
+        String firstPrompt = messages(prompts.getAllValues().get(0));
+        assertThat(firstPrompt).contains("search_posts", "query", "结果为空只表示本次没有取得可用结果")
+                .contains("用户提供或 search_posts 返回的十进制正整数帖子 ID")
+                .contains("ID 未知时先尝试站内关键词搜索，不得猜测");
+
+        String promptAfterSearch = messages(prompts.getAllValues().get(1));
+        assertThat(promptAfterSearch).contains("\"tool\":\"search_posts\"", "\"postId\":\"314\"",
+                "上野咖啡馆", "东京上野站附近", "咖啡");
+        String promptAfterContext = messages(prompts.getAllValues().get(2));
+        assertThat(promptAfterContext).contains("\"tool\":\"search_post_context\"", "314#0",
+                "店铺位于上野站东口，步行约三分钟。");
+
+        verify(searchService).search("东京咖啡馆", 5, null, null, null);
+        verify(posts, times(2)).findById(314L);
+        var vectorSearches = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(vectors).similaritySearch(vectorSearches.capture());
+        var filters = new FilterExpressionBuilder();
+        assertThat(vectorSearches.getValue().getFilterExpression()).isEqualTo(filters.eq("postId", "314").build());
     }
 
     @Test
