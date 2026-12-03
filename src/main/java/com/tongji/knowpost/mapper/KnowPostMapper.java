@@ -30,6 +30,11 @@ public interface KnowPostMapper {
                                                                               @Param("limit") int limit,
                                                                               @Param("offset") int offset);
 
+    // Agent 查询当前用户的已发布知文；不按可见性过滤，并按需匹配标题或标签。
+    List<KnowPost> listMyPublishedForAgent(@Param("creatorId") long creatorId,
+                                           @Param("keywordPattern") String keywordPattern,
+                                           @Param("limit") int limit);
+
     // 设置置顶
     int updateTop(@Param("id") Long id, @Param("creatorId") Long creatorId, @Param("isTop") Boolean isTop);
 

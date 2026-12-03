@@ -132,6 +132,23 @@
         LIMIT #{limit} OFFSET #{offset}
     </select>
 
+    <!-- Agent 查询当前用户已发布知文，包含非公开内容，并按需匹配标题或标签。 -->
+    <select id="listMyPublishedForAgent" resultMap="KnowPostResultMap">
+        SELECT id, title, tags, publish_time, visible
+        FROM know_posts
+        WHERE creator_id = #{creatorId}
+          AND status = 'published'
+        <if test="keywordPattern != null and keywordPattern != ''">
+            AND (
+                title LIKE #{keywordPattern} ESCAPE '!'
+                OR JSON_SEARCH(tags, 'one', CONVERT(#{keywordPattern} USING utf8mb4) COLLATE utf8mb4_unicode_ci,
+                               '!', '$[*]') IS NOT NULL
+            )
+        </if>
+        ORDER BY publish_time DESC, id DESC
+        LIMIT #{limit}
+    </select>
+
     <!-- 详情查询（含作者信息） -->
     <select id="findDetailById" parameterType="long" resultType="com.tongji.knowpost.model.KnowPostDetailRow">
         SELECT

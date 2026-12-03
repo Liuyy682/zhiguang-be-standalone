@@ -27,7 +27,7 @@ public class PostContextTool implements AgentTool<PostContextTool.Arguments, Pos
                     + "帖子不可用或无正文片段时应说明证据不足，不得编造正文。",
             List.of(
                     new ToolParameter("postId", "string",
-                            "用户提供或 search_posts 返回的十进制正整数帖子 ID，必须用字符串表示且在 Long 范围内；ID 未知时先尝试站内关键词搜索，不得猜测。",
+                            "用户提供或 list_my_posts、search_posts 返回的十进制正整数帖子 ID，必须用字符串表示且在 Long 范围内；ID 未知时查询本人作品先用 list_my_posts，站内公开检索先用 search_posts，不得猜测。正文仍仅限已发布的公开帖子。",
                             true),
                     new ToolParameter("query", "string", "非空检索问题。", true)));
 
@@ -76,7 +76,7 @@ public class PostContextTool implements AgentTool<PostContextTool.Arguments, Pos
     }
 
     @Override
-    public Observation execute(Arguments arguments) {
+    public Observation execute(Arguments arguments, ToolInvocationContext context) {
         String id = Long.toString(arguments.postId());
         SearchRequest request = SearchRequest.builder()
                 .query(arguments.query())

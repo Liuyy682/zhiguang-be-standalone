@@ -14,5 +14,5 @@ public interface AgentTool<A, R extends Record> {
     /** 允许执行时返回空值，拒绝执行时返回可提供给模型的结果。 */
     Optional<R> authorizationRejection(A arguments, ToolInvocationContext context);
 
-    R execute(A arguments);
+    R execute(A arguments, ToolInvocationContext context);
 }

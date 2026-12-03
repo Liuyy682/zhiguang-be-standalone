@@ -44,6 +44,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.web.client.RestClient;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -68,7 +69,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(AgentController.class)
-@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, SearchPostsTool.class, LlmConfig.class,
+@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, SearchPostsTool.class, ListMyPostsTool.class, LlmConfig.class,
         SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
@@ -179,8 +180,8 @@ class AgentChatTest {
         verify(model, times(3)).call(prompts.capture());
         String firstPrompt = messages(prompts.getAllValues().get(0));
         assertThat(firstPrompt).contains("search_posts", "query", "结果为空只表示本次没有取得可用结果")
-                .contains("用户提供或 search_posts 返回的十进制正整数帖子 ID")
-                .contains("ID 未知时先尝试站内关键词搜索，不得猜测");
+                .contains("list_my_posts、search_posts 返回的十进制正整数帖子 ID")
+                .contains("查询本人作品先用 list_my_posts，站内公开检索先用 search_posts");
 
         String promptAfterSearch = messages(prompts.getAllValues().get(1));
         assertThat(promptAfterSearch).contains("\"tool\":\"search_posts\"", "\"postId\":\"314\"",
@@ -195,6 +196,60 @@ class AgentChatTest {
         verify(vectors).similaritySearch(vectorSearches.capture());
         var filters = new FilterExpressionBuilder();
         assertThat(vectorSearches.getValue().getFilterExpression()).isEqualTo(filters.eq("postId", "314").build());
+    }
+
+    @Test
+    void listsOwnMatchingPostsAndReturnsOnlyRequestedItemsToModel() throws Exception {
+        when(posts.listMyPublishedForAgent(USER_ID, "%露营%", 2)).thenReturn(List.of(
+                KnowPost.builder().id(9_007_199_254_740_993L).title("河边过夜").tags("[\"周末露营\"]")
+                        .publishTime(Instant.parse("2026-11-20T04:00:00Z")).visible("private").build(),
+                KnowPost.builder().id(398L).title("露营清单").build()));
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("""
+                        {"type":"action","tool":"list_my_posts","keyword":" 露营 ","limit":1}
+                        """),
+                reply("{\"type\":\"final\",\"answer\":\"最近一篇是河边过夜。\"}"));
+
+        chat("找我最近发的露营帖，给我一篇")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer").value("最近一篇是河边过夜。"));
+
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(2)).call(prompts.capture());
+        assertThat(messages(prompts.getAllValues().get(0))).contains("list_my_posts", "keyword", "limit");
+        assertThat(messages(prompts.getAllValues().get(1))).contains("\"tool\":\"list_my_posts\"",
+                "\"postId\":\"9007199254740993\"", "河边过夜", "周末露营", "2026-11-20T04:00:00Z",
+                "\"visibility\":\"private\"", "\"hasMore\":true").doesNotContain("露营清单");
+    }
+
+    @Test
+    void listsRecentPostsWithDefaultLimitAndReportsEmptyResult() throws Exception {
+        when(posts.listMyPublishedForAgent(USER_ID, null, 11)).thenReturn(List.of());
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("{\"type\":\"action\",\"tool\":\"list_my_posts\"}"),
+                reply("{\"type\":\"final\",\"answer\":\"没有查到已发布的作品。\"}"));
+
+        chat("我最近发了什么")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer").value("没有查到已发布的作品。"));
+
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(2)).call(prompts.capture());
+        assertThat(messages(prompts.getAllValues().get(1))).contains("\"items\":[]", "\"hasMore\":false");
+        verify(posts).listMyPublishedForAgent(USER_ID, null, 11);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"\"userId\":1", "\"limit\":0", "\"limit\":21", "\"limit\":1.5",
+            "\"limit\":\"10\"", "\"keyword\":\"   \"", "\"keyword\":null"})
+    void rejectsInvalidOwnPostFiltersBeforeQuerying(String fields) throws Exception {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"type":"action","tool":"list_my_posts",%s}
+                """.formatted(fields)));
+
+        chat("我最近发了什么").andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"));
+        verifyNoInteractions(posts);
     }
 
     @Test
@@ -411,7 +466,7 @@ class AgentChatTest {
         }
 
         @Override
-        public IdentityResult execute(IdentityArguments args) {
+        public IdentityResult execute(IdentityArguments args, ToolInvocationContext context) {
             executionCalls.incrementAndGet();
             return new IdentityResult("identity verified:" + args.phrase());
         }

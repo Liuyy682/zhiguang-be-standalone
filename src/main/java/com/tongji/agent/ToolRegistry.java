@@ -61,7 +61,7 @@ public class ToolRegistry {
 
         Optional<R> rejection = Objects.requireNonNull(
                 tool.authorizationRejection(arguments, context), "Agent 工具授权结果不能为空");
-        R observation = rejection.isPresent() ? rejection.get() : tool.execute(arguments);
+        R observation = rejection.isPresent() ? rejection.get() : tool.execute(arguments, context);
 
         JsonNode result = objectMapper.valueToTree(observation);
         if (!(result instanceof ObjectNode payload)) {

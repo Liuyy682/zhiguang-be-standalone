@@ -20,7 +20,7 @@ public class SearchPostsTool implements AgentTool<SearchPostsTool.Arguments, Sea
     private static final Pattern POST_ID = Pattern.compile("[1-9][0-9]{0,18}");
     private static final ToolDefinition DEFINITION = new ToolDefinition(
             "search_posts",
-            "需要按主题或关键词查找知光帖子且尚无帖子 ID 时，先用此工具。"
+            "需要按主题或关键词查找知光站内公开帖子且尚无帖子 ID 时，先用此工具。"
                     + "最多返回搜索结果首批 5 条且当前仍公开、已发布的帖子。"
                     + "结果为空只表示本次没有取得可用结果，禁止据此断言站内没有匹配帖子。",
             List.of(new ToolParameter("query", "string", "去掉首尾空白后非空的搜索关键词或短语。", true)));
@@ -61,7 +61,7 @@ public class SearchPostsTool implements AgentTool<SearchPostsTool.Arguments, Sea
     }
 
     @Override
-    public Observation execute(Arguments arguments) {
+    public Observation execute(Arguments arguments, ToolInvocationContext context) {
         SearchResponse response = searchService.search(arguments.query(), RESULT_LIMIT, null, null, null);
         List<Item> availableItems = new ArrayList<>();
         for (FeedItemResponse candidate : response.items()) {

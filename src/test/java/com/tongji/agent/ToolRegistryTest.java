@@ -123,7 +123,7 @@ class ToolRegistryTest {
         }
 
         @Override
-        public Observation execute(Arguments args) {
+        public Observation execute(Arguments args, ToolInvocationContext context) {
             executionCalls.incrementAndGet();
             lastArguments = args;
             return new Observation("accepted", args.value());
