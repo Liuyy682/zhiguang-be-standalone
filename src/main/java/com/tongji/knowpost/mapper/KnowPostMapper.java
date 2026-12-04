@@ -52,4 +52,8 @@ public interface KnowPostMapper {
 
     // 列出我的已发布知文ID列表
     List<Long> listMyPublishedIds(@Param("creatorId") long creatorId);
+
+    // Agent 按给定 ID 批量查询当前用户已发布知文，不按可见性过滤。
+    List<Long> listMyPublishedIdsForAgent(@Param("creatorId") long creatorId,
+                                          @Param("postIds") List<Long> postIds);
 }

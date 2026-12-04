@@ -34,6 +34,11 @@ public interface CounterService {
     Map<String, Map<String, Long>> getCountsBatch(String entityType, List<String> entityIds, List<String> metrics);
 
     /**
+     * 批量读取已有的计数快照；缺失或结构异常的快照不返回对应实体。
+     */
+    Map<String, Map<String, Long>> getAvailableCountsBatch(String entityType, List<String> entityIds, List<String> metrics);
+
+    /**
      * 判断是否点赞/收藏（位图）。
      */
     boolean isLiked(String entityType, String entityId, long userId);

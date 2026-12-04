@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.auth.config.AuthProperties;
 import com.tongji.auth.config.SecurityConfig;
 import com.tongji.auth.token.JwtService;
+import com.tongji.counter.service.CounterService;
 import com.tongji.knowpost.api.dto.FeedItemResponse;
 import com.tongji.knowpost.mapper.KnowPostMapper;
 import com.tongji.knowpost.model.KnowPost;
@@ -15,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -50,6 +52,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -69,8 +72,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(AgentController.class)
-@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, SearchPostsTool.class, ListMyPostsTool.class, LlmConfig.class,
-        SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
+@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, SearchPostsTool.class, ListMyPostsTool.class,
+        GetPostMetricsTool.class, LlmConfig.class, SecurityConfig.class, JwtService.class,
+        AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
     private static final long USER_ID = 971L;
@@ -90,6 +94,8 @@ class AgentChatTest {
     private AuthProperties authProperties;
     @MockBean
     private KnowPostMapper posts;
+    @MockBean
+    private CounterService counters;
     @MockBean
     private SearchService searchService;
     @MockBean
@@ -250,6 +256,88 @@ class AgentChatTest {
         chat("我最近发了什么").andExpect(status().isInternalServerError())
                 .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"));
         verifyNoInteractions(posts);
+    }
+
+    @Test
+    void comparesOwnPostsUsingOnlyAvailableMetricSnapshots() throws Exception {
+        long privatePostId = 9_007_199_254_740_993L;
+        when(posts.listMyPublishedForAgent(USER_ID, "%露营%", 11)).thenReturn(List.of(
+                KnowPost.builder().id(privatePostId).title("河边过夜").visible("private").build(),
+                KnowPost.builder().id(398L).title("营地清单").visible("public").build(),
+                KnowPost.builder().id(417L).title("露营早餐").visible("public").build()));
+        when(posts.listMyPublishedIdsForAgent(USER_ID, List.of(privatePostId, 398L, 417L, 701L, 702L, 703L, 704L)))
+                .thenReturn(List.of(417L, 398L, privatePostId));
+        when(counters.getAvailableCountsBatch("knowpost", List.of("9007199254740993", "398", "417"), List.of("like", "fav")))
+                .thenReturn(Map.of("9007199254740993", Map.of("like", 19L, "fav", 8L),
+                        "398", Map.of("like", 0L, "fav", 0L)));
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("""
+                        {"type":"action","tool":"list_my_posts","keyword":"露营"}
+                        """),
+                reply("""
+                        {"type":"action","tool":"get_post_metrics",
+                         "postIds":["9007199254740993","398","417","701","702","703","704","398"]}
+                        """),
+                reply("""
+                        {"type":"final","answer":"已取得计数的两篇露营帖中，河边过夜收藏最多，共 8 次。"}
+                        """));
+
+        chat("比较我最近的露营帖和帖子 701、702、703、704，哪篇收藏最多？")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("completed"))
+                .andExpect(jsonPath("$.answer").value("已取得计数的两篇露营帖中，河边过夜收藏最多，共 8 次。"));
+
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(3)).call(prompts.capture());
+        assertThat(messages(prompts.getAllValues().getFirst())).contains("get_post_metrics", "postIds");
+        assertThat(messages(prompts.getAllValues().get(1))).contains("list_my_posts", "9007199254740993", "河边过夜");
+        String observation = prompts.getValue().getInstructions().getLast().getText();
+        assertThat(objectMapper.readTree(observation.substring(observation.indexOf('\n') + 1)))
+                .isEqualTo(objectMapper.readTree("""
+                        {"tool":"get_post_metrics","items":[
+                          {"postId":"9007199254740993","status":"ok","likeCount":19,"favoriteCount":8},
+                          {"postId":"398","status":"ok","likeCount":0,"favoriteCount":0},
+                          {"postId":"417","status":"metrics_unavailable","likeCount":null,"favoriteCount":null},
+                          {"postId":"701","status":"unavailable","likeCount":null,"favoriteCount":null},
+                          {"postId":"702","status":"unavailable","likeCount":null,"favoriteCount":null},
+                          {"postId":"703","status":"unavailable","likeCount":null,"favoriteCount":null},
+                          {"postId":"704","status":"unavailable","likeCount":null,"favoriteCount":null}
+                        ]}
+                        """));
+        verify(counters).getAvailableCountsBatch(
+                "knowpost", List.of("9007199254740993", "398", "417"), List.of("like", "fav"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidMetricsArguments")
+    void rejectsInvalidMetricsArgumentsBeforeQuerying(String fields) throws Exception {
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"type":"action","tool":"get_post_metrics"%s}
+                """.formatted(fields)));
+
+        chat("查询帖子指标").andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"));
+        verifyNoInteractions(posts, counters);
+    }
+
+    private static Stream<String> invalidMetricsArguments() {
+        return Stream.of("", ",\"postIds\":[]", ",\"postIds\":[1]", ",\"postIds\":[\"0\"]",
+                ",\"postIds\":[\"9223372036854775808\"]", ",\"postIds\":[\"1\"],\"userId\":1",
+                ",\"postIds\":[" + "\"1\",".repeat(20) + "\"1\"]");
+    }
+
+    @Test
+    void skipsCountersWhenNoRequestedPostIsOwnedAndPublished() throws Exception {
+        when(posts.listMyPublishedIdsForAgent(USER_ID, List.of(701L))).thenReturn(List.of());
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("""
+                        {"type":"action","tool":"get_post_metrics","postIds":["701"]}
+                        """),
+                reply("{\"type\":\"final\",\"answer\":\"该帖子不可查询。\"}"));
+
+        chat("查询帖子 701 的指标").andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer").value("该帖子不可查询。"));
+        verifyNoInteractions(counters);
     }
 
     @Test

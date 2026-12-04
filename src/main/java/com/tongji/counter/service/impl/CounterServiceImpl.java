@@ -10,6 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.serializer.RedisSerializer;
 import org.springframework.stereotype.Service;
 import org.springframework.context.ApplicationEventPublisher;
 import org.redisson.api.RedissonClient;
@@ -236,6 +237,19 @@ public class CounterServiceImpl implements CounterService {
      */
     @Override
     public Map<String, Map<String, Long>> getCountsBatch(String entityType, List<String> entityIds, List<String> metrics) {
+        return getCountsBatch(entityType, entityIds, metrics, true);
+    }
+
+    /**
+     * 批量读取已有计数快照；缺失或结构异常的实体不会出现在结果中。
+     */
+    @Override
+    public Map<String, Map<String, Long>> getAvailableCountsBatch(String entityType, List<String> entityIds, List<String> metrics) {
+        return getCountsBatch(entityType, entityIds, metrics, false);
+    }
+
+    private Map<String, Map<String, Long>> getCountsBatch(
+            String entityType, List<String> entityIds, List<String> metrics, boolean includeInvalid) {
         Map<String, Map<String, Long>> out = new LinkedHashMap<>();
         if (entityIds == null || entityIds.isEmpty() || metrics == null || metrics.isEmpty()) {
             return out;
@@ -252,7 +266,7 @@ public class CounterServiceImpl implements CounterService {
                 connection.stringCommands().get(k.getBytes(StandardCharsets.UTF_8));
             }
             return null;
-        });
+        }, RedisSerializer.byteArray());
 
         int expectedLen = CounterSchema.SCHEMA_LEN * CounterSchema.FIELD_SIZE;
         for (int i = 0; i < entityIds.size(); i++) {
@@ -269,12 +283,13 @@ public class CounterServiceImpl implements CounterService {
                     long val = readInt32BE(raw, off);
                     m.put(name, val);
                 }
-            } else {
+                out.put(eid, m);
+            } else if (includeInvalid) {
                 for (String name : metrics) {
                     m.put(name, 0L); // 缺失或异常结构时补零，避免接口失败与重建风暴
                 }
+                out.put(eid, m);
             }
-            out.put(eid, m);
         }
         return out;
     }
