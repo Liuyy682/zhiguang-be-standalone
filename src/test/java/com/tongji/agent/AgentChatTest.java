@@ -6,6 +6,7 @@ import com.tongji.agent.tool.AgentTool;
 import com.tongji.agent.tool.GetPostMetricsTool;
 import com.tongji.agent.tool.ListMyPostsTool;
 import com.tongji.agent.tool.PostContextTool;
+import com.tongji.agent.tool.PostImagesTool;
 import com.tongji.agent.tool.SearchPostsTool;
 import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolInvocationContext;
@@ -21,6 +22,7 @@ import com.tongji.knowpost.model.KnowPost;
 import com.tongji.llm.LlmConfig;
 import com.tongji.search.api.dto.SearchResponse;
 import com.tongji.search.service.SearchService;
+import com.tongji.storage.config.OssProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -61,10 +63,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
@@ -75,17 +79,20 @@ import static org.mockito.Mockito.when;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withBadRequest;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest(AgentController.class)
-@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, SearchPostsTool.class, ListMyPostsTool.class,
-        GetPostMetricsTool.class, LlmConfig.class, SecurityConfig.class, JwtService.class,
+@WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
+@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, PostImagesTool.class, SearchPostsTool.class,
+        ListMyPostsTool.class, GetPostMetricsTool.class, LlmConfig.class, SecurityConfig.class, JwtService.class,
         AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
+    private static final String DEEPSEEK_COMPLETIONS = "http://deepseek.test/chat/completions";
+    private static final String POST_IMAGE_PREFIX = "https://images.zhiguang.test/posts/123/images/";
     private static final long USER_ID = 971L;
 
     @Autowired
@@ -111,10 +118,13 @@ class AgentChatTest {
     private VectorStore vectors;
     @Autowired
     private IdentityRequiredTool identityRequiredTool;
+    @Autowired
+    private VisionTransport visionTransport;
 
     @BeforeEach
-    void resetTestTool() {
+    void resetTestFixtures() {
         identityRequiredTool.reset();
+        visionTransport.server().reset();
     }
 
     @Test
@@ -150,7 +160,7 @@ class AgentChatTest {
                 .completionsPath("/chat/completions").restClientBuilder(transport).build();
         var deepSeek = DeepSeekChatModel.builder().deepSeekApi(deepSeekApi).build();
         var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
-        var loop = new AgentLoop(new LlmConfig().chatClient(deepSeek), objectMapper, registry);
+        var loop = new AgentLoop(new LlmConfig().chatClient(deepSeek), objectMapper, registry, visionTransport.client());
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));
 
@@ -168,6 +178,77 @@ class AgentChatTest {
         assertThat(loop.run("帖子 123 的路线怎么走？", USER_ID))
                 .isEqualTo(new AgentLoop.Result("completed", "沿河向北"));
         server.verify();
+    }
+
+    @Test
+    void sendsTheRequestedImageAndPostTextToThePrimaryModel() throws Exception {
+        stubPublicPostWithImages(3);
+        when(vectors.similaritySearch(any(SearchRequest.class)))
+                .thenReturn(List.of(chunk("123", "123#0", "正文里提到西门。")));
+        when(model.call(any(Prompt.class))).thenReturn(search("123"), reply("""
+                {"type":"action","tool":"get_post_images","postId":"123","imageIndexes":[2]}
+                """));
+        visionTransport.server().expect(requestTo(DEEPSEEK_COMPLETIONS))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.model").value("deepseek-flash"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content").value(containsString("正文里提到西门")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].role").value("user"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content", hasSize(3)))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[1].text").value("第 2 张图"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[2].type").value("image_url"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[2].image_url.url")
+                        .value(POST_IMAGE_PREFIX + "2.jpg"))
+                .andRespond(completion("{\"type\":\"final\",\"answer\":\"第 2 张图显示西门。\"}"));
+
+        chat("帖子 123 的第 2 张图和正文说的是同一个地方吗？")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer").value("第 2 张图显示西门。"));
+        visionTransport.server().verify();
+    }
+
+    @Test
+    void sendsAllTwentyImagesInOrderInOneRequestWhenNoIndexesAreSpecified() throws Exception {
+        stubPublicPostWithImages(20);
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"type":"action","tool":"get_post_images","postId":"123"}
+                """));
+        var expectation = visionTransport.server().expect(requestTo(DEEPSEEK_COMPLETIONS))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content", hasSize(41)));
+        for (int index = 1; index <= 20; index++) {
+            expectation.andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content[%s].text", index * 2 - 1)
+                            .value("第 " + index + " 张图"))
+                    .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content[%s].image_url.url", index * 2)
+                            .value(POST_IMAGE_PREFIX + index + ".jpg"));
+        }
+        expectation.andRespond(completion("{\"type\":\"final\",\"answer\":\"这篇帖子有 20 张图。\"}"));
+
+        chat("看看帖子 123 的全部图片")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer").value("这篇帖子有 20 张图。"));
+        visionTransport.server().verify();
+    }
+
+    @Test
+    void explainsWhenTheImageRequestFails() throws Exception {
+        stubPublicPostWithImages(2);
+        when(model.call(any(Prompt.class))).thenReturn(reply("""
+                {"type":"action","tool":"get_post_images","postId":"123"}
+                """));
+        visionTransport.server().expect(requestTo(DEEPSEEK_COMPLETIONS))
+                .andRespond(withBadRequest().contentType(APPLICATION_JSON)
+                        .body("{\"error\":{\"message\":\"Image download failed\"}}"));
+
+        chat("看看帖子 123 的全部图片")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer", containsString("无法确认图片内容")))
+                .andExpect(jsonPath("$.answer", containsString("指定图号")));
+        visionTransport.server().verify();
+    }
+
+    private void stubPublicPostWithImages(int count) throws Exception {
+        List<String> urls = IntStream.rangeClosed(1, count)
+                .mapToObj(index -> POST_IMAGE_PREFIX + index + ".jpg").toList();
+        when(posts.findById(123L)).thenReturn(KnowPost.builder().id(123L).status("published").visible("public")
+                .imgUrls(objectMapper.writeValueAsString(urls)).build());
     }
 
     @Test
@@ -530,6 +611,28 @@ class AgentChatTest {
         IdentityRequiredTool identityRequiredTool() {
             return new IdentityRequiredTool();
         }
+
+        @Bean
+        OssProperties ossProperties() {
+            return new OssProperties();
+        }
+
+        @Bean
+        VisionTransport visionTransport() {
+            var transport = RestClient.builder();
+            var server = MockRestServiceServer.bindTo(transport).build();
+            var api = DeepSeekApi.builder().apiKey("test-key").baseUrl("http://deepseek.test")
+                    .completionsPath("/chat/completions").restClientBuilder(transport).build();
+            return new VisionTransport(server, new AgentVisionClient(api));
+        }
+
+        @Bean
+        AgentVisionClient agentVisionClient(VisionTransport transport) {
+            return transport.client();
+        }
+    }
+
+    record VisionTransport(MockRestServiceServer server, AgentVisionClient client) {
     }
 
     static final class IdentityRequiredTool implements AgentTool<IdentityArguments, IdentityResult> {

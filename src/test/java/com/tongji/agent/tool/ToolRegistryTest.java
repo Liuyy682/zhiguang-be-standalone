@@ -43,9 +43,10 @@ class ToolRegistryTest {
         var tool = new CountingTool(true);
         var registry = new ToolRegistry(List.of(tool), objectMapper);
 
-        ObjectNode observation = registry.invoke("counting", arguments("sample"),
+        ToolRegistry.Observation result = registry.invoke("counting", arguments("sample"),
                         new ToolInvocationContext(31L, true))
                 .orElseThrow();
+        ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
         assertThat(observation.path("status").asText()).isEqualTo("denied");
@@ -75,9 +76,10 @@ class ToolRegistryTest {
 
         assertThat(registry.definitions()).containsExactly(tool.definition());
 
-        ObjectNode observation = registry.invoke("counting", arguments("typed value"),
+        ToolRegistry.Observation result = registry.invoke("counting", arguments("typed value"),
                         new ToolInvocationContext(31L, true))
                 .orElseThrow();
+        ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
         assertThat(observation.path("status").asText()).isEqualTo("accepted");

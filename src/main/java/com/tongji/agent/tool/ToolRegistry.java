@@ -41,7 +41,7 @@ public class ToolRegistry {
     }
 
     /** 执行次数已用完且调用参数有效时返回空值。 */
-    public Optional<ObjectNode> invoke(String toolName, ObjectNode rawArgs, ToolInvocationContext context) {
+    public Optional<Observation> invoke(String toolName, ObjectNode rawArgs, ToolInvocationContext context) {
         AgentTool<?, ?> tool = toolsByName.get(toolName);
         if (tool == null) {
             throw invalidDecision();
@@ -49,7 +49,7 @@ public class ToolRegistry {
         return invokeRegistered(toolName, tool, rawArgs, context);
     }
 
-    private <A, R extends Record> Optional<ObjectNode> invokeRegistered(
+    private <A, R extends Record> Optional<Observation> invokeRegistered(
             String toolName,
             AgentTool<A, R> tool,
             ObjectNode rawArgs,
@@ -68,10 +68,15 @@ public class ToolRegistry {
             throw new IllegalStateException("Agent 工具必须返回对象观察结果");
         }
         payload.put("tool", toolName);
-        return Optional.of(payload);
+        List<PostImagesTool.Image> images = observation instanceof PostImagesTool.Observation postImages
+                ? postImages.images() : List.of();
+        return Optional.of(new Observation(payload, images));
     }
 
     private static IllegalStateException invalidDecision() {
         return new IllegalStateException("模型返回了无效的 Agent 决策");
+    }
+
+    public record Observation(ObjectNode data, List<PostImagesTool.Image> images) {
     }
 }

@@ -5,3 +5,4 @@ target/
 *.log
 backend.out.log
 backend.err.log
+/config/application.yml
