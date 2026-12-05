@@ -71,6 +71,19 @@ CREATE TABLE IF NOT EXISTS know_posts (
     CONSTRAINT fk_know_posts_creator FOREIGN KEY (creator_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- 知文顶层评论；时间和 ID 用于稳定的 newest-first 游标分页。
+CREATE TABLE IF NOT EXISTS know_post_comments (
+    id BIGINT UNSIGNED NOT NULL,
+    post_id BIGINT UNSIGNED NOT NULL,
+    author_id BIGINT UNSIGNED NOT NULL,
+    content VARCHAR(500) NOT NULL,
+    created_at DATETIME(3) NOT NULL,
+    PRIMARY KEY (id),
+    KEY ix_know_post_comments_post_created_id (post_id, created_at, id),
+    CONSTRAINT fk_know_post_comments_post FOREIGN KEY (post_id) REFERENCES know_posts(id),
+    CONSTRAINT fk_know_post_comments_author FOREIGN KEY (author_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS outbox (
     id BIGINT UNSIGNED NOT NULL,
     aggregate_type VARCHAR(64) NOT NULL,

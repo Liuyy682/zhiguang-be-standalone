@@ -30,6 +30,8 @@ cp src/main/resources/application-local.yml.example src/main/resources/applicati
 | `OPENAI_API_KEY` | RAG 向量检索用（阿里云百炼 DashScope），同上 |
 | `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET` / `OSS_BUCKET` | 图片视频直传用，留空则发布带图知文会失败 |
 
+Agent 从 `know_post_comments` 表读取评论。已有数据库需执行 `db/schema.sql` 中对应的 `CREATE TABLE` 语句。
+
 JWT 签名密钥（`src/main/resources/keys/`）同样不在仓库里，本地自行生成一对：
 
 ```bash
