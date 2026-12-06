@@ -88,9 +88,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
-@Import({AgentLoop.class, ToolRegistry.class, PostContextTool.class, PostImagesTool.class, SearchPostsTool.class,
-        ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, LlmConfig.class, SecurityConfig.class, JwtService.class,
-        AgentChatTest.TestToolsConfiguration.class})
+@Import({AgentLoop.class, AgentModel.class, ToolRegistry.class, PostContextTool.class, PostImagesTool.class,
+        SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class,
+        LlmConfig.class, SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
     private static final String DEEPSEEK_COMPLETIONS = "http://deepseek.test/chat/completions";
@@ -164,7 +164,9 @@ class AgentChatTest {
                 .completionsPath("/chat/completions").restClientBuilder(transport).build();
         var deepSeek = DeepSeekChatModel.builder().deepSeekApi(deepSeekApi).build();
         var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
-        var loop = new AgentLoop(new LlmConfig().chatClient(deepSeek), objectMapper, registry, visionTransport.client());
+        var agentModel = new AgentModel(new LlmConfig().chatClient(deepSeek), objectMapper, registry,
+                visionTransport.client());
+        var loop = new AgentLoop(agentModel, registry);
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));
 
@@ -175,6 +177,10 @@ class AgentChatTest {
                 .andRespond(completion(searchDecision("123")));
         server.expect(requestTo("http://deepseek.test/chat/completions"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].role").value("assistant"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
+                        .value(containsString("\"tool\":\"search_post_context\"")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
+                        .value(containsString("\"postId\":\"123\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content")
                         .value(containsString("沿河向北")))
                 .andRespond(completion("{\"type\":\"final\",\"answer\":\"沿河向北\"}"));
