@@ -22,9 +22,18 @@ public class AgentLoop {
     }
 
     public Result run(String message, long userId) {
-        List<AgentModel.ToolExchange> history = new ArrayList<>();
+        return run(message, userId, null);
+    }
+
+    public Result run(String message, long userId, AgentRunRegistry.Run run) {
+        List<AgentModel.HistoryEntry> history = new ArrayList<>();
 
         for (int decisionNumber = 1; decisionNumber <= MAX_DECISIONS; decisionNumber++) {
+            if (run != null) {
+                for (AgentRunRegistry.Guidance guidance : run.drain()) {
+                    history.add(new AgentModel.UserGuidance(guidance.message()));
+                }
+            }
             AgentModel.Decision decision = model.decide(message, history);
             if (decision instanceof AgentModel.FinalAnswer finalAnswer) {
                 return new Result("completed", finalAnswer.answer());

@@ -34,6 +34,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
@@ -56,6 +57,7 @@ import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.client.ResponseCreator;
 import org.springframework.test.web.client.match.MockRestRequestMatchers;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.web.client.RestClient;
 
@@ -63,6 +65,12 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
@@ -88,14 +96,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
-@Import({AgentLoop.class, AgentModel.class, ToolRegistry.class, PostContextTool.class, PostImagesTool.class,
+@Import({AgentLoop.class, AgentModel.class, AgentRunRegistry.class, ToolRegistry.class, PostContextTool.class, PostImagesTool.class,
         SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class,
         LlmConfig.class, SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
+    private static final String GUIDANCE_PATH = "/api/v1/agent/runs/%s/guidance";
     private static final String DEEPSEEK_COMPLETIONS = "http://deepseek.test/chat/completions";
     private static final String POST_IMAGE_PREFIX = "https://images.zhiguang.test/posts/123/images/";
     private static final long USER_ID = 971L;
+    private static final UUID RUN_ID = UUID.fromString("6bd71000-0d72-4ef5-9bb1-0e6e45c2b3bb");
 
     @Autowired
     private MockMvc mvc;
@@ -135,7 +145,175 @@ class AgentChatTest {
     void requiresLoginBeforeCallingModel() throws Exception {
         mvc.perform(post(CHAT_PATH).contentType(APPLICATION_JSON).content("{\"message\":\"你好\"}"))
                 .andExpect(status().isUnauthorized());
+        mvc.perform(post(GUIDANCE_PATH.formatted(RUN_ID)).contentType(APPLICATION_JSON)
+                        .content(guidanceJson(UUID.randomUUID(), "补充说明")))
+                .andExpect(status().isUnauthorized());
         verifyNoInteractions(model, posts, vectors);
+    }
+
+    @Test
+    void guidanceRejectsInvalidInputsAndUnknownOrOtherUsersRuns() throws Exception {
+        mvc.perform(post(GUIDANCE_PATH.formatted("invalid")).with(jwt().jwt(token -> token.claim("uid", USER_ID)))
+                        .contentType(APPLICATION_JSON).content(guidanceJson(UUID.randomUUID(), "补充说明")))
+                .andExpect(status().isBadRequest());
+        guidance(RUN_ID, UUID.randomUUID(), " ").andExpect(status().isBadRequest());
+        guidance(RUN_ID, UUID.randomUUID(), "字".repeat(2001)).andExpect(status().isBadRequest());
+        mvc.perform(post(GUIDANCE_PATH.formatted(RUN_ID)).with(jwt().jwt(token -> token.claim("uid", USER_ID)))
+                        .contentType(APPLICATION_JSON).content("{\"messageId\":\"bad\",\"message\":\"说明\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(CHAT_PATH).with(jwt().jwt(token -> token.claim("uid", USER_ID)))
+                        .contentType(APPLICATION_JSON).content("{\"message\":\"说明\",\"runId\":\"bad\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(GUIDANCE_PATH.formatted(RUN_ID)).with(jwt().jwt(token -> token.claim("uid", USER_ID)))
+                        .contentType(APPLICATION_JSON).content("{"))
+                .andExpect(status().isBadRequest());
+        guidance(RUN_ID, UUID.randomUUID(), "补充说明").andExpect(status().isNotFound());
+    }
+
+    @Test
+    void guidanceIsIdempotentOrderedAndAppliedOnceBeforeTheNextModelCall() throws Exception {
+        identityRequiredTool.blockExecution();
+        when(model.call(any(Prompt.class))).thenReturn(reply(identityDecision("first")),
+                reply("{\"type\":\"final\",\"answer\":\"完成\"}"));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<MvcResult> chat = executor.submit(() -> trackedChat("执行身份检查", RUN_ID).andReturn());
+            assertThat(identityRequiredTool.awaitExecution()).isTrue();
+
+            UUID id1 = UUID.randomUUID();
+            UUID id2 = UUID.randomUUID();
+            guidance(RUN_ID, id1, "先查看正文").andExpect(status().isAccepted());
+            guidance(RUN_ID, id1, "先查看正文").andExpect(status().isAccepted());
+            guidance(RUN_ID, id2, "再比较路线").andExpect(status().isAccepted());
+            guidanceAs(123L, RUN_ID, UUID.randomUUID(), "另一用户消息")
+                    .andExpect(status().isNotFound());
+            trackedChat("重复运行", RUN_ID).andExpect(status().isConflict());
+
+            identityRequiredTool.releaseExecution();
+            var response = chat.get(10, TimeUnit.SECONDS);
+            assertThat(response.getResponse().getStatus()).isEqualTo(200);
+            var body = objectMapper.readTree(response.getResponse().getContentAsByteArray());
+            assertThat(body.path("runId").asText()).isEqualTo(RUN_ID.toString());
+            assertThat(body.path("unappliedGuidanceIds").size()).isZero();
+
+            var prompts = ArgumentCaptor.forClass(Prompt.class);
+            verify(model, times(2)).call(prompts.capture());
+            Prompt nextDecision = prompts.getAllValues().get(1);
+            String nextPrompt = messages(nextDecision);
+            int observation = nextPrompt.indexOf("identity verified:first");
+            int firstGuidance = nextPrompt.indexOf("先查看正文");
+            int secondGuidance = nextPrompt.indexOf("再比较路线");
+            assertThat(observation).isGreaterThanOrEqualTo(0).isLessThan(firstGuidance);
+            assertThat(firstGuidance).isLessThan(secondGuidance);
+            assertThat(nextPrompt.split("先查看正文", -1)).hasSize(2);
+            assertThat(nextPrompt.split("再比较路线", -1)).hasSize(2);
+            assertThat(nextDecision.getInstructions().stream()
+                    .filter(message -> List.of("先查看正文", "再比较路线").contains(message.getText())))
+                    .hasSize(2).allMatch(UserMessage.class::isInstance);
+        } finally {
+            identityRequiredTool.releaseExecution();
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void guidanceQueueIsLimitedToEightUniqueMessagesAndRetriesDoNotUseCapacity() throws Exception {
+        identityRequiredTool.blockExecution();
+        when(model.call(any(Prompt.class))).thenReturn(reply(identityDecision("hold")),
+                reply("{\"type\":\"final\",\"answer\":\"完成\"}"));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<MvcResult> chat = executor.submit(() -> trackedChat("执行身份检查", RUN_ID).andReturn());
+            assertThat(identityRequiredTool.awaitExecution()).isTrue();
+            UUID repeatedId = UUID.randomUUID();
+            guidance(RUN_ID, repeatedId, "重试消息").andExpect(status().isAccepted());
+            guidance(RUN_ID, repeatedId, "冲突内容").andExpect(status().isConflict());
+            for (int i = 1; i < 8; i++) {
+                guidance(RUN_ID, UUID.randomUUID(), "消息" + i).andExpect(status().isAccepted());
+            }
+            guidance(RUN_ID, UUID.randomUUID(), "第九条").andExpect(status().isTooManyRequests());
+            identityRequiredTool.releaseExecution();
+            assertThat(chat.get(10, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(200);
+        } finally {
+            identityRequiredTool.releaseExecution();
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void guidanceArrivingDuringFirstFinalCallIsReportedPendingWithoutAnotherCall() throws Exception {
+        CountDownLatch modelCallEntered = new CountDownLatch(1);
+        CountDownLatch releaseModelCall = new CountDownLatch(1);
+        when(model.call(any(Prompt.class))).thenAnswer(invocation -> {
+            modelCallEntered.countDown();
+            assertThat(releaseModelCall.await(10, TimeUnit.SECONDS)).isTrue();
+            return reply("{\"type\":\"final\",\"answer\":\"完成\"}");
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        UUID messageId = UUID.randomUUID();
+        try {
+            Future<MvcResult> chat = executor.submit(() -> trackedChat("执行身份检查", RUN_ID).andReturn());
+            assertThat(modelCallEntered.await(10, TimeUnit.SECONDS)).isTrue();
+            guidance(RUN_ID, messageId, "最终回答时的补充").andExpect(status().isAccepted());
+            releaseModelCall.countDown();
+
+            var response = chat.get(10, TimeUnit.SECONDS);
+            assertThat(response.getResponse().getStatus()).isEqualTo(200);
+            var body = objectMapper.readTree(response.getResponse().getContentAsByteArray());
+            assertThat(body.path("status").asText()).isEqualTo("completed");
+            assertThat(body.path("answer").asText()).isEqualTo("完成");
+            assertThat(body.path("unappliedGuidanceIds").get(0).asText()).isEqualTo(messageId.toString());
+            guidance(RUN_ID, UUID.randomUUID(), "运行结束后的消息").andExpect(status().isNotFound());
+            verify(model, times(1)).call(any(Prompt.class));
+        } finally {
+            releaseModelCall.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void guidanceArrivingOnFourthDecisionIsPendingAtStepLimit() throws Exception {
+        CountDownLatch fourthCallEntered = new CountDownLatch(1);
+        CountDownLatch releaseFourthCall = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        when(model.call(any(Prompt.class))).thenAnswer(invocation -> {
+            int call = calls.incrementAndGet();
+            if (call == 4) {
+                fourthCallEntered.countDown();
+                assertThat(releaseFourthCall.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+            return reply(identityDecision("step" + call));
+        });
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        UUID messageId = UUID.randomUUID();
+        try {
+            Future<MvcResult> chat = executor.submit(() -> trackedChat("执行身份检查", RUN_ID).andReturn());
+            assertThat(fourthCallEntered.await(10, TimeUnit.SECONDS)).isTrue();
+            guidance(RUN_ID, messageId, "第四轮之后的补充").andExpect(status().isAccepted());
+            releaseFourthCall.countDown();
+
+            var response = chat.get(10, TimeUnit.SECONDS);
+            assertThat(response.getResponse().getStatus()).isEqualTo(200);
+            var body = objectMapper.readTree(response.getResponse().getContentAsByteArray());
+            assertThat(body.path("status").asText()).isEqualTo("step_limit");
+            assertThat(body.path("unappliedGuidanceIds").get(0).asText()).isEqualTo(messageId.toString());
+            verify(model, times(4)).call(any(Prompt.class));
+            assertThat(identityRequiredTool.executionCalls()).isEqualTo(3);
+        } finally {
+            releaseFourthCall.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void trackedRunIsReleasedAfterModelFailure() throws Exception {
+        when(model.call(any(Prompt.class))).thenThrow(new IllegalStateException("upstream detail"));
+        trackedChat("导致模型失败", RUN_ID).andExpect(status().isInternalServerError());
+        guidance(RUN_ID, UUID.randomUUID(), "活动运行应已清理").andExpect(status().isNotFound());
     }
 
     @Test
@@ -152,7 +330,9 @@ class AgentChatTest {
         chat("打个招呼")
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("completed"))
-                .andExpect(jsonPath("$.answer").value("你好"));
+                .andExpect(jsonPath("$.answer").value("你好"))
+                .andExpect(jsonPath("$.runId").doesNotExist())
+                .andExpect(jsonPath("$.unappliedGuidanceIds").doesNotExist());
         verifyNoInteractions(posts, vectors);
     }
 
@@ -610,6 +790,29 @@ class AgentChatTest {
                 .content(objectMapper.writeValueAsString(Map.of("message", message))));
     }
 
+    private ResultActions guidance(UUID runId, UUID messageId, String message) throws Exception {
+        return guidanceAs(USER_ID, runId, messageId, message);
+    }
+
+    private ResultActions guidanceAs(long userId, UUID runId, UUID messageId, String message) throws Exception {
+        return mvc.perform(post(GUIDANCE_PATH.formatted(runId))
+                .with(jwt().jwt(token -> token.claim("uid", userId)))
+                .contentType(APPLICATION_JSON).content(guidanceJson(messageId, message)));
+    }
+
+    private ResultActions trackedChat(String message, UUID runId) throws Exception {
+        return mvc.perform(post(CHAT_PATH).with(jwt().jwt(token -> token.claim("uid", USER_ID)))
+                .contentType(APPLICATION_JSON).content(trackedChatJson(message, runId)));
+    }
+
+    private String guidanceJson(UUID messageId, String message) throws Exception {
+        return objectMapper.writeValueAsString(Map.of("messageId", messageId.toString(), "message", message));
+    }
+
+    private String trackedChatJson(String message, UUID runId) throws Exception {
+        return objectMapper.writeValueAsString(Map.of("message", message, "runId", runId.toString()));
+    }
+
     private static String identityDecision(String phrase) {
         return """
                 {"type":"action","tool":"identity_echo","phrase":"%s"}
@@ -676,6 +879,8 @@ class AgentChatTest {
         private final AtomicInteger authorizationCalls = new AtomicInteger();
         private final AtomicInteger executionCalls = new AtomicInteger();
         private final AtomicLong lastUserId = new AtomicLong();
+        private volatile CountDownLatch executionEntered;
+        private volatile CountDownLatch allowExecution;
 
         @Override
         public ToolDefinition definition() {
@@ -704,7 +909,36 @@ class AgentChatTest {
         @Override
         public IdentityResult execute(IdentityArguments args, ToolInvocationContext context) {
             executionCalls.incrementAndGet();
+            CountDownLatch entered = executionEntered;
+            CountDownLatch release = allowExecution;
+            if (entered != null && release != null) {
+                entered.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("test did not release identity tool");
+                    }
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("identity tool wait was interrupted", exception);
+                }
+            }
             return new IdentityResult("identity verified:" + args.phrase());
+        }
+
+        void blockExecution() {
+            executionEntered = new CountDownLatch(1);
+            allowExecution = new CountDownLatch(1);
+        }
+
+        boolean awaitExecution() throws InterruptedException {
+            return executionEntered.await(10, TimeUnit.SECONDS);
+        }
+
+        void releaseExecution() {
+            CountDownLatch release = allowExecution;
+            if (release != null) {
+                release.countDown();
+            }
         }
 
         int authorizationCalls() {
@@ -723,6 +957,8 @@ class AgentChatTest {
             authorizationCalls.set(0);
             executionCalls.set(0);
             lastUserId.set(0L);
+            executionEntered = null;
+            allowExecution = null;
         }
     }
 
