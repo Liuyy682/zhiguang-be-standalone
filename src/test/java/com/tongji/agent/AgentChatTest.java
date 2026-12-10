@@ -8,6 +8,7 @@ import com.tongji.agent.tool.ListMyPostsTool;
 import com.tongji.agent.tool.ListPostCommentsTool;
 import com.tongji.agent.tool.PostContextTool;
 import com.tongji.agent.tool.PostImagesTool;
+import com.tongji.agent.tool.ReadPostTool;
 import com.tongji.agent.tool.SearchPostsTool;
 import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolInvocationContext;
@@ -24,6 +25,9 @@ import com.tongji.knowpost.model.KnowPost;
 import com.tongji.llm.LlmConfig;
 import com.tongji.search.api.dto.SearchResponse;
 import com.tongji.search.service.SearchService;
+import com.tongji.storage.OssStorageService;
+import com.tongji.storage.OssStorageService.PostContent;
+import com.tongji.storage.OssStorageService.PostContentStatus;
 import com.tongji.storage.config.OssProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -97,7 +101,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
 @Import({AgentLoop.class, AgentModel.class, AgentRunRegistry.class, ToolRegistry.class, PostContextTool.class, PostImagesTool.class,
-        SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class,
+        SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, ReadPostTool.class,
         LlmConfig.class, SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
@@ -128,6 +132,8 @@ class AgentChatTest {
     private SearchService searchService;
     @MockBean
     private PostCommentService postCommentService;
+    @MockBean
+    private OssStorageService ossStorageService;
     @MockBean
     private VectorStore vectors;
     @Autowired
@@ -549,6 +555,34 @@ class AgentChatTest {
                 "\"createdAt\":\"2026-12-04T10:20:30Z\"", "\"readCount\":1",
                 "\"nextCursor\":\"next-page-token\"");
         verify(postCommentService, times(1)).list(any());
+    }
+
+    @Test
+    void readsOwnDraftAndDeliversItsOriginalTextToTheModel() throws Exception {
+        String title = "河边露营草稿";
+        String original = "# 行程\n\n  周六先到河边，再去营地。\n";
+        String objectKey = "posts/123/content.md";
+        when(posts.findById(123L)).thenReturn(KnowPost.builder().id(123L).creatorId(USER_ID)
+                .status("draft").visible("private").title(title).contentObjectKey(objectKey).build());
+        when(ossStorageService.readPostContent(objectKey))
+                .thenReturn(new PostContent(PostContentStatus.OK, original, "a".repeat(64)));
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("{\"type\":\"action\",\"tool\":\"read_post\",\"postId\":\"123\"}"),
+                reply("{\"type\":\"final\",\"answer\":\"周六先到河边。\"}"));
+
+        chat("通读我的草稿 123，周六先去哪？")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("completed"))
+                .andExpect(jsonPath("$.answer").value("周六先到河边。"));
+
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(2)).call(prompts.capture());
+        assertThat(messages(prompts.getAllValues().getFirst())).contains("- `read_post`", "postId", "cursor");
+        assertThat(messages(prompts.getAllValues().getLast()))
+                .contains("\"tool\":\"read_post\"", "\"postId\":\"123\"", "\"status\":\"ok\"",
+                        "\"title\":\"河边露营草稿\"", "\"content\":" + objectMapper.writeValueAsString(original),
+                        "\"nextCursor\":null");
+        verifyNoInteractions(vectors);
     }
 
     @ParameterizedTest
