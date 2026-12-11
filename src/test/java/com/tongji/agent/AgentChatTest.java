@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.tool.AgentTool;
 import com.tongji.agent.tool.GetPostMetricsTool;
+import com.tongji.agent.tool.GenerateFeedbackReportTool;
 import com.tongji.agent.tool.ListMyPostsTool;
 import com.tongji.agent.tool.ListPostCommentsTool;
 import com.tongji.agent.tool.PostContextTool;
@@ -100,7 +101,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
-@Import({AgentLoop.class, AgentModel.class, AgentRunRegistry.class, ToolRegistry.class, PostContextTool.class, PostImagesTool.class,
+@Import({AgentLoop.class, AgentModel.class, AgentCompletionClient.class, AgentRunRegistry.class, ToolRegistry.class,
+        PostContextTool.class, PostImagesTool.class, GenerateFeedbackReportTool.class,
         SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, ReadPostTool.class,
         LlmConfig.class, SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
@@ -343,6 +345,67 @@ class AgentChatTest {
     }
 
     @Test
+    void returnsFeedbackReportAsTerminalAnswerWithoutAskingModelToRewriteIt() throws Exception {
+        String objectKey = "posts/123/content.md";
+        when(posts.findById(123L)).thenReturn(KnowPost.builder().id(123L).creatorId(USER_ID)
+                .status("published").visible("public").title("周末路线")
+                .contentObjectKey(objectKey).build());
+        when(ossStorageService.readPostContent(objectKey))
+                .thenReturn(new PostContent(PostContentStatus.OK, "正文原句：从北门出发。", "a".repeat(64)));
+        when(postCommentService.list(any())).thenReturn(Optional.of(new PostCommentService.Page(List.of(), null)));
+        when(posts.listMyPublishedIdsForAgent(USER_ID, List.of(123L))).thenReturn(List.of(123L));
+        when(counters.getAvailableCountsBatch("knowpost", List.of("123"), List.of("like", "fav")))
+                .thenReturn(Map.of("123", Map.of("like", 8L, "fav", 3L)));
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("""
+                        {"type":"action","tool":"generate_feedback_report","postId":"123","focus":"路线清晰度"}
+                        """),
+                reply("""
+                        {"topics":[],"suggestions":[{"text":"补充出发时间","bodyQuote":"正文原句：从北门出发。"}],"drafts":[]}
+                        """));
+
+        chat("生成我帖子 123 的反馈报告")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("completed"))
+                .andExpect(jsonPath("$.answer", containsString("帖子反馈报告")))
+                .andExpect(jsonPath("$.answer", containsString("关注方向：路线清晰度")))
+                .andExpect(jsonPath("$.answer", containsString("补充出发时间")))
+                .andExpect(jsonPath("$.answer", containsString("读取 0 条")));
+
+        verify(model, times(2)).call(any(Prompt.class));
+        verifyNoInteractions(vectors);
+    }
+
+    @Test
+    void degradesVisionFailureToTextOnlyFeedbackAndTerminatesChat() throws Exception {
+        String objectKey = "posts/123/content.md";
+        when(posts.findById(123L)).thenReturn(KnowPost.builder().id(123L).creatorId(USER_ID)
+                .status("published").visible("public").title("周末路线").contentObjectKey(objectKey)
+                .imgUrls("[\"" + POST_IMAGE_PREFIX + "1.jpg\"]").build());
+        when(ossStorageService.readPostContent(objectKey))
+                .thenReturn(new PostContent(PostContentStatus.OK, "正文原句：从北门出发。", "a".repeat(64)));
+        when(postCommentService.list(any())).thenReturn(Optional.of(new PostCommentService.Page(List.of(), null)));
+        when(posts.listMyPublishedIdsForAgent(USER_ID, List.of(123L))).thenReturn(List.of(123L));
+        when(counters.getAvailableCountsBatch("knowpost", List.of("123"), List.of("like", "fav")))
+                .thenReturn(Map.of("123", Map.of("like", 8L, "fav", 3L)));
+        when(model.call(any(Prompt.class))).thenReturn(
+                reply("{\"type\":\"action\",\"tool\":\"generate_feedback_report\",\"postId\":\"123\"}"),
+                reply("{\"topics\":[],\"suggestions\":[{\"text\":\"补充出发时间\",\"bodyQuote\":\"正文原句：从北门出发。\"}],\"drafts\":[]}"));
+        visionTransport.server().expect(requestTo(DEEPSEEK_COMPLETIONS))
+                .andRespond(withBadRequest().contentType(APPLICATION_JSON)
+                        .body("{\"error\":{\"message\":\"Image download failed\"}}"));
+
+        chat("生成我帖子 123 的反馈报告")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("completed"))
+                .andExpect(jsonPath("$.answer", containsString("视觉服务失败，已退化为正文和评论分析")))
+                .andExpect(jsonPath("$.answer", containsString("补充出发时间")));
+
+        verify(model, times(2)).call(any(Prompt.class));
+        visionTransport.server().verify();
+    }
+
+    @Test
     void existingDeepSeekClientSendsDecisionPromptAndReplaysTheToolResult() throws Exception {
         var transport = RestClient.builder();
         var server = MockRestServiceServer.bindTo(transport).build();
@@ -350,8 +413,8 @@ class AgentChatTest {
                 .completionsPath("/chat/completions").restClientBuilder(transport).build();
         var deepSeek = DeepSeekChatModel.builder().deepSeekApi(deepSeekApi).build();
         var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
-        var agentModel = new AgentModel(new LlmConfig().chatClient(deepSeek), objectMapper, registry,
-                visionTransport.client());
+        var agentModel = new AgentModel(new AgentCompletionClient(
+                new LlmConfig().chatClient(deepSeek), visionTransport.client()), objectMapper, registry);
         var loop = new AgentLoop(agentModel, registry);
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));

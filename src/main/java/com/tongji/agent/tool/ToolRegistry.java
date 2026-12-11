@@ -70,13 +70,16 @@ public class ToolRegistry {
         payload.put("tool", toolName);
         List<PostImagesTool.Image> images = observation instanceof PostImagesTool.Observation postImages
                 ? postImages.images() : List.of();
-        return Optional.of(new Observation(payload, images));
+        return Optional.of(new Observation(payload, images, tool.terminalAnswer(observation)));
     }
 
     private static IllegalStateException invalidDecision() {
         return new IllegalStateException("模型返回了无效的 Agent 决策");
     }
 
-    public record Observation(ObjectNode data, List<PostImagesTool.Image> images) {
+    public record Observation(ObjectNode data, List<PostImagesTool.Image> images, String terminalAnswer) {
+        public Observation(ObjectNode data, List<PostImagesTool.Image> images) {
+            this(data, images, null);
+        }
     }
 }

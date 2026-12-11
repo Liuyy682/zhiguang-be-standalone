@@ -47,6 +47,10 @@ public class AgentLoop {
                 break;
             }
 
+            if (observation.get().terminalAnswer() != null) {
+                return new Result("completed", observation.get().terminalAnswer());
+            }
+
             history.add(new AgentModel.ToolExchange(toolCall, observation.get()));
         }
 

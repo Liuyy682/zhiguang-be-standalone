@@ -15,4 +15,9 @@ public interface AgentTool<A, R extends Record> {
     Optional<R> authorizationRejection(A arguments, ToolInvocationContext context);
 
     R execute(A arguments, ToolInvocationContext context);
+
+    /** 返回非空文本时，调用方应将其作为本轮最终答案直接交付。 */
+    default String terminalAnswer(R observation) {
+        return null;
+    }
 }
