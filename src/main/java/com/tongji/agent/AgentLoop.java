@@ -2,11 +2,15 @@ package com.tongji.agent;
 
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolRegistry;
+import com.tongji.agent.trace.AgentTraceEvent;
+import com.tongji.agent.trace.AgentTraceEvent.Outcome;
+import com.tongji.agent.trace.AgentTraceEvent.Type;
+import com.tongji.agent.trace.AgentTracer;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 @Service
 public class AgentLoop {
@@ -15,10 +19,12 @@ public class AgentLoop {
 
     private final AgentModel model;
     private final ToolRegistry toolRegistry;
+    private final AgentTracer tracer;
 
-    public AgentLoop(AgentModel model, ToolRegistry toolRegistry) {
+    public AgentLoop(AgentModel model, ToolRegistry toolRegistry, AgentTracer tracer) {
         this.model = model;
         this.toolRegistry = toolRegistry;
+        this.tracer = tracer;
     }
 
     public Result run(String message, long userId) {
@@ -26,35 +32,119 @@ public class AgentLoop {
     }
 
     public Result run(String message, long userId, AgentRunRegistry.Run run) {
-        List<AgentModel.HistoryEntry> history = new ArrayList<>();
+        return run(new AgentRunState(message, userId, run));
+    }
 
-        for (int decisionNumber = 1; decisionNumber <= MAX_DECISIONS; decisionNumber++) {
-            if (run != null) {
-                for (AgentRunRegistry.Guidance guidance : run.drain()) {
-                    history.add(new AgentModel.UserGuidance(guidance.message()));
-                }
-            }
-            AgentModel.Decision decision = model.decide(message, history);
-            if (decision instanceof AgentModel.FinalAnswer finalAnswer) {
-                return new Result("completed", finalAnswer.answer());
-            }
+    public Result run(AgentRunState state) {
+        while (state.status() == AgentRunState.Status.RUNNING) {
+            step(state);
+        }
+        return switch (state.status()) {
+            case COMPLETED -> new Result("completed", state.answer());
+            case STEP_LIMIT -> new Result("step_limit", null);
+            case RUNNING -> throw new IllegalStateException("Agent 运行尚未结束");
+        };
+    }
 
-            AgentModel.ToolCall toolCall = (AgentModel.ToolCall) decision;
-            Optional<ToolRegistry.Observation> observation = toolRegistry.invoke(toolCall.name(),
-                    toolCall.arguments().deepCopy(),
-                    new ToolInvocationContext(userId, decisionNumber < MAX_DECISIONS));
-            if (observation.isEmpty()) {
-                break;
+    /** 推进一次模型决策及对应的工具处理。已结束的运行保持原状。 */
+    public void step(AgentRunState state) {
+        if (state.status() != AgentRunState.Status.RUNNING) {
+            return;
+        }
+        if (state.startIfNeeded()) {
+            emit(state, 0, Type.RUN_STARTED, null, null, null, null, null);
+        }
+        int step = Math.min(state.decisionCount() + 1, MAX_DECISIONS);
+        try {
+            if (state.decisionCount() >= MAX_DECISIONS) {
+                state.markStepLimit();
+            } else {
+                advance(state, step);
             }
+        } catch (RuntimeException failure) {
+            emit(state, step, Type.RUN_FAILED, elapsed(state.startedAtNanos()), null, null, null, failure);
+            throw failure;
+        }
+        if (state.status() != AgentRunState.Status.RUNNING) {
+            Type type = state.status() == AgentRunState.Status.COMPLETED ? Type.RUN_COMPLETED : Type.RUN_STEP_LIMIT;
+            emit(state, step, type, elapsed(state.startedAtNanos()), null, null, null, null);
+        }
+    }
 
-            if (observation.get().terminalAnswer() != null) {
-                return new Result("completed", observation.get().terminalAnswer());
+    private void advance(AgentRunState state, int step) {
+        if (state.run() != null) {
+            var pending = state.run().drain();
+            for (var guidance : pending) {
+                state.addHistoryEntry(new AgentModel.UserGuidance(guidance.message()));
             }
-
-            history.add(new AgentModel.ToolExchange(toolCall, observation.get()));
+            if (!pending.isEmpty()) {
+                emit(state, step, Type.GUIDANCE_APPLIED, null, null, null, pending.size(), null);
+            }
         }
 
-        return new Result("step_limit", null);
+        emit(state, step, Type.MODEL_STARTED, null, null, null, null, null);
+        long started = System.nanoTime();
+        AgentModel.Decision decision;
+        try {
+            decision = model.decide(state.message(), state.history());
+        } catch (RuntimeException failure) {
+            emit(state, step, Type.MODEL_FAILED, elapsed(started), null, null, null, failure);
+            throw failure;
+        }
+        state.incrementDecisionCount();
+        if (decision instanceof AgentModel.FinalAnswer finalAnswer) {
+            emit(state, step, Type.MODEL_COMPLETED, elapsed(started), null, Outcome.FINAL_ANSWER, null, null);
+            state.complete(finalAnswer.answer());
+            return;
+        }
+
+        emit(state, step, Type.MODEL_COMPLETED, elapsed(started), null, Outcome.TOOL_CALL, null, null);
+        invokeTool(state, step, (AgentModel.ToolCall) decision);
+    }
+
+    private void invokeTool(AgentRunState state, int step, AgentModel.ToolCall call) {
+        emit(state, step, Type.TOOL_STARTED, null, call.name(), null, null, null);
+        long started = System.nanoTime();
+        Optional<ToolRegistry.Observation> result;
+        try {
+            result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(),
+                    new ToolInvocationContext(state.userId(), step < MAX_DECISIONS));
+        } catch (RuntimeException failure) {
+            emit(state, step, Type.TOOL_FAILED, elapsed(started), call.name(), null, null, failure);
+            throw failure;
+        }
+
+        Outcome outcome = result.map(AgentLoop::toolOutcome).orElse(Outcome.STEP_LIMIT);
+        emit(state, step, Type.TOOL_COMPLETED, elapsed(started), call.name(), outcome, null, null);
+        if (result.isEmpty()) {
+            state.markStepLimit();
+        } else if (result.get().terminalAnswer() != null) {
+            state.complete(result.get().terminalAnswer());
+        } else {
+            state.addHistoryEntry(new AgentModel.ToolExchange(call, result.get()));
+        }
+    }
+
+    private static Outcome toolOutcome(ToolRegistry.Observation observation) {
+        if (observation.authorizationRejected()) {
+            return Outcome.REJECTED;
+        }
+        return observation.terminalAnswer() == null ? Outcome.EXECUTED : Outcome.TERMINAL_ANSWER;
+    }
+
+    private static long elapsed(long started) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+    }
+
+    private void emit(AgentRunState state, int step, Type type, Long durationMs, String toolName,
+                      Outcome outcome, Integer guidanceCount, RuntimeException failure) {
+        var event = new AgentTraceEvent(state.traceId(), state.runId(), step, type, Instant.now(),
+                durationMs, toolName, outcome, guidanceCount, failure == null ? null : failure.getClass().getSimpleName());
+        try {
+            tracer.record(event);
+        } catch (RuntimeException ignored) {
+            // 追踪输出失败时继续执行，保留原有业务结果或异常。
+        }
     }
 
     public record Result(String status, String answer) {

@@ -15,6 +15,7 @@ import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolParameter;
 import com.tongji.agent.tool.ToolRegistry;
+import com.tongji.agent.trace.LoggingAgentTracer;
 import com.tongji.auth.config.AuthProperties;
 import com.tongji.auth.config.SecurityConfig;
 import com.tongji.auth.token.JwtService;
@@ -102,6 +103,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
 @Import({AgentLoop.class, AgentModel.class, AgentCompletionClient.class, AgentRunRegistry.class, ToolRegistry.class,
+        LoggingAgentTracer.class,
         PostContextTool.class, PostImagesTool.class, GenerateFeedbackReportTool.class,
         SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, ReadPostTool.class,
         LlmConfig.class, SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
@@ -415,7 +417,7 @@ class AgentChatTest {
         var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
         var agentModel = new AgentModel(new AgentCompletionClient(
                 new LlmConfig().chatClient(deepSeek), visionTransport.client()), objectMapper, registry);
-        var loop = new AgentLoop(agentModel, registry);
+        var loop = new AgentLoop(agentModel, registry, new LoggingAgentTracer());
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));
 

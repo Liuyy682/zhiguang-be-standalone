@@ -1,0 +1,215 @@
+package com.tongji.agent;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.tongji.agent.tool.ToolInvocationContext;
+import com.tongji.agent.tool.ToolRegistry;
+import com.tongji.agent.trace.AgentTraceEvent;
+import com.tongji.agent.trace.AgentTraceEvent.Outcome;
+import com.tongji.agent.trace.AgentTraceEvent.Type;
+import com.tongji.agent.trace.AgentTracer;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
+
+class AgentLoopTest {
+    private static final long USER_ID = 42L;
+    private static final String REQUEST = "比较帖子";
+
+    private final AgentModel model = mock(AgentModel.class);
+    private final ToolRegistry tools = mock(ToolRegistry.class);
+    private final List<AgentTraceEvent> events = new ArrayList<>();
+    private final AgentLoop loop = new AgentLoop(model, tools, events::add);
+    private final AgentModel.ToolCall action = new AgentModel.ToolCall("search", JsonNodeFactory.instance.objectNode());
+    private final ToolRegistry.Observation observation = new ToolRegistry.Observation(
+            JsonNodeFactory.instance.objectNode().put("count", 2), List.of());
+    private final AgentModel.ToolExchange exchange = new AgentModel.ToolExchange(action, observation);
+    private final ToolInvocationContext allowed = new ToolInvocationContext(USER_ID, true);
+
+    @BeforeEach
+    void allowToolExecution() {
+        when(tools.invoke(action.name(), action.arguments(), allowed)).thenReturn(Optional.of(observation));
+    }
+
+    @Test
+    void resumesAfterTwoStepsAndAppliesPendingGuidanceOnce() {
+        AgentRunRegistry registry = new AgentRunRegistry();
+        UUID runId = UUID.randomUUID();
+        AgentRunRegistry.Run run = registry.open(USER_ID, runId).orElseThrow();
+        AgentRunState state = new AgentRunState(REQUEST, USER_ID, run);
+        List<List<AgentModel.HistoryEntry>> histories = new ArrayList<>();
+        when(model.decide(eq(REQUEST), anyList())).thenAnswer(invocation -> {
+            List<AgentModel.HistoryEntry> history = invocation.getArgument(1);
+            histories.add(List.copyOf(history));
+            return histories.size() == 4 ? new AgentModel.FinalAnswer("完成") : action;
+        });
+
+        loop.step(state);
+        assertThat(state.decisionCount()).isOne();
+        assertThat(state.history()).containsExactly(exchange);
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.RUNNING);
+        loop.step(state);
+        assertThat(state.decisionCount()).isEqualTo(2);
+        assertThat(state.runId()).isEqualTo(runId);
+
+        registry.submit(USER_ID, runId, UUID.randomUUID(), "先检查正文");
+        registry.submit(USER_ID, runId, UUID.randomUUID(), "再比较图片");
+        AgentLoop.Result result = loop.run(state);
+
+        var first = new AgentModel.UserGuidance("先检查正文");
+        var second = new AgentModel.UserGuidance("再比较图片");
+        assertThat(histories.get(2)).containsExactly(exchange, exchange, first, second);
+        assertThat(histories.get(3)).containsExactly(exchange, exchange, first, second, exchange);
+        assertThat(run.finish()).isEmpty();
+        assertThat(result).isEqualTo(new AgentLoop.Result("completed", "完成"));
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.COMPLETED);
+        assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
+                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.MODEL_COMPLETED, Type.TOOL_STARTED,
+                Type.TOOL_COMPLETED, Type.GUIDANCE_APPLIED,
+                Type.MODEL_STARTED, Type.MODEL_COMPLETED,
+                Type.RUN_COMPLETED);
+        assertThat(events.stream().filter(event -> event.type() == Type.RUN_STARTED)).hasSize(1);
+        assertThat(events).extracting(AgentTraceEvent::traceId).doesNotContainNull().containsOnly(events.getFirst().traceId());
+        assertThat(events).extracting(AgentTraceEvent::runId).containsOnly(runId);
+        assertThat(events).filteredOn(event -> event.type() == Type.MODEL_STARTED
+                        || event.type() == Type.TOOL_STARTED)
+                .extracting(AgentTraceEvent::step).containsExactly(1, 1, 2, 2, 3, 3, 4);
+        assertThat(events).filteredOn(event -> event.type() == Type.MODEL_COMPLETED
+                        || event.type() == Type.TOOL_COMPLETED)
+                .allSatisfy(event -> assertThat(event.durationMs()).isNotNull().isGreaterThanOrEqualTo(0L));
+        assertThat(events.stream().filter(event -> event.type() == Type.GUIDANCE_APPLIED)
+                .map(AgentTraceEvent::guidanceCount).toList()).containsExactly(2);
+        assertThat(events.stream().filter(event -> event.type() == Type.RUN_COMPLETED)).hasSize(1);
+        loop.step(state);
+        assertThat(loop.run(state)).isEqualTo(result);
+        assertThat(histories).hasSize(4);
+        verify(tools, times(3)).invoke(action.name(), action.arguments(), allowed);
+        verifyNoMoreInteractions(tools);
+    }
+
+    @Test
+    void resumingDoesNotResetDecisionLimit() {
+        AgentRunState state = new AgentRunState(REQUEST, USER_ID, null);
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(action);
+        ToolInvocationContext denied = new ToolInvocationContext(USER_ID, false);
+        when(tools.invoke(action.name(), action.arguments(), denied)).thenReturn(Optional.empty());
+
+        loop.step(state);
+        loop.step(state);
+        AgentLoop.Result result = loop.run(state);
+
+        assertThat(result).isEqualTo(new AgentLoop.Result("step_limit", null));
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.STEP_LIMIT);
+        loop.step(state);
+        assertThat(loop.run(state)).isEqualTo(result);
+        assertThat(state.decisionCount()).isEqualTo(4);
+        assertThat(state.history()).containsExactly(exchange, exchange, exchange);
+        assertThat(events).extracting(AgentTraceEvent::type)
+                .contains(Type.RUN_STEP_LIMIT)
+                .doesNotContain(Type.RUN_COMPLETED, Type.RUN_FAILED);
+        assertThat(events.stream().filter(event -> event.type() == Type.RUN_STEP_LIMIT)).hasSize(1);
+        assertThat(events).filteredOn(event -> event.type() == Type.TOOL_COMPLETED)
+                .extracting(AgentTraceEvent::outcome)
+                .containsExactly(Outcome.EXECUTED, Outcome.EXECUTED,
+                        Outcome.EXECUTED, Outcome.STEP_LIMIT);
+        verify(model, times(4)).decide(eq(REQUEST), anyList());
+        verify(tools, times(3)).invoke(action.name(), action.arguments(), allowed);
+        verify(tools).invoke(action.name(), action.arguments(), denied);
+        verifyNoMoreInteractions(tools);
+    }
+
+    @Test
+    void directFinalAnswerCompletesOnceWithoutToolEvents() {
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(new AgentModel.FinalAnswer("直接回答"));
+        AgentRunState state = new AgentRunState(REQUEST, USER_ID, null);
+
+        assertThat(loop.run(state)).isEqualTo(new AgentLoop.Result("completed", "直接回答"));
+        loop.step(state);
+
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
+                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.MODEL_COMPLETED, Type.RUN_COMPLETED);
+        assertThat(events.get(2).outcome()).isEqualTo(Outcome.FINAL_ANSWER);
+    }
+
+    @Test
+    void authorizationRejectionIsRecordedAndLoopCanContinue() {
+        AgentRunState rejected = new AgentRunState(REQUEST, USER_ID, null);
+        ToolRegistry.Observation rejection = new ToolRegistry.Observation(
+                JsonNodeFactory.instance.objectNode(), List.of(), null, true);
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(action, new AgentModel.FinalAnswer("已拒绝"));
+        when(tools.invoke(action.name(), action.arguments(), allowed)).thenReturn(Optional.of(rejection));
+
+        assertThat(loop.run(rejected)).isEqualTo(new AgentLoop.Result("completed", "已拒绝"));
+        assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
+                Type.TOOL_STARTED, Type.TOOL_COMPLETED,
+                Type.MODEL_STARTED, Type.RUN_COMPLETED);
+        assertThat(events.stream().filter(event -> event.type() == Type.TOOL_COMPLETED)
+                .map(AgentTraceEvent::outcome).toList()).containsExactly(Outcome.REJECTED);
+        assertThat(events.stream().filter(event -> event.type() == Type.RUN_COMPLETED)).hasSize(1);
+    }
+
+    @Test
+    void terminalToolAnswerCompletesOnce() {
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(action);
+        AgentRunState terminal = new AgentRunState(REQUEST, USER_ID, null);
+        ToolRegistry.Observation terminalObservation = new ToolRegistry.Observation(
+                JsonNodeFactory.instance.objectNode(), List.of(), "终态答案", false);
+        when(tools.invoke(action.name(), action.arguments(), allowed)).thenReturn(Optional.of(terminalObservation));
+        assertThat(loop.run(terminal)).isEqualTo(new AgentLoop.Result("completed", "终态答案"));
+        assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
+                Type.TOOL_COMPLETED, Type.RUN_COMPLETED);
+        assertThat(events.stream().filter(event -> event.type() == Type.TOOL_COMPLETED)
+                .map(AgentTraceEvent::outcome).toList()).containsExactly(Outcome.TERMINAL_ANSWER);
+        assertThat(events.stream().filter(event -> event.type() == Type.RUN_COMPLETED)).hasSize(1);
+    }
+
+    @Test
+    void modelFailureIsTracedAndRethrownUnchanged() {
+        IllegalArgumentException modelFailure = new IllegalArgumentException("model detail");
+        when(model.decide(eq(REQUEST), anyList())).thenThrow(modelFailure);
+        assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
+                .isSameAs(modelFailure);
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
+                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.MODEL_FAILED, Type.RUN_FAILED);
+        assertThat(events.get(2).errorType()).isEqualTo("IllegalArgumentException");
+    }
+
+    @Test
+    void toolFailureIsTracedAndRethrownUnchanged() {
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(action);
+        IllegalStateException toolFailure = new IllegalStateException("tool detail");
+        when(tools.invoke(action.name(), action.arguments(), allowed)).thenThrow(toolFailure);
+        assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
+                .isSameAs(toolFailure);
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
+                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.MODEL_COMPLETED, Type.TOOL_STARTED,
+                Type.TOOL_FAILED, Type.RUN_FAILED);
+        assertThat(events.get(4).errorType()).isEqualTo("IllegalStateException");
+    }
+
+    @Test
+    void tracerFailureDoesNotInterruptAgentRun() {
+        AgentTracer brokenTracer = event -> { throw new IllegalStateException("trace down"); };
+        AgentLoop resilientLoop = new AgentLoop(model, tools, brokenTracer);
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(new AgentModel.FinalAnswer("完成"));
+
+        assertThat(resilientLoop.run(REQUEST, USER_ID)).isEqualTo(new AgentLoop.Result("completed", "完成"));
+    }
+}

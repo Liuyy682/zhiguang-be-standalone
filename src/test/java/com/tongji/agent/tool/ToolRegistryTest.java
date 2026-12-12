@@ -49,6 +49,8 @@ class ToolRegistryTest {
         ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
+        assertThat(result.authorizationRejected()).isTrue();
+        assertThat(observation.has("authorizationRejected")).isFalse();
         assertThat(observation.path("status").asText()).isEqualTo("denied");
         assertThat(observation.path("value").asText()).isEqualTo("sample");
         assertThat(tool.authorizationCalls.get()).isEqualTo(1);
@@ -82,6 +84,7 @@ class ToolRegistryTest {
         ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
+        assertThat(result.authorizationRejected()).isFalse();
         assertThat(observation.path("status").asText()).isEqualTo("accepted");
         assertThat(observation.path("value").asText()).isEqualTo("typed value");
         assertThat(tool.lastArguments).isEqualTo(new Arguments("typed value"));

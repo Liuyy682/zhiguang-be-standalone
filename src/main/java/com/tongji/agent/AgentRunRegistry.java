@@ -56,6 +56,10 @@ public class AgentRunRegistry {
             this.key = key;
         }
 
+        public UUID runId() {
+            return key.runId();
+        }
+
         private synchronized Submission submit(UUID messageId, String message) {
             if (closed) {
                 return Submission.NOT_FOUND;
