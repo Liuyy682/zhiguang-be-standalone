@@ -6,6 +6,7 @@ import com.tongji.agent.trace.AgentTraceEvent;
 import com.tongji.agent.trace.AgentTraceEvent.Outcome;
 import com.tongji.agent.trace.AgentTraceEvent.Type;
 import com.tongji.agent.trace.AgentTracer;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -21,7 +22,10 @@ public class AgentLoop {
     private final ToolRegistry toolRegistry;
     private final AgentTracer tracer;
 
-    public AgentLoop(AgentModel model, ToolRegistry toolRegistry, AgentTracer tracer) {
+    private final AgentRunRepository repository;
+
+    public AgentLoop(AgentModel model, ToolRegistry toolRegistry, AgentTracer tracer, AgentRunRepository repository) {
+        this.repository = repository;
         this.model = model;
         this.toolRegistry = toolRegistry;
         this.tracer = tracer;
@@ -32,9 +36,22 @@ public class AgentLoop {
     }
 
     public Result run(String message, long userId, AgentRunRegistry.Run run) {
-        return run(new AgentRunState(message, userId, run));
+        AgentRunState state = new AgentRunState(message, userId, run);
+        try {
+            repository.create(state);
+        } catch (DuplicateKeyException conflict) {
+            throw new RunAlreadyExistsException(conflict);
+        }
+        return run(state);
     }
 
+    static final class RunAlreadyExistsException extends RuntimeException {
+        RunAlreadyExistsException(DuplicateKeyException cause) {
+            super("该 Agent 运行已存在", cause);
+        }
+    }
+
+    /** 继续执行已创建或从数据库加载的运行。 */
     public Result run(AgentRunState state) {
         while (state.status() == AgentRunState.Status.RUNNING) {
             step(state);
@@ -60,6 +77,11 @@ public class AgentLoop {
                 state.markStepLimit();
             } else {
                 advance(state, step);
+            }
+            if (state.status() == AgentRunState.Status.RUNNING) {
+                repository.saveCheckpoint(state);
+            } else {
+                repository.complete(state);
             }
         } catch (RuntimeException failure) {
             emit(state, step, Type.RUN_FAILED, elapsed(state.startedAtNanos()), null, null, null, failure);

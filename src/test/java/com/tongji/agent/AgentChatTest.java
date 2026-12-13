@@ -120,6 +120,8 @@ class AgentChatTest {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @MockBean
+    private AgentRunRepository runs;
     @MockBean(name = "deepSeekChatModel")
     private ChatModel model;
     @MockBean
@@ -320,6 +322,16 @@ class AgentChatTest {
     }
 
     @Test
+    void persistedRunIdConflictsBeforeModelCallAndReleasesRegistration() throws Exception {
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DuplicateKeyException("duplicate"))
+                .when(runs).create(any(AgentRunState.class));
+        trackedChat("重复请求", RUN_ID).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("AGENT_RUN_CONFLICT"));
+        guidance(RUN_ID, UUID.randomUUID(), "补充").andExpect(status().isNotFound());
+        verifyNoInteractions(model);
+    }
+
+    @Test
     void trackedRunIsReleasedAfterModelFailure() throws Exception {
         when(model.call(any(Prompt.class))).thenThrow(new IllegalStateException("upstream detail"));
         trackedChat("导致模型失败", RUN_ID).andExpect(status().isInternalServerError());
@@ -417,7 +429,7 @@ class AgentChatTest {
         var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
         var agentModel = new AgentModel(new AgentCompletionClient(
                 new LlmConfig().chatClient(deepSeek), visionTransport.client()), objectMapper, registry);
-        var loop = new AgentLoop(agentModel, registry, new LoggingAgentTracer());
+        var loop = new AgentLoop(agentModel, registry, new LoggingAgentTracer(), runs);
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));
 

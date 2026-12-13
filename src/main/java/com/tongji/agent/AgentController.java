@@ -49,7 +49,7 @@ public class AgentController {
         UUID runId = UUID.fromString(request.runId());
         var activeRun = runRegistry.open(userId, runId);
         if (activeRun.isEmpty()) {
-            return error(HttpStatus.CONFLICT, "AGENT_RUN_CONFLICT", "该 Agent 运行已启动");
+            return runConflict();
         }
 
         AgentRunRegistry.Run run = activeRun.get();
@@ -75,6 +75,11 @@ public class AgentController {
             case CONFLICT -> error(HttpStatus.CONFLICT, "AGENT_GUIDANCE_CONFLICT", "该 messageId 已用于其他消息");
             case LIMIT_REACHED -> error(HttpStatus.TOO_MANY_REQUESTS, "AGENT_GUIDANCE_LIMIT_REACHED", "本次运行的补充消息已达上限");
         };
+    }
+
+    @ExceptionHandler(AgentLoop.RunAlreadyExistsException.class)
+    public ResponseEntity<?> runConflict() {
+        return error(HttpStatus.CONFLICT, "AGENT_RUN_CONFLICT", "该 Agent 运行已启动");
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)

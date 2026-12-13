@@ -32,12 +32,29 @@ class AgentLoopTest {
     private final AgentModel model = mock(AgentModel.class);
     private final ToolRegistry tools = mock(ToolRegistry.class);
     private final List<AgentTraceEvent> events = new ArrayList<>();
-    private final AgentLoop loop = new AgentLoop(model, tools, events::add);
+    private final AgentRunRepository runs = mock(AgentRunRepository.class);
+    private final AgentLoop loop = new AgentLoop(model, tools, events::add, runs);
     private final AgentModel.ToolCall action = new AgentModel.ToolCall("search", JsonNodeFactory.instance.objectNode());
     private final ToolRegistry.Observation observation = new ToolRegistry.Observation(
             JsonNodeFactory.instance.objectNode().put("count", 2), List.of());
     private final AgentModel.ToolExchange exchange = new AgentModel.ToolExchange(action, observation);
     private final ToolInvocationContext allowed = new ToolInvocationContext(USER_ID, true);
+
+    @Test
+    void stopsAtFailedCheckpointForUntrackedChat() {
+        when(model.decide(REQUEST, List.of())).thenReturn(action);
+        var failure = new IllegalStateException("写入失败");
+        org.mockito.Mockito.doThrow(failure).when(runs).saveCheckpoint(org.mockito.ArgumentMatchers.any());
+
+        assertThat(catchThrowable(() -> loop.run(REQUEST, USER_ID))).isSameAs(failure);
+        var state = org.mockito.ArgumentCaptor.forClass(AgentRunState.class);
+        verify(runs).create(state.capture());
+        assertThat(state.getValue().runId()).isNotNull();
+        verify(runs).saveCheckpoint(state.getValue());
+        verify(model).decide(REQUEST, List.of());
+        verifyNoMoreInteractions(runs, model);
+        assertThat(events.getLast().type()).isEqualTo(Type.RUN_FAILED);
+    }
 
     @BeforeEach
     void allowToolExecution() {
@@ -207,7 +224,7 @@ class AgentLoopTest {
     @Test
     void tracerFailureDoesNotInterruptAgentRun() {
         AgentTracer brokenTracer = event -> { throw new IllegalStateException("trace down"); };
-        AgentLoop resilientLoop = new AgentLoop(model, tools, brokenTracer);
+        AgentLoop resilientLoop = new AgentLoop(model, tools, brokenTracer, runs);
         when(model.decide(eq(REQUEST), anyList())).thenReturn(new AgentModel.FinalAnswer("完成"));
 
         assertThat(resilientLoop.run(REQUEST, USER_ID)).isEqualTo(new AgentLoop.Result("completed", "完成"));

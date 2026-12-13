@@ -1,6 +1,8 @@
 package com.tongji.agent;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -167,14 +169,37 @@ public class AgentModel {
     }
 
     public record ToolCall(String name, ObjectNode arguments) implements Decision {
+        public ToolCall {
+            if (name == null || name.isBlank() || arguments == null) {
+                throw new IllegalArgumentException("Agent 工具调用数据无效");
+            }
+        }
     }
 
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "type")
+    @JsonSubTypes({
+            @JsonSubTypes.Type(value = ToolExchange.class, name = "tool_exchange"),
+            @JsonSubTypes.Type(value = UserGuidance.class, name = "user_guidance")
+    })
     public sealed interface HistoryEntry permits ToolExchange, UserGuidance {
     }
 
     public record ToolExchange(ToolCall toolCall, ToolRegistry.Observation observation) implements HistoryEntry {
+        public ToolExchange {
+            if (toolCall == null || observation == null || observation.data() == null
+                    || observation.images() == null
+                    || observation.images().stream().anyMatch(image -> image == null
+                    || image.index() < 0 || image.url() == null || image.url().isBlank())) {
+                throw new IllegalArgumentException("Agent 工具历史数据无效");
+            }
+        }
     }
 
     public record UserGuidance(String message) implements HistoryEntry {
+        public UserGuidance {
+            if (message == null) {
+                throw new IllegalArgumentException("Agent 用户指示数据无效");
+            }
+        }
     }
 }
