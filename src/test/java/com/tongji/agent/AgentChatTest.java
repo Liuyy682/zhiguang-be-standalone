@@ -97,12 +97,13 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withBadRequest;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
-@Import({AgentLoop.class, AgentModel.class, AgentCompletionClient.class, AgentRunRegistry.class, ToolRegistry.class,
+@Import({AgentRunService.class, AgentLoop.class, AgentModel.class, AgentCompletionClient.class, AgentRunRegistry.class, ToolRegistry.class,
         LoggingAgentTracer.class,
         PostContextTool.class, PostImagesTool.class, GenerateFeedbackReportTool.class,
         SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, ReadPostTool.class,
@@ -149,8 +150,52 @@ class AgentChatTest {
 
     @BeforeEach
     void resetTestFixtures() {
+        when(runs.submitGuidance(org.mockito.ArgumentMatchers.anyLong(), any(), any(), any()))
+                .thenReturn(AgentRunRegistry.Submission.NOT_FOUND);
         identityRequiredTool.reset();
         visionTransport.server().reset();
+    }
+
+    @Test
+    void asyncSubmissionQueuesWithoutCallingModelAndSupportsRetries() throws Exception {
+        String path = "/api/v1/agent/runs";
+        var owner = jwt().jwt(token -> token.claim("uid", USER_ID));
+        String body = objectMapper.writeValueAsString(Map.of("message", "生成反馈", "runId", RUN_ID));
+        mvc.perform(post(path).contentType(APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+        mvc.perform(post(path).with(owner).contentType(APPLICATION_JSON).content(body))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("queued"))
+                .andExpect(jsonPath("$.runId").value(RUN_ID.toString()));
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DuplicateKeyException("duplicate"))
+                .when(runs).create(any());
+        var state = AgentRunState.queued("生成反馈", USER_ID, RUN_ID);
+        when(runs.load(USER_ID, RUN_ID)).thenReturn(Optional.of(state));
+        mvc.perform(post(path).with(owner).contentType(APPLICATION_JSON).content(body))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.runId").value(RUN_ID.toString()));
+        mvc.perform(post(path).with(owner).contentType(APPLICATION_JSON).content(body.replace("生成反馈", "其他")))
+                .andExpect(status().isConflict());
+        when(runs.load(USER_ID, RUN_ID)).thenReturn(Optional.of(new AgentRunState("生成反馈", USER_ID, null)));
+        mvc.perform(post(path).with(owner).contentType(APPLICATION_JSON).content(body))
+                .andExpect(status().isConflict());
+        verifyNoInteractions(model);
+    }
+
+    @Test
+    void onlyOwnerCanReadTaskResultAndGuideTheAsyncRun() throws Exception {
+        String path = "/api/v1/agent/runs/" + RUN_ID;
+        UUID id = UUID.randomUUID();
+        when(runs.submitGuidance(USER_ID, RUN_ID, id, "补充")).thenReturn(AgentRunRegistry.Submission.ACCEPTED);
+        guidance(RUN_ID, id, "补充").andExpect(status().isAccepted());
+        var task = new AgentRunRepository.TaskView(UUID.randomUUID(), "succeeded",
+                objectMapper.createObjectNode().put("report", "报告"), null);
+        when(runs.getSnapshot(USER_ID, RUN_ID)).thenReturn(Optional.of(new AgentRunRepository.Snapshot(
+                RUN_ID, "waiting_task", null, null, task, List.of(id))));
+        mvc.perform(get(path)).andExpect(status().isUnauthorized());
+        mvc.perform(get(path).with(jwt().jwt(token -> token.claim("uid", 123L)))).andExpect(status().isNotFound());
+        mvc.perform(get(path).with(jwt().jwt(token -> token.claim("uid", USER_ID))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("waiting_task"))
+                .andExpect(jsonPath("$.answer").value(nullValue()))
+                .andExpect(jsonPath("$.task.result.report").value("报告"))
+                .andExpect(jsonPath("$.unappliedGuidanceIds[0]").value(id.toString()));
     }
 
     @Test

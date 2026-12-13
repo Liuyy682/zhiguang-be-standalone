@@ -15,7 +15,7 @@ import java.util.concurrent.ConcurrentMap;
 @Component
 public class AgentRunRegistry {
 
-    private static final int MAX_MESSAGES_PER_RUN = 8;
+    static final int MAX_MESSAGES_PER_RUN = 8;
 
     private final ConcurrentMap<RunKey, Run> runs = new ConcurrentHashMap<>();
 
@@ -48,7 +48,7 @@ public class AgentRunRegistry {
         private final RunKey key;
         private final Map<UUID, String> messages = new HashMap<>();
         private final ArrayDeque<Guidance> pending = new ArrayDeque<>();
-        private boolean closed;
+        private boolean accepting;
         private List<UUID> unappliedMessageIds;
 
         private Run(AgentRunRegistry registry, RunKey key) {
@@ -60,8 +60,13 @@ public class AgentRunRegistry {
             return key.runId();
         }
 
+        // 同步 Run 成功入库后才接收指令，避免同 ID 的异步 Run 被临时注册的同步请求遮蔽。
+        synchronized void activate() {
+            accepting = true;
+        }
+
         private synchronized Submission submit(UUID messageId, String message) {
-            if (closed) {
+            if (!accepting) {
                 return Submission.NOT_FOUND;
             }
             String existing = messages.get(messageId);
@@ -83,10 +88,10 @@ public class AgentRunRegistry {
         }
 
         public synchronized List<UUID> finish() {
-            if (closed) {
+            if (unappliedMessageIds != null) {
                 return unappliedMessageIds;
             }
-            closed = true;
+            accepting = false;
             unappliedMessageIds = pending.stream().map(Guidance::messageId).toList();
             pending.clear();
             registry.runs.remove(key, this);

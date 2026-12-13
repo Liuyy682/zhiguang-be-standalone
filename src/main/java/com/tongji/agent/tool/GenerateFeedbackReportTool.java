@@ -85,6 +85,11 @@ public class GenerateFeedbackReportTool implements AgentTool<GenerateFeedbackRep
     }
 
     @Override
+    public boolean supportsBackgroundExecution() {
+        return true;
+    }
+
+    @Override
     public Optional<Arguments> parseArguments(ObjectNode rawArgs) {
         if (rawArgs == null || !rawArgs.has("postId") || rawArgs.size() > 2
                 || (rawArgs.size() == 2 && !rawArgs.has("focus"))) {

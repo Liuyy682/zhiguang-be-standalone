@@ -3,6 +3,7 @@ package com.tongji.agent;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolRegistry;
+import com.tongji.agent.tool.ToolResult;
 import com.tongji.agent.trace.AgentTraceEvent;
 import com.tongji.agent.trace.AgentTraceEvent.Outcome;
 import com.tongji.agent.trace.AgentTraceEvent.Type;
@@ -58,7 +59,8 @@ class AgentLoopTest {
 
     @BeforeEach
     void allowToolExecution() {
-        when(tools.invoke(action.name(), action.arguments(), allowed)).thenReturn(Optional.of(observation));
+        when(tools.invoke(action.name(), action.arguments(), allowed))
+                .thenReturn(Optional.of(new ToolResult.Completed(observation)));
     }
 
     @Test
@@ -66,6 +68,7 @@ class AgentLoopTest {
         AgentRunRegistry registry = new AgentRunRegistry();
         UUID runId = UUID.randomUUID();
         AgentRunRegistry.Run run = registry.open(USER_ID, runId).orElseThrow();
+        run.activate();
         AgentRunState state = new AgentRunState(REQUEST, USER_ID, run);
         List<List<AgentModel.HistoryEntry>> histories = new ArrayList<>();
         when(model.decide(eq(REQUEST), anyList())).thenAnswer(invocation -> {
@@ -169,7 +172,8 @@ class AgentLoopTest {
         ToolRegistry.Observation rejection = new ToolRegistry.Observation(
                 JsonNodeFactory.instance.objectNode(), List.of(), null, true);
         when(model.decide(eq(REQUEST), anyList())).thenReturn(action, new AgentModel.FinalAnswer("已拒绝"));
-        when(tools.invoke(action.name(), action.arguments(), allowed)).thenReturn(Optional.of(rejection));
+        when(tools.invoke(action.name(), action.arguments(), allowed))
+                .thenReturn(Optional.of(new ToolResult.Completed(rejection)));
 
         assertThat(loop.run(rejected)).isEqualTo(new AgentLoop.Result("completed", "已拒绝"));
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
@@ -186,7 +190,8 @@ class AgentLoopTest {
         AgentRunState terminal = new AgentRunState(REQUEST, USER_ID, null);
         ToolRegistry.Observation terminalObservation = new ToolRegistry.Observation(
                 JsonNodeFactory.instance.objectNode(), List.of(), "终态答案", false);
-        when(tools.invoke(action.name(), action.arguments(), allowed)).thenReturn(Optional.of(terminalObservation));
+        when(tools.invoke(action.name(), action.arguments(), allowed))
+                .thenReturn(Optional.of(new ToolResult.Completed(terminalObservation)));
         assertThat(loop.run(terminal)).isEqualTo(new AgentLoop.Result("completed", "终态答案"));
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
                 Type.TOOL_COMPLETED, Type.RUN_COMPLETED);
@@ -228,5 +233,28 @@ class AgentLoopTest {
         when(model.decide(eq(REQUEST), anyList())).thenReturn(new AgentModel.FinalAnswer("完成"));
 
         assertThat(resilientLoop.run(REQUEST, USER_ID)).isEqualTo(new AgentLoop.Result("completed", "完成"));
+    }
+
+    @Test
+    void asyncBackgroundToolSuspendsWithCheckpointAndPendingTrace() {
+        UUID runId = UUID.randomUUID();
+        AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
+                0, null, 1, AgentRunState.queued(REQUEST, USER_ID, runId).checkpoint(), AgentRunState.Mode.ASYNC);
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(action);
+        when(tools.invoke(eq(action.name()), eq(action.arguments()),
+                eq(new ToolInvocationContext(USER_ID, true, AgentRunState.Mode.ASYNC))))
+                .thenReturn(Optional.of(new ToolResult.Pending(runId)));
+
+        loop.step(state);
+
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.WAITING_TASK);
+        assertThat(state.pendingToolCall()).isEqualTo(new AgentCheckpoint.PendingToolCall(runId, action));
+        assertThat(state.checkpoint().pendingToolCall()).isEqualTo(state.pendingToolCall());
+        verify(runs).pendingGuidance(USER_ID, runId);
+        verify(runs).suspendWithTask(state);
+        verifyNoMoreInteractions(runs);
+        assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
+                Type.TOOL_STARTED, Type.TOOL_PENDING, Type.RUN_WAITING_TASK)
+                .doesNotContain(Type.TOOL_COMPLETED);
     }
 }

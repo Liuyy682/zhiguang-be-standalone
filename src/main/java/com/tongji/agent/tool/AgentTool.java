@@ -20,4 +20,8 @@ public interface AgentTool<A, R extends Record> {
     default String terminalAnswer(R observation) {
         return null;
     }
+
+    default boolean supportsBackgroundExecution() {
+        return false;
+    }
 }

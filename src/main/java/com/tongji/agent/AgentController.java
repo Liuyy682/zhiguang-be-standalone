@@ -12,6 +12,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -32,8 +33,11 @@ public class AgentController {
     private final AgentLoop agentLoop;
     private final JwtService jwtService;
     private final AgentRunRegistry runRegistry;
+    private final AgentRunService runs;
 
-    public AgentController(AgentLoop agentLoop, JwtService jwtService, AgentRunRegistry runRegistry) {
+    public AgentController(AgentLoop agentLoop, JwtService jwtService, AgentRunRegistry runRegistry,
+                           AgentRunService runs) {
+        this.runs = runs;
         this.agentLoop = agentLoop;
         this.jwtService = jwtService;
         this.runRegistry = runRegistry;
@@ -61,6 +65,25 @@ public class AgentController {
         }
     }
 
+    @PostMapping(path = "/runs", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<AgentRunService.Submission> submit(@AuthenticationPrincipal Jwt jwt,
+                                                            @Valid @RequestBody ChatRequest request) {
+        UUID id = request.runId() == null ? UUID.randomUUID() : UUID.fromString(request.runId());
+        return ResponseEntity.accepted().body(runs.submit(jwtService.extractUserId(jwt), id, request.message()));
+    }
+
+    @GetMapping("/runs/{runId}")
+    public ResponseEntity<?> get(@AuthenticationPrincipal Jwt jwt, @PathVariable String runId) {
+        if (!RUN_ID_PATTERN.matcher(runId).matches()) {
+            return error(HttpStatus.BAD_REQUEST, "BAD_REQUEST", "runId 必须为 UUID");
+        }
+        var snapshot = runs.get(jwtService.extractUserId(jwt), UUID.fromString(runId));
+        if (snapshot.isEmpty()) {
+            return error(HttpStatus.NOT_FOUND, "AGENT_RUN_NOT_FOUND", "未找到 Agent 运行");
+        }
+        return ResponseEntity.ok(snapshot.get());
+    }
+
     @PostMapping(path = "/runs/{runId}/guidance", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<?> submitGuidance(@AuthenticationPrincipal Jwt jwt, @PathVariable String runId,
                                             @Valid @RequestBody GuidanceRequest request) {
@@ -68,7 +91,7 @@ public class AgentController {
             return error(HttpStatus.BAD_REQUEST, "BAD_REQUEST", "runId 必须为 UUID");
         }
 
-        return switch (runRegistry.submit(jwtService.extractUserId(jwt), UUID.fromString(runId),
+        return switch (runs.guide(jwtService.extractUserId(jwt), UUID.fromString(runId),
                 UUID.fromString(request.messageId()), request.message())) {
             case ACCEPTED -> ResponseEntity.accepted().build();
             case NOT_FOUND -> error(HttpStatus.NOT_FOUND, "AGENT_RUN_NOT_FOUND", "未找到活动的 Agent 运行");

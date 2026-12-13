@@ -23,9 +23,11 @@ public record AgentTraceEvent(
         MODEL_FAILED,
         TOOL_STARTED,
         TOOL_COMPLETED,
+        TOOL_PENDING,
         TOOL_FAILED,
         RUN_COMPLETED,
         RUN_STEP_LIMIT,
+        RUN_WAITING_TASK,
         RUN_FAILED
     }
 
@@ -35,6 +37,7 @@ public record AgentTraceEvent(
         EXECUTED,
         REJECTED,
         STEP_LIMIT,
-        TERMINAL_ANSWER
+        TERMINAL_ANSWER,
+        PENDING
     }
 }

@@ -1,0 +1,93 @@
+package com.tongji.agent;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tongji.agent.tool.GenerateFeedbackReportTool;
+import com.tongji.agent.tool.ToolInvocationContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.TaskRejectedException;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.stereotype.Component;
+
+import java.util.List;
+import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.IntFunction;
+
+@Component
+public class AgentScheduler {
+    private static final Logger log = LoggerFactory.getLogger(AgentScheduler.class);
+    private final AgentRunRepository repository;
+    private final AgentLoop loop;
+    private final GenerateFeedbackReportTool report;
+    private final ObjectMapper mapper;
+    private final ThreadPoolTaskExecutor runExecutor;
+    private final ThreadPoolTaskExecutor taskExecutor;
+
+    public AgentScheduler(AgentRunRepository repository, AgentLoop loop, GenerateFeedbackReportTool report,
+                          ObjectMapper mapper, @Qualifier("agentRunExecutor") ThreadPoolTaskExecutor runExecutor,
+                          @Qualifier("agentTaskExecutor") ThreadPoolTaskExecutor taskExecutor) {
+        this.repository = repository;
+        this.loop = loop;
+        this.report = report;
+        this.mapper = mapper;
+        this.runExecutor = runExecutor;
+        this.taskExecutor = taskExecutor;
+    }
+
+    @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
+    public void pollRuns() {
+        dispatch(runExecutor, repository::queuedRuns, key -> repository.claimRun(key).ifPresent(this::run));
+    }
+
+    @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
+    public void pollTasks() {
+        dispatch(taskExecutor, repository::pendingTasks, id -> repository.claimTask(id).ifPresent(this::execute));
+    }
+
+    // 在线程内认领，线程池满时数据库里的记录仍可由下次扫描处理。
+    private static <T> void dispatch(ThreadPoolTaskExecutor executor, IntFunction<List<T>> scan, Consumer<T> claim) {
+        int available = executor.getMaxPoolSize() - executor.getActiveCount();
+        if (available <= 0) {
+            return;
+        }
+        for (T key : scan.apply(available)) {
+            try {
+                executor.execute(() -> claim.accept(key));
+            } catch (TaskRejectedException full) {
+                return;
+            }
+        }
+    }
+
+    private void run(AgentRunState state) {
+        try {
+            loop.run(state);
+        } catch (RuntimeException failure) {
+            log.error("Agent 运行失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
+            repository.failRun(state, "Agent 运行失败");
+        }
+    }
+
+    private void execute(AgentRunRepository.Task task) {
+        UUID id = task.taskId();
+        ObjectNode result;
+        try {
+            if (!report.definition().name().equals(task.toolName())) {
+                throw new IllegalArgumentException("不支持的后台工具");
+            }
+            var arguments = report.parseArguments(task.input())
+                    .orElseThrow(() -> new IllegalArgumentException("反馈报告任务参数无效"));
+            // 直接执行现有工具，沿用其读取帖子时的权限复查。
+            result = mapper.valueToTree(report.execute(arguments, new ToolInvocationContext(task.userId(), true, AgentRunState.Mode.ASYNC)));
+        } catch (RuntimeException failure) {
+            log.error("反馈报告执行失败 taskId={} runId={} errorType={}", id, task.runId(), failure.getClass().getSimpleName());
+            repository.failTask(id, "反馈报告生成失败");
+            return;
+        }
+        repository.succeedTask(id, result);
+    }
+}

@@ -1,16 +1,23 @@
 package com.tongji.agent;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
-
-import org.springframework.stereotype.Repository;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.stereotype.Repository;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -18,15 +25,13 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Repository
 public class JdbcAgentRunRepository implements AgentRunRepository {
 
-    private static final String INSERT = """
-            INSERT INTO agent_run
-                (user_id, run_id, status, message, checkpoint_json, decision_count, answer, version)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """;
+    private static final String STATE_COLUMNS = "user_id, run_id, status, message, checkpoint_json, "
+            + "decision_count, answer, version, execution_mode, error_message";
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
     private final TransactionTemplate transaction;
+    private final TransactionTemplate snapshotTransaction;
 
     public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper) {
         this.jdbc = jdbc;
@@ -35,15 +40,24 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         if (dataSource == null) {
             throw new IllegalArgumentException("AgentRunRepository 需要配置数据源");
         }
-        this.transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
+        this.transaction = new TransactionTemplate(manager);
         this.transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.snapshotTransaction = new TransactionTemplate(manager);
+        this.snapshotTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.snapshotTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
     @Override
     public void create(AgentRunState state) {
-        transaction.executeWithoutResult(tx -> jdbc.update(INSERT,
+        transaction.executeWithoutResult(tx -> jdbc.update("""
+                        INSERT INTO agent_run
+                            (user_id, run_id, status, message, checkpoint_json, decision_count, answer,
+                             execution_mode, error_message, version)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                        """,
                 state.userId(), state.runId().toString(), state.status().name(), state.message(),
-                serialize(state.checkpoint()), state.decisionCount(), state.answer(), state.version()));
+                serialize(state.checkpoint()), state.decisionCount(), state.answer(), state.mode().name(), state.version()));
     }
 
     @Override
@@ -51,71 +65,315 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         if (state.status() != AgentRunState.Status.RUNNING) {
             throw new IllegalArgumentException("只能保存进行中的 Agent 检查点");
         }
-        update(state);
+        updateState(state);
     }
 
     @Override
     public void complete(AgentRunState state) {
-        if (state.status() == AgentRunState.Status.RUNNING) {
+        if (state.status() != AgentRunState.Status.COMPLETED && state.status() != AgentRunState.Status.STEP_LIMIT) {
             throw new IllegalArgumentException("只能提交已结束的 Agent 运行");
         }
-        update(state);
+        updateState(state);
     }
 
-    private void update(AgentRunState state) {
+    private void updateState(AgentRunState state) {
         transaction.executeWithoutResult(tx -> {
-            int updated = jdbc.update("""
-                        UPDATE agent_run
-                        SET status = ?, checkpoint_json = ?, decision_count = ?,
-                            answer = ?, version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
-                        WHERE user_id = ? AND run_id = ? AND version = ? AND status = 'RUNNING'
-                        """,
-                state.status().name(), serialize(state.checkpoint()),
-                state.decisionCount(), state.answer(), state.userId(), state.runId().toString(), state.version());
-            if (updated != 1) {
-                throw new OptimisticLockingFailureException("Agent 运行版本冲突或状态已结束: " + state.runId());
-            }
+            persistState(state);
+            markGuidanceApplied(state);
+        });
+        state.incrementVersion();
+    }
+
+    private void persistState(AgentRunState state) {
+        int updated = jdbc.update("""
+                            UPDATE agent_run
+                            SET status = ?, checkpoint_json = ?, decision_count = ?, answer = ?,
+                                error_message = NULL,
+                                version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
+                            WHERE user_id = ? AND run_id = ? AND version = ? AND status = 'RUNNING'
+                              AND execution_mode = ?
+                            """,
+                    state.status().name(), serialize(state.checkpoint()), state.decisionCount(), state.answer(),
+                    state.userId(), state.runId().toString(), state.version(), state.mode().name());
+        requireOne(updated, state.runId(), "Agent 运行版本冲突或状态已变化");
+    }
+
+    @Override
+    public Optional<AgentRunState> load(long userId, UUID runId) {
+        return jdbc.query("SELECT " + STATE_COLUMNS + " FROM agent_run WHERE user_id = ? AND run_id = ?",
+                STATE_MAPPER, userId, runId.toString()).stream().findFirst();
+    }
+
+    @Override
+    public void suspendWithTask(AgentRunState state) {
+        if (state.status() != AgentRunState.Status.WAITING_TASK || state.mode() != AgentRunState.Mode.ASYNC
+                || state.pendingToolCall() == null) {
+            throw new IllegalArgumentException("只能为异步运行提交带工具任务的挂起检查点");
+        }
+        AgentCheckpoint.PendingToolCall pending = state.pendingToolCall();
+        transaction.executeWithoutResult(tx -> {
+            persistState(state);
+            jdbc.update("""
+                            INSERT INTO agent_task
+                                (task_id, user_id, run_id, tool_name, input_json, status)
+                            VALUES (?, ?, ?, ?, ?, 'PENDING')
+                            """,
+                    pending.taskId().toString(), state.userId(), state.runId().toString(),
+                    pending.call().name(), serialize(pending.call().arguments()));
+            markGuidanceApplied(state);
         });
         state.incrementVersion();
     }
 
     @Override
-    public Optional<AgentRunState> load(long userId, UUID runId) {
+    public List<AgentRunRegistry.Guidance> pendingGuidance(long userId, UUID runId) {
         return jdbc.query("""
-                        SELECT user_id, run_id, status, message, checkpoint_json, decision_count, answer, version
-                        FROM agent_run WHERE user_id = ? AND run_id = ?
+                        SELECT message_id, message FROM agent_guidance
+                        WHERE user_id = ? AND run_id = ? AND applied_at IS NULL ORDER BY id
                         """,
-                this::mapState, userId, runId.toString()).stream().findFirst();
+                (rs, rowNum) -> new AgentRunRegistry.Guidance(UUID.fromString(rs.getString("message_id")),
+                        rs.getString("message")), userId, runId.toString());
     }
 
-    private AgentRunState mapState(java.sql.ResultSet rs, int rowNum) throws java.sql.SQLException {
-        String snapshot = rs.getString("checkpoint_json");
-        final AgentCheckpoint checkpoint;
+    @Override
+    public AgentRunRegistry.Submission submitGuidance(long userId, UUID runId, UUID messageId, String message) {
+        if (messageId == null || message == null) {
+            throw new IllegalArgumentException("Agent 指令数据无效");
+        }
+        return transaction.execute(tx -> {
+            List<RunLock> locked = jdbc.query("""
+                            SELECT execution_mode, status, checkpoint_json FROM agent_run
+                            WHERE user_id = ? AND run_id = ? FOR UPDATE
+                            """,
+                    (rs, rowNum) -> new RunLock(rs.getString("execution_mode"), rs.getString("status"),
+                            readCheckpoint(rs.getString("checkpoint_json"))), userId, runId.toString());
+            if (locked.isEmpty() || !AgentRunState.Mode.ASYNC.name().equals(locked.get(0).mode())) {
+                return AgentRunRegistry.Submission.NOT_FOUND;
+            }
+            RunLock run = locked.get(0);
+            List<String> existing = jdbc.query("""
+                            SELECT message FROM agent_guidance
+                            WHERE user_id = ? AND run_id = ? AND message_id = ?
+                            """,
+                    (rs, rowNum) -> rs.getString(1), userId, runId.toString(), messageId.toString());
+            if (!existing.isEmpty()) {
+                return existing.get(0).equals(message)
+                        ? AgentRunRegistry.Submission.ACCEPTED : AgentRunRegistry.Submission.CONFLICT;
+            }
+            if (isTerminal(run.status())) {
+                return AgentRunRegistry.Submission.NOT_FOUND;
+            }
+
+            if (AgentRunState.Status.WAITING_TASK.name().equals(run.status())) {
+                AgentCheckpoint.PendingToolCall pending = run.checkpoint().pendingToolCall();
+                if (pending == null) {
+                    return AgentRunRegistry.Submission.NOT_FOUND;
+                }
+                List<String> taskStatuses = jdbc.query("""
+                                SELECT status FROM agent_task WHERE task_id = ? AND user_id = ? AND run_id = ? FOR UPDATE
+                                """,
+                        (rs, rowNum) -> rs.getString(1), pending.taskId().toString(), userId, runId.toString());
+                if (taskStatuses.isEmpty() || isTaskTerminal(taskStatuses.get(0))) {
+                    return AgentRunRegistry.Submission.NOT_FOUND;
+                }
+            }
+
+            Integer count = jdbc.queryForObject("""
+                            SELECT COUNT(*) FROM agent_guidance WHERE user_id = ? AND run_id = ?
+                            """, Integer.class, userId, runId.toString());
+            if (count != null && count >= AgentRunRegistry.MAX_MESSAGES_PER_RUN) {
+                return AgentRunRegistry.Submission.LIMIT_REACHED;
+            }
+            jdbc.update("""
+                            INSERT INTO agent_guidance (user_id, run_id, message_id, message)
+                            VALUES (?, ?, ?, ?)
+                            """, userId, runId.toString(), messageId.toString(), message);
+            return AgentRunRegistry.Submission.ACCEPTED;
+        });
+    }
+
+    @Override
+    public Optional<Snapshot> getSnapshot(long userId, UUID runId) {
+        return snapshotTransaction.execute(tx -> jdbc.query("SELECT " + STATE_COLUMNS + " FROM agent_run "
+                                + "WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC'",
+                        (rs, rowNum) -> mapSnapshot(rs), userId, runId.toString()).stream().findFirst());
+    }
+
+    private Snapshot mapSnapshot(ResultSet rs) throws SQLException {
+        AgentCheckpoint checkpoint = readCheckpoint(rs.getString("checkpoint_json"));
+        AgentCheckpoint.PendingToolCall pending = checkpoint.pendingToolCall();
+        TaskView task = null;
+        if (pending != null) {
+            List<TaskView> views = jdbc.query("""
+                            SELECT status, result_json, error_message FROM agent_task
+                            WHERE task_id = ? AND user_id = ? AND run_id = ?
+                            """,
+                    (taskRs, rowNum) -> new TaskView(pending.taskId(), lower(taskRs.getString("status")),
+                            readObject(taskRs.getString("result_json")), taskRs.getString("error_message")),
+                    pending.taskId().toString(), rs.getLong("user_id"), rs.getString("run_id"));
+            if (!views.isEmpty()) task = views.get(0);
+        }
+        List<UUID> unapplied = jdbc.query("""
+                        SELECT message_id FROM agent_guidance
+                        WHERE user_id = ? AND run_id = ? AND applied_at IS NULL ORDER BY id
+                        """,
+                (guidanceRs, rowNum) -> UUID.fromString(guidanceRs.getString(1)),
+                rs.getLong("user_id"), rs.getString("run_id"));
+        return new Snapshot(UUID.fromString(rs.getString("run_id")), lower(rs.getString("status")),
+                rs.getString("answer"), rs.getString("error_message"), task, unapplied);
+    }
+
+    @Override
+    public List<RunKey> queuedRuns(int limit) {
+        if (limit <= 0) return List.of();
+        return jdbc.query("""
+                        SELECT user_id, run_id FROM agent_run
+                        WHERE execution_mode = 'ASYNC' AND status = 'QUEUED'
+                        ORDER BY created_at, user_id, run_id LIMIT ?
+                        """,
+                (rs, rowNum) -> new RunKey(rs.getLong("user_id"), UUID.fromString(rs.getString("run_id"))), limit);
+    }
+
+    @Override
+    public Optional<AgentRunState> claimRun(RunKey key) {
+        return transaction.execute(tx -> {
+            int updated = jdbc.update("""
+                    UPDATE agent_run SET status = 'RUNNING', version = version + 1
+                    WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' AND status = 'QUEUED'
+                    """, key.userId(), key.runId().toString());
+            return updated == 1 ? load(key.userId(), key.runId()) : Optional.empty();
+        });
+    }
+
+    @Override
+    public void failRun(AgentRunState state, String error) {
+        if (error == null || error.isBlank()) throw new IllegalArgumentException("Agent 运行错误信息不能为空");
+        transaction.executeWithoutResult(tx -> {
+            int updated = jdbc.update("""
+                            UPDATE agent_run SET status = 'FAILED', error_message = ?,
+                                version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
+                            WHERE user_id = ? AND run_id = ? AND version = ?
+                              AND status = 'RUNNING' AND execution_mode = 'ASYNC'
+                            """, error, state.userId(), state.runId().toString(), state.version());
+            requireOne(updated, state.runId(), "Agent 运行版本冲突或状态已结束");
+        });
+    }
+
+    @Override
+    public List<UUID> pendingTasks(int limit) {
+        if (limit <= 0) return List.of();
+        return jdbc.query("""
+                        SELECT task_id FROM agent_task WHERE status = 'PENDING'
+                        ORDER BY created_at, task_id LIMIT ?
+                        """,
+                (rs, rowNum) -> UUID.fromString(rs.getString(1)), limit);
+    }
+
+    @Override
+    public Optional<Task> claimTask(UUID taskId) {
+        return transaction.execute(tx -> {
+            int updated = jdbc.update("""
+                            UPDATE agent_task SET status = 'RUNNING', updated_at = CURRENT_TIMESTAMP(3)
+                            WHERE task_id = ? AND status = 'PENDING'
+                            """, taskId.toString());
+            if (updated != 1) return Optional.empty();
+            return jdbc.query("""
+                            SELECT task_id, user_id, run_id, tool_name, input_json FROM agent_task WHERE task_id = ?
+                            """,
+                    (rs, rowNum) -> new Task(UUID.fromString(rs.getString("task_id")), rs.getLong("user_id"),
+                            UUID.fromString(rs.getString("run_id")), rs.getString("tool_name"),
+                            readObject(rs.getString("input_json"))), taskId.toString()).stream().findFirst();
+        });
+    }
+
+    @Override
+    public void succeedTask(UUID taskId, ObjectNode result) {
+        if (result == null) throw new IllegalArgumentException("Agent 任务结果不能为空");
+        int updated = jdbc.update("""
+                        UPDATE agent_task SET status = 'SUCCEEDED', result_json = ?, error_message = NULL,
+                            updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE task_id = ? AND status = 'RUNNING'
+                        """, serialize(result), taskId.toString());
+        if (updated != 1) throw new OptimisticLockingFailureException("Agent 任务已被认领或结束: " + taskId);
+    }
+
+    @Override
+    public void failTask(UUID taskId, String error) {
+        if (error == null || error.isBlank()) throw new IllegalArgumentException("Agent 任务错误信息不能为空");
+        int updated = jdbc.update("""
+                        UPDATE agent_task SET status = 'FAILED', error_message = ?,
+                            updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE task_id = ? AND status = 'RUNNING'
+                        """, error, taskId.toString());
+        if (updated != 1) throw new OptimisticLockingFailureException("Agent 任务已被认领或结束: " + taskId);
+    }
+
+    private void markGuidanceApplied(AgentRunState state) {
+        List<UUID> ids = state.appliedGuidanceIds();
+        if (ids.isEmpty()) return;
+        String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+        List<Object> args = new ArrayList<>();
+        args.add(state.userId());
+        args.add(state.runId().toString());
+        ids.forEach(id -> args.add(id.toString()));
+        int count = jdbc.update("UPDATE agent_guidance SET applied_at = CURRENT_TIMESTAMP(3) "
+                + "WHERE user_id = ? AND run_id = ? AND applied_at IS NULL AND message_id IN (" + placeholders + ")",
+                args.toArray());
+        if (count != ids.size()) {
+            throw new OptimisticLockingFailureException("Agent 引导指令已应用或不存在: " + state.runId());
+        }
+    }
+
+    private final RowMapper<AgentRunState> STATE_MAPPER = (rs, rowNum) -> AgentRunState.restore(
+            UUID.fromString(rs.getString("run_id")), rs.getLong("user_id"), rs.getString("message"),
+            AgentRunState.Status.valueOf(rs.getString("status")), rs.getInt("decision_count"),
+            rs.getString("answer"), rs.getLong("version"), readCheckpoint(rs.getString("checkpoint_json")),
+            AgentRunState.Mode.valueOf(rs.getString("execution_mode")));
+
+    private AgentCheckpoint readCheckpoint(String json) {
         try {
-            checkpoint = mapper.readValue(snapshot, AgentCheckpoint.class);
+            return mapper.readValue(json, AgentCheckpoint.class);
         } catch (IOException e) {
             throw new IllegalStateException("Agent 运行检查点格式无效", e);
         }
+    }
+
+    private ObjectNode readObject(String json) {
+        if (json == null) return null;
         try {
-            return AgentRunState.restore(
-                    UUID.fromString(rs.getString("run_id")),
-                    rs.getLong("user_id"),
-                    rs.getString("message"),
-                    AgentRunState.Status.valueOf(rs.getString("status")),
-                    rs.getInt("decision_count"),
-                    rs.getString("answer"),
-                    rs.getLong("version"),
-                    checkpoint);
-        } catch (IllegalArgumentException e) {
-            throw new IllegalStateException("Agent 运行记录格式无效", e);
+            JsonNode value = mapper.readTree(json);
+            if (!(value instanceof ObjectNode object)) throw new IllegalStateException("Agent 任务 JSON 格式无效");
+            return object;
+        } catch (IOException e) {
+            throw new IllegalStateException("Agent 任务 JSON 格式无效", e);
         }
     }
 
-    private String serialize(AgentCheckpoint checkpoint) {
+    private String serialize(Object value) {
         try {
-            return mapper.writeValueAsString(checkpoint);
+            return mapper.writeValueAsString(value);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Agent 运行检查点无法序列化", e);
+            throw new IllegalStateException("Agent 数据无法序列化", e);
         }
     }
+
+    private static void requireOne(int updated, UUID runId, String message) {
+        if (updated != 1) throw new OptimisticLockingFailureException(message + ": " + runId);
+    }
+
+    private static boolean isTerminal(String status) {
+        return AgentRunState.Status.COMPLETED.name().equals(status)
+                || AgentRunState.Status.STEP_LIMIT.name().equals(status)
+                || AgentRunState.Status.FAILED.name().equals(status);
+    }
+
+    private static boolean isTaskTerminal(String status) {
+        return "SUCCEEDED".equals(status) || "FAILED".equals(status);
+    }
+
+    private static String lower(String status) {
+        return status == null ? null : status.toLowerCase(Locale.ROOT);
+    }
+
+    private record RunLock(String mode, String status, AgentCheckpoint checkpoint) { }
 }

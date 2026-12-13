@@ -2,6 +2,7 @@ package com.tongji.agent.tool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tongji.agent.AgentRunState;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -43,9 +44,8 @@ class ToolRegistryTest {
         var tool = new CountingTool(true);
         var registry = new ToolRegistry(List.of(tool), objectMapper);
 
-        ToolRegistry.Observation result = registry.invoke("counting", arguments("sample"),
-                        new ToolInvocationContext(31L, true))
-                .orElseThrow();
+        ToolRegistry.Observation result = completed(registry.invoke("counting", arguments("sample"),
+                new ToolInvocationContext(31L, true)).orElseThrow());
         ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
@@ -78,9 +78,8 @@ class ToolRegistryTest {
 
         assertThat(registry.definitions()).containsExactly(tool.definition());
 
-        ToolRegistry.Observation result = registry.invoke("counting", arguments("typed value"),
-                        new ToolInvocationContext(31L, true))
-                .orElseThrow();
+        ToolRegistry.Observation result = completed(registry.invoke("counting", arguments("typed value"),
+                new ToolInvocationContext(31L, true)).orElseThrow());
         ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
@@ -91,18 +90,56 @@ class ToolRegistryTest {
         assertThat(tool.executionCalls.get()).isEqualTo(1);
     }
 
+    @Test
+    void asyncBackgroundToolReturnsPendingOnlyAfterArgumentsAndAuthorization() {
+        var tool = new CountingTool(false, true);
+        var registry = new ToolRegistry(List.of(tool), objectMapper);
+
+        ToolResult result = registry.invoke("counting", arguments("sample"),
+                new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC)).orElseThrow();
+
+        assertThat(result).isInstanceOf(ToolResult.Pending.class);
+        assertThat(((ToolResult.Pending) result).operationId()).isNotNull();
+        assertThat(tool.authorizationCalls.get()).isOne();
+        assertThat(tool.executionCalls.get()).isZero();
+    }
+
+    @Test
+    void asyncBackgroundToolReturnsAuthorizationRejectionAsCompletedObservation() {
+        var tool = new CountingTool(true, true);
+        var registry = new ToolRegistry(List.of(tool), objectMapper);
+
+        ToolResult result = registry.invoke("counting", arguments("sample"),
+                new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC)).orElseThrow();
+
+        assertThat(result).isInstanceOf(ToolResult.Completed.class);
+        assertThat(completed(result).authorizationRejected()).isTrue();
+        assertThat(tool.authorizationCalls.get()).isOne();
+        assertThat(tool.executionCalls.get()).isZero();
+    }
+
     private ObjectNode arguments(String value) {
         return objectMapper.createObjectNode().put("value", value);
     }
 
+    private static ToolRegistry.Observation completed(ToolResult result) {
+        return ((ToolResult.Completed) result).observation();
+    }
+
     private static final class CountingTool implements AgentTool<Arguments, Observation> {
         private final boolean rejectAuthorization;
+        private final boolean background;
         private final AtomicInteger authorizationCalls = new AtomicInteger();
         private final AtomicInteger executionCalls = new AtomicInteger();
         private Arguments lastArguments;
 
         private CountingTool(boolean rejectAuthorization) {
+            this(rejectAuthorization, false);
+        }
+
+        private CountingTool(boolean rejectAuthorization, boolean background) {
             this.rejectAuthorization = rejectAuthorization;
+            this.background = background;
         }
 
         @Override
@@ -132,6 +169,11 @@ class ToolRegistryTest {
             executionCalls.incrementAndGet();
             lastArguments = args;
             return new Observation("accepted", args.value());
+        }
+
+        @Override
+        public boolean supportsBackgroundExecution() {
+            return background;
         }
     }
 

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.tongji.agent.tool.PostImagesTool;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolRegistry;
+import com.tongji.agent.tool.ToolResult;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.dao.DuplicateKeyException;
@@ -68,8 +69,10 @@ class AgentCheckpointRecoveryTest {
         var body = new ToolRegistry.Observation(mapper.createObjectNode().put("title", "正文"), List.of());
         var replies = new ToolRegistry.Observation(mapper.createObjectNode().put("text", "评论"), List.of());
         var tools = mock(ToolRegistry.class);
-        when(tools.invoke(post.name(), post.arguments(), context)).thenReturn(Optional.of(body));
-        when(tools.invoke(comments.name(), comments.arguments(), context)).thenReturn(Optional.of(replies));
+        when(tools.invoke(post.name(), post.arguments(), context))
+                .thenReturn(Optional.of(new ToolResult.Completed(body)));
+        when(tools.invoke(comments.name(), comments.arguments(), context))
+                .thenReturn(Optional.of(new ToolResult.Completed(replies)));
         var model = mock(AgentModel.class);
         when(model.decide(eq(state.message()), anyList())).thenReturn(post, comments)
                 .thenThrow(new IllegalStateException("模型不可用"));
@@ -129,7 +132,8 @@ class AgentCheckpointRecoveryTest {
         ToolInvocationContext allowed = new ToolInvocationContext(USER_ID, true);
         ToolInvocationContext denied = new ToolInvocationContext(USER_ID, false);
         when(tools.invoke(eq(call.name()), eq(call.arguments()), eq(allowed)))
-                .thenReturn(Optional.of(new ToolRegistry.Observation(JsonNodeFactory.instance.objectNode(), List.of())));
+                .thenReturn(Optional.of(new ToolResult.Completed(
+                        new ToolRegistry.Observation(JsonNodeFactory.instance.objectNode(), List.of()))));
         when(tools.invoke(eq(call.name()), eq(call.arguments()), eq(denied))).thenReturn(Optional.empty());
 
         var loop = new AgentLoop(model, tools, event -> { }, repository);
@@ -140,6 +144,15 @@ class AgentCheckpointRecoveryTest {
                 .invoke(eq(call.name()), eq(call.arguments()), eq(allowed));
         org.mockito.Mockito.verify(tools).invoke(eq(call.name()), eq(call.arguments()), eq(denied));
         assertThat(repository.load(USER_ID, runId).orElseThrow().status()).isEqualTo(AgentRunState.Status.STEP_LIMIT);
+    }
+
+    @Test
+    void loadsLegacyCheckpointWithoutPendingToolCall() {
+        var state = create("旧快照");
+        jdbc.update("UPDATE agent_run SET checkpoint_json = JSON_REMOVE(checkpoint_json, '$.pendingToolCall') "
+                + "WHERE user_id = ? AND run_id = ?", USER_ID, runId.toString());
+        assertThat(repository.load(USER_ID, runId).orElseThrow().checkpoint()).isEqualTo(state.checkpoint());
+        assertThat(repository.getSnapshot(USER_ID, runId)).isEmpty();
     }
 
     @Test
