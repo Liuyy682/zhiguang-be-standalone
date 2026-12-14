@@ -4,16 +4,29 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.tool.GenerateFeedbackReportTool;
 import com.tongji.agent.tool.ToolInvocationContext;
+import org.springframework.ai.retry.TransientAiException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
 
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
+import java.sql.SQLTransientConnectionException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeoutException;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
 
@@ -26,16 +39,23 @@ public class AgentScheduler {
     private final ObjectMapper mapper;
     private final ThreadPoolTaskExecutor runExecutor;
     private final ThreadPoolTaskExecutor taskExecutor;
+    private final TaskScheduler leaseScheduler;
+    private final AgentTaskProperties properties;
+    private final String owner = UUID.randomUUID().toString();
 
     public AgentScheduler(AgentRunRepository repository, AgentLoop loop, GenerateFeedbackReportTool report,
                           ObjectMapper mapper, @Qualifier("agentRunExecutor") ThreadPoolTaskExecutor runExecutor,
-                          @Qualifier("agentTaskExecutor") ThreadPoolTaskExecutor taskExecutor) {
+                          @Qualifier("agentTaskExecutor") ThreadPoolTaskExecutor taskExecutor,
+                          @Qualifier("agentLeaseScheduler") TaskScheduler leaseScheduler,
+                          AgentTaskProperties properties) {
         this.repository = repository;
         this.loop = loop;
         this.report = report;
         this.mapper = mapper;
         this.runExecutor = runExecutor;
         this.taskExecutor = taskExecutor;
+        this.leaseScheduler = leaseScheduler;
+        this.properties = properties;
     }
 
     @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
@@ -45,11 +65,13 @@ public class AgentScheduler {
 
     @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
     public void pollTasks() {
-        dispatch(taskExecutor, repository::pendingTasks, id -> repository.claimTask(id).ifPresent(this::execute));
+        dispatch(taskExecutor, repository::claimableTasks,
+                id -> repository.claimTask(id, owner).ifPresent(this::execute));
     }
 
     // 在线程内认领，线程池满时数据库里的记录仍可由下次扫描处理。
-    private static <T> void dispatch(ThreadPoolTaskExecutor executor, IntFunction<List<T>> scan, Consumer<T> claim) {
+    private static <T> void dispatch(ThreadPoolTaskExecutor executor, IntFunction<List<T>> scan,
+                                     Consumer<T> claim) {
         int available = executor.getMaxPoolSize() - executor.getActiveCount();
         if (available <= 0) {
             return;
@@ -74,20 +96,88 @@ public class AgentScheduler {
 
     private void execute(AgentRunRepository.Task task) {
         UUID id = task.taskId();
-        ObjectNode result;
-        try {
-            if (!report.definition().name().equals(task.toolName())) {
-                throw new IllegalArgumentException("不支持的后台工具");
+        try (Lease lease = new Lease(task)) {
+            ObjectNode result;
+            try {
+                if (!report.definition().name().equals(task.toolName())) {
+                    throw new IllegalArgumentException("不支持的后台工具");
+                }
+                var arguments = report.parseArguments(task.input())
+                        .orElseThrow(() -> new IllegalArgumentException("反馈报告任务参数无效"));
+                // 直接执行现有工具，沿用其读取帖子时的权限复查。
+                result = mapper.valueToTree(report.execute(arguments,
+                        new ToolInvocationContext(task.userId(), true, AgentRunState.Mode.ASYNC)));
+            } catch (RuntimeException failure) {
+                log.error("反馈报告执行失败 taskId={} runId={} errorType={}", id, task.runId(), failure.getClass().getSimpleName());
+                lease.writeIfValid(() -> {
+                    if (isRetryableToolFailure(failure)) {
+                        return repository.retryTask(task, "反馈报告生成失败");
+                    }
+                    return repository.failTask(task, "反馈报告生成失败");
+                });
+                return;
             }
-            var arguments = report.parseArguments(task.input())
-                    .orElseThrow(() -> new IllegalArgumentException("反馈报告任务参数无效"));
-            // 直接执行现有工具，沿用其读取帖子时的权限复查。
-            result = mapper.valueToTree(report.execute(arguments, new ToolInvocationContext(task.userId(), true, AgentRunState.Mode.ASYNC)));
-        } catch (RuntimeException failure) {
-            log.error("反馈报告执行失败 taskId={} runId={} errorType={}", id, task.runId(), failure.getClass().getSimpleName());
-            repository.failTask(id, "反馈报告生成失败");
-            return;
+            lease.writeIfValid(() -> repository.completeTask(task, result));
         }
-        repository.succeedTask(id, result);
+    }
+
+    private static boolean isRetryableToolFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof TransientDataAccessException
+                    || cause instanceof DataAccessResourceFailureException
+                    || cause instanceof TransientAiException
+                    || cause instanceof ConnectException
+                    || cause instanceof SocketTimeoutException
+                    || cause instanceof HttpTimeoutException
+                    || cause instanceof SQLTransientConnectionException
+                    || cause instanceof TimeoutException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private final class Lease implements AutoCloseable {
+        private final AgentRunRepository.Task task;
+        private boolean valid = true;
+        private final ScheduledFuture<?> renewal;
+
+        private Lease(AgentRunRepository.Task task) {
+            this.task = task;
+            Duration interval = Duration.ofSeconds(properties.renewSeconds());
+            synchronized (this) {
+                renewal = leaseScheduler.scheduleAtFixedRate(this::renew, Instant.now().plus(interval), interval);
+            }
+        }
+
+        private synchronized void renew() {
+            if (!valid) return;
+            try {
+                if (!repository.renewTask(task)) {
+                    close();
+                    log.info("Agent 任务租约已失效 taskId={}", task.taskId());
+                }
+            } catch (TransientDataAccessException | DataAccessResourceFailureException temporary) {
+                log.warn("Agent 任务续租暂时失败 taskId={} errorType={}",
+                        task.taskId(), temporary.getClass().getSimpleName());
+            } catch (RuntimeException failure) {
+                close();
+                log.error("Agent 任务续租失败 taskId={} errorType={}",
+                        task.taskId(), failure.getClass().getSimpleName());
+            }
+        }
+
+        private synchronized void writeIfValid(BooleanSupplier write) {
+            if (valid && !write.getAsBoolean()) {
+                log.info("Agent 任务提交时租约已失效 taskId={}", task.taskId());
+            }
+        }
+
+        @Override
+        public synchronized void close() {
+            if (!valid) return;
+            valid = false;
+            renewal.cancel(false);
+        }
     }
 }

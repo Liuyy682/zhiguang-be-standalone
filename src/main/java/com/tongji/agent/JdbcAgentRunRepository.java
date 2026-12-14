@@ -28,14 +28,21 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     private static final String STATE_COLUMNS = "user_id, run_id, status, message, checkpoint_json, "
             + "decision_count, answer, version, execution_mode, error_message";
 
+    private static final String ACTIVE_LEASE = """
+            WHERE task_id = ? AND status = 'RUNNING' AND lease_owner = ? AND fence = ?
+              AND lease_until > CURRENT_TIMESTAMP(3)
+            """;
+
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
+    private final AgentTaskProperties properties;
     private final TransactionTemplate transaction;
     private final TransactionTemplate snapshotTransaction;
 
-    public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper) {
+    public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties) {
         this.jdbc = jdbc;
         this.mapper = mapper;
+        this.properties = properties;
         DataSource dataSource = jdbc.getDataSource();
         if (dataSource == null) {
             throw new IllegalArgumentException("AgentRunRepository 需要配置数据源");
@@ -260,53 +267,134 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     @Override
-    public List<UUID> pendingTasks(int limit) {
+    public List<UUID> claimableTasks(int limit) {
         if (limit <= 0) return List.of();
         return jdbc.query("""
-                        SELECT task_id FROM agent_task WHERE status = 'PENDING'
-                        ORDER BY created_at, task_id LIMIT ?
+                        SELECT task_id FROM (
+                            (SELECT task_id, available_at AS due_at FROM agent_task
+                             WHERE status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP(3)
+                             ORDER BY available_at, task_id LIMIT ?)
+                            UNION ALL
+                            (SELECT task_id, lease_until AS due_at FROM agent_task
+                             WHERE status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)
+                             ORDER BY lease_until, task_id LIMIT ?)
+                        ) claimable
+                        ORDER BY due_at, task_id LIMIT ?
                         """,
-                (rs, rowNum) -> UUID.fromString(rs.getString(1)), limit);
+                (rs, rowNum) -> UUID.fromString(rs.getString(1)), limit, limit, limit);
     }
 
     @Override
-    public Optional<Task> claimTask(UUID taskId) {
+    public Optional<Task> claimTask(UUID taskId, String owner) {
+        requireOwner(owner);
         return transaction.execute(tx -> {
-            int updated = jdbc.update("""
-                            UPDATE agent_task SET status = 'RUNNING', updated_at = CURRENT_TIMESTAMP(3)
-                            WHERE task_id = ? AND status = 'PENDING'
-                            """, taskId.toString());
-            if (updated != 1) return Optional.empty();
-            return jdbc.query("""
-                            SELECT task_id, user_id, run_id, tool_name, input_json FROM agent_task WHERE task_id = ?
+            List<TaskLease> rows = jdbc.query("""
+                            SELECT status, fence, attempts FROM agent_task WHERE task_id = ?
+                              AND ((status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP(3))
+                                OR (status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)))
+                            FOR UPDATE
                             """,
-                    (rs, rowNum) -> new Task(UUID.fromString(rs.getString("task_id")), rs.getLong("user_id"),
-                            UUID.fromString(rs.getString("run_id")), rs.getString("tool_name"),
-                            readObject(rs.getString("input_json"))), taskId.toString()).stream().findFirst();
+                    (rs, rowNum) -> new TaskLease(rs.getString("status"), rs.getLong("fence"),
+                            rs.getInt("attempts")), taskId.toString());
+            if (rows.isEmpty()) return Optional.empty();
+            TaskLease lease = rows.get(0);
+            // 最后一次执行宕机时没有 Worker 主动写失败，领取方负责结束过期任务。
+            if (lease.attempts() >= properties.maxAttempts()) {
+                jdbc.update("""
+                                UPDATE agent_task SET status = 'FAILED', lease_owner = NULL, lease_until = NULL,
+                                    error_message = 'Agent 任务重试次数已耗尽', updated_at = CURRENT_TIMESTAMP(3)
+                                WHERE task_id = ? AND status = ? AND fence = ? AND attempts >= ?
+                                  AND (status = 'PENDING' OR lease_until <= CURRENT_TIMESTAMP(3))
+                                """, taskId.toString(), lease.status(), lease.fence(), properties.maxAttempts());
+                return Optional.empty();
+            }
+            int updated = jdbc.update("""
+                            UPDATE agent_task SET status = 'RUNNING', lease_owner = ?,
+                                lease_until = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND),
+                                fence = fence + 1, attempts = attempts + 1,
+                                updated_at = CURRENT_TIMESTAMP(3)
+                            WHERE task_id = ? AND fence = ? AND (
+                                (status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP(3)) OR
+                                (status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)))
+                            """, owner, properties.leaseSeconds(), taskId.toString(), lease.fence());
+            if (updated != 1) return Optional.empty();
+            return readTask(taskId);
         });
     }
 
     @Override
-    public void succeedTask(UUID taskId, ObjectNode result) {
+    public boolean completeTask(Task task, ObjectNode result) {
         if (result == null) throw new IllegalArgumentException("Agent 任务结果不能为空");
+        requireTask(task);
         int updated = jdbc.update("""
                         UPDATE agent_task SET status = 'SUCCEEDED', result_json = ?, error_message = NULL,
+                            lease_owner = NULL, lease_until = NULL,
                             updated_at = CURRENT_TIMESTAMP(3)
-                        WHERE task_id = ? AND status = 'RUNNING'
-                        """, serialize(result), taskId.toString());
-        if (updated != 1) throw new OptimisticLockingFailureException("Agent 任务已被认领或结束: " + taskId);
+                        """ + ACTIVE_LEASE, serialize(result), task.taskId().toString(), task.leaseOwner(), task.fence());
+        return updated == 1;
     }
 
     @Override
-    public void failTask(UUID taskId, String error) {
+    public boolean retryTask(Task task, String error) {
+        requireTask(task);
         if (error == null || error.isBlank()) throw new IllegalArgumentException("Agent 任务错误信息不能为空");
-        int updated = jdbc.update("""
-                        UPDATE agent_task SET status = 'FAILED', error_message = ?,
+        if (task.attempts() >= properties.maxAttempts()) return failTask(task, error);
+        return jdbc.update("""
+                        UPDATE agent_task SET status = 'PENDING', error_message = NULL,
+                            lease_owner = NULL, lease_until = NULL,
+                            available_at = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND),
                             updated_at = CURRENT_TIMESTAMP(3)
-                        WHERE task_id = ? AND status = 'RUNNING'
-                        """, error, taskId.toString());
-        if (updated != 1) throw new OptimisticLockingFailureException("Agent 任务已被认领或结束: " + taskId);
+                        """ + ACTIVE_LEASE, properties.retryDelaySeconds(), task.taskId().toString(),
+                task.leaseOwner(), task.fence()) == 1;
     }
+
+    @Override
+    public boolean failTask(Task task, String error) {
+        requireTask(task);
+        if (error == null || error.isBlank()) throw new IllegalArgumentException("Agent 任务错误信息不能为空");
+        return jdbc.update("""
+                        UPDATE agent_task SET status = 'FAILED', error_message = ?,
+                            lease_owner = NULL, lease_until = NULL,
+                            updated_at = CURRENT_TIMESTAMP(3)
+                        """ + ACTIVE_LEASE, error, task.taskId().toString(), task.leaseOwner(), task.fence()) == 1;
+    }
+
+    @Override
+    public boolean renewTask(Task task) {
+        requireTask(task);
+        return jdbc.update("""
+                        UPDATE agent_task SET lease_until = GREATEST(lease_until,
+                                DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND)),
+                            updated_at = CURRENT_TIMESTAMP(3)
+                        """ + ACTIVE_LEASE, properties.leaseSeconds(), task.taskId().toString(),
+                task.leaseOwner(), task.fence()) == 1;
+    }
+
+    private Optional<Task> readTask(UUID taskId) {
+        return jdbc.query("""
+                        SELECT task_id, user_id, run_id, tool_name, input_json, lease_owner, fence, attempts
+                        FROM agent_task WHERE task_id = ?
+                        """,
+                (rs, rowNum) -> new Task(UUID.fromString(rs.getString("task_id")), rs.getLong("user_id"),
+                        UUID.fromString(rs.getString("run_id")), rs.getString("tool_name"),
+                        readObject(rs.getString("input_json")), rs.getString("lease_owner"),
+                        rs.getLong("fence"), rs.getInt("attempts")), taskId.toString()).stream().findFirst();
+    }
+
+    private static void requireOwner(String owner) {
+        if (owner == null || owner.isBlank() || owner.length() > 64) {
+            throw new IllegalArgumentException("Agent 任务租约所有者无效");
+        }
+    }
+
+    private static void requireTask(Task task) {
+        if (task == null || task.taskId() == null || task.leaseOwner() == null || task.leaseOwner().isBlank()
+                || task.fence() < 1 || task.attempts() < 1) {
+            throw new IllegalArgumentException("Agent 任务租约数据无效");
+        }
+    }
+
+    private record TaskLease(String status, long fence, int attempts) { }
 
     private void markGuidanceApplied(AgentRunState state) {
         List<UUID> ids = state.appliedGuidanceIds();

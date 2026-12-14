@@ -1,0 +1,104 @@
+package com.tongji.agent;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tongji.agent.tool.GenerateFeedbackReportTool;
+import com.tongji.agent.tool.ToolDefinition;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ScheduledFuture;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class AgentTaskSchedulerTest {
+    private final ObjectMapper mapper = new ObjectMapper();
+    private final AgentRunRepository repository = mock(AgentRunRepository.class);
+    private final GenerateFeedbackReportTool report = mock(GenerateFeedbackReportTool.class);
+    private final ScheduledFuture<?> renewal = mock(ScheduledFuture.class);
+    private final ArgumentCaptor<Runnable> heartbeat = ArgumentCaptor.forClass(Runnable.class);
+    private final AgentRunRepository.Task task = new AgentRunRepository.Task(UUID.randomUUID(), 1L,
+            UUID.randomUUID(), "generate_feedback_report", mapper.createObjectNode().put("postId", "17"),
+            "worker", 1, 1);
+    private final GenerateFeedbackReportTool.Observation degraded =
+            new GenerateFeedbackReportTool.Observation("17", "degraded", "部分报告");
+    private AgentScheduler scheduler;
+
+    @BeforeEach
+    void setup() {
+        var executor = mock(ThreadPoolTaskExecutor.class);
+        when(executor.getMaxPoolSize()).thenReturn(1);
+        doAnswer(invocation -> {
+            invocation.getArgument(0, Runnable.class).run();
+            return null;
+        }).when(executor).execute(any(Runnable.class));
+        var timer = mock(TaskScheduler.class);
+        doReturn(renewal).when(timer).scheduleAtFixedRate(heartbeat.capture(), any(Instant.class), eq(Duration.ofSeconds(20)));
+        when(repository.claimableTasks(1)).thenReturn(List.of(task.taskId()));
+        when(repository.claimTask(eq(task.taskId()), anyString())).thenReturn(Optional.of(task));
+        when(report.definition()).thenReturn(new ToolDefinition(task.toolName(), "报告", List.of()));
+        when(report.parseArguments(task.input())).thenReturn(Optional.of(new GenerateFeedbackReportTool.Arguments(17L, null)));
+        scheduler = new AgentScheduler(repository, mock(AgentLoop.class), report, mapper, executor, executor,
+                timer, new AgentTaskProperties(60, 20, 3, 10));
+    }
+
+    @Test
+    void transientToolFailureRetriesWithSanitizedMessage() {
+        when(report.execute(any(), any())).thenThrow(new DataAccessResourceFailureException("内部错误"));
+        when(repository.retryTask(task, "反馈报告生成失败")).thenReturn(true);
+        scheduler.pollTasks();
+        verify(repository).retryTask(task, "反馈报告生成失败");
+        verify(repository, never()).failTask(any(), anyString());
+        verify(renewal).cancel(false);
+    }
+
+    @Test
+    void transientRenewalFailureCanRecoverAndDegradedReportIsFinal() {
+        when(repository.renewTask(task)).thenThrow(new DataAccessResourceFailureException("暂时断开")).thenReturn(true);
+        when(report.execute(any(), any())).thenAnswer(invocation -> {
+            heartbeat.getValue().run();
+            heartbeat.getValue().run();
+            return degraded;
+        });
+        when(repository.completeTask(eq(task), any())).thenReturn(true);
+        scheduler.pollTasks();
+        verify(repository, times(2)).renewTask(task);
+        verify(repository).completeTask(task, mapper.valueToTree(degraded));
+        verify(repository, never()).retryTask(any(), anyString());
+        verify(renewal).cancel(false);
+    }
+
+    @Test
+    void lostLeaseStopsRenewalBeforeToolReturnsAndDiscardsResult() {
+        when(repository.renewTask(task)).thenReturn(false);
+        when(report.execute(any(), any())).thenAnswer(invocation -> {
+            heartbeat.getValue().run();
+            verify(renewal).cancel(false);
+            return degraded;
+        });
+        scheduler.pollTasks();
+        verify(repository, never()).completeTask(any(), any());
+        verify(repository, never()).failTask(any(), anyString());
+        verify(repository, never()).retryTask(any(), anyString());
+    }
+
+    @Test
+    void uncertainCommitDoesNotRescheduleTool() {
+        when(report.execute(any(), any())).thenReturn(degraded);
+        var failure = new DataAccessResourceFailureException("提交时断开");
+        when(repository.completeTask(eq(task), any())).thenThrow(failure);
+        assertThatThrownBy(scheduler::pollTasks).isSameAs(failure);
+        verify(repository, never()).retryTask(any(), anyString());
+        verify(repository, never()).failTask(any(), anyString());
+        verify(renewal).cancel(false);
+    }
+}

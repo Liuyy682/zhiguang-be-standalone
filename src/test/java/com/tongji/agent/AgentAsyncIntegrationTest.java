@@ -17,6 +17,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -49,14 +50,21 @@ class AgentAsyncIntegrationTest {
     private JdbcAgentRunRepository repository;
     private ThreadPoolTaskExecutor runExecutor;
     private ThreadPoolTaskExecutor taskExecutor;
+    private ThreadPoolTaskScheduler leaseScheduler;
+    private AgentTaskProperties taskProperties;
 
     @BeforeEach
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        repository = new JdbcAgentRunRepository(jdbc, mapper);
+        taskProperties = new AgentTaskProperties(3, 1, 3, 10);
+        repository = new JdbcAgentRunRepository(jdbc, mapper, taskProperties);
         runExecutor = executor("agent-run-test-");
         taskExecutor = executor("agent-task-test-");
+        leaseScheduler = new ThreadPoolTaskScheduler();
+        leaseScheduler.setPoolSize(1);
+        leaseScheduler.setRemoveOnCancelPolicy(true);
+        leaseScheduler.initialize();
     }
 
     @AfterEach
@@ -70,6 +78,7 @@ class AgentAsyncIntegrationTest {
         }
         if (runExecutor != null) runExecutor.shutdown();
         if (taskExecutor != null) taskExecutor.shutdown();
+        if (leaseScheduler != null) leaseScheduler.shutdown();
     }
 
     @Test
@@ -115,7 +124,7 @@ class AgentAsyncIntegrationTest {
         });
         var tools = new ToolRegistry(List.of(report), mapper);
         var loop = new AgentLoop(model, tools, event -> { }, repository);
-        var scheduler = new AgentScheduler(repository, loop, report, mapper, runExecutor, taskExecutor);
+        var scheduler = scheduler(repository, loop, report);
 
         var registry = new AgentRunRegistry();
         var service = new AgentRunService(repository, registry);
@@ -141,6 +150,10 @@ class AgentAsyncIntegrationTest {
         scheduler.pollTasks();
         assertThat(toolStarted.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(snapshot(reportRunId).task().status()).isEqualTo("running");
+        assertThat(releaseTool.await(3500, TimeUnit.MILLISECONDS)).isFalse();
+        UUID blockedTaskId = snapshot(reportRunId).task().taskId();
+        assertThat(repository.claimableTasks(10)).doesNotContain(blockedTaskId);
+        assertThat(repository.claimTask(blockedTaskId, "competing-worker")).isEmpty();
         repository.create(AgentRunState.queued("普通请求", USER_ID, ordinaryRunId));
         await(() -> {
             scheduler.pollRuns();
@@ -158,6 +171,7 @@ class AgentAsyncIntegrationTest {
         verify(completion).completeFeedbackReport(any(), any());
         assertThat(repository.submitGuidance(USER_ID, reportRunId, UUID.randomUUID(), "补充说明"))
                 .isEqualTo(AgentRunRegistry.Submission.NOT_FOUND);
+        await(() -> leaseScheduler.getScheduledThreadPoolExecutor().getQueue().isEmpty());
         assertThat(repository.submitGuidance(USER_ID, reportRunId, guidanceId, "优先分析评论中的建议"))
                 .isEqualTo(AgentRunRegistry.Submission.ACCEPTED);
     }
@@ -222,8 +236,11 @@ class AgentAsyncIntegrationTest {
         pendingRun.suspend(call, pendingTaskId);
         fresh.suspendWithTask(pendingRun);
         var afterRestart = freshRepository();
-        assertThat(afterRestart.pendingTasks(10)).contains(pendingTaskId);
-        assertThat(claimOnce(() -> afterRestart.claimTask(pendingTaskId)).taskId()).isEqualTo(pendingTaskId);
+        assertThat(afterRestart.claimableTasks(10)).contains(pendingTaskId);
+        var claimedTask = claimOnce(() -> afterRestart.claimTask(pendingTaskId, UUID.randomUUID().toString()));
+        assertThat(claimedTask.taskId()).isEqualTo(pendingTaskId);
+        assertThat(claimedTask.fence()).isEqualTo(1);
+        assertThat(claimedTask.attempts()).isEqualTo(1);
     }
 
     @Test
@@ -235,7 +252,7 @@ class AgentAsyncIntegrationTest {
         var report = mock(GenerateFeedbackReportTool.class);
         when(report.definition()).thenReturn(new ToolDefinition(
                 "generate_feedback_report", "生成报告", List.of()));
-        var scheduler = new AgentScheduler(repository, loop, report, mapper, runExecutor, taskExecutor);
+        var scheduler = scheduler(repository, loop, report);
         repository.create(AgentRunState.queued("运行异常", USER_ID, runId));
         scheduler.pollRuns();
         await(() -> "failed".equals(snapshot(runId).status()));
@@ -266,8 +283,7 @@ class AgentAsyncIntegrationTest {
         runIds.add(id);
         repository.create(AgentRunState.queued("线程池拒绝", USER_ID, id));
         runExecutor.shutdown();
-        var scheduler = new AgentScheduler(repository, mock(AgentLoop.class), mock(GenerateFeedbackReportTool.class),
-                mapper, runExecutor, taskExecutor);
+        var scheduler = scheduler(repository, mock(AgentLoop.class), mock(GenerateFeedbackReportTool.class));
         scheduler.pollRuns();
         assertThat(snapshot(id).status()).isEqualTo("queued");
     }
@@ -293,7 +309,12 @@ class AgentAsyncIntegrationTest {
     }
 
     private JdbcAgentRunRepository freshRepository() {
-        return new JdbcAgentRunRepository(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper());
+        return new JdbcAgentRunRepository(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper(),
+                taskProperties);
+    }
+
+    private AgentScheduler scheduler(AgentRunRepository runs, AgentLoop loop, GenerateFeedbackReportTool report) {
+        return new AgentScheduler(runs, loop, report, mapper, runExecutor, taskExecutor, leaseScheduler, taskProperties);
     }
 
     private static ThreadPoolTaskExecutor executor(String prefix) {

@@ -41,7 +41,7 @@ class AgentCheckpointRecoveryTest {
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        repository = new JdbcAgentRunRepository(jdbc, mapper);
+        repository = new JdbcAgentRunRepository(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10));
     }
 
     private final UUID runId = UUID.randomUUID();
@@ -79,7 +79,8 @@ class AgentCheckpointRecoveryTest {
         var loop = new AgentLoop(model, tools, event -> { }, repository);
         assertThatThrownBy(() -> loop.run(state)).hasMessage("模型不可用");
 
-        var fresh = new JdbcAgentRunRepository(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper());
+        var fresh = new JdbcAgentRunRepository(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper(),
+                new AgentTaskProperties(60, 20, 3, 10));
         var restored = fresh.load(USER_ID, runId).orElseThrow();
         assertThat(restored.run()).isNull();
         assertThat(restored.traceId()).isEqualTo(state.traceId());

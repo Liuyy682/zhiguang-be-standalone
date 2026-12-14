@@ -30,17 +30,22 @@ public interface AgentRunRepository {
 
     void failRun(AgentRunState state, String error);
 
-    List<UUID> pendingTasks(int limit);
+    List<UUID> claimableTasks(int limit);
 
-    Optional<Task> claimTask(UUID taskId);
+    Optional<Task> claimTask(UUID taskId, String owner);
 
-    void succeedTask(UUID taskId, ObjectNode result);
+    boolean completeTask(Task task, ObjectNode result);
 
-    void failTask(UUID taskId, String error);
+    boolean retryTask(Task task, String error);
+
+    boolean failTask(Task task, String error);
+
+    boolean renewTask(Task task);
 
     record RunKey(long userId, UUID runId) {}
 
-    record Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input) {}
+    record Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
+                String leaseOwner, long fence, int attempts) {}
 
     record Snapshot(UUID runId, String status, String answer, String errorMessage,
                     TaskView task, List<UUID> unappliedGuidanceIds) {}
