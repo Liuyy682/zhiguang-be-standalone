@@ -167,7 +167,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                 return existing.get(0).equals(message)
                         ? AgentRunRegistry.Submission.ACCEPTED : AgentRunRegistry.Submission.CONFLICT;
             }
-            if (isTerminal(run.status())) {
+            if (isTerminal(run.status()) || AgentRunState.Status.RESUME_PENDING.name().equals(run.status())) {
                 return AgentRunRegistry.Submission.NOT_FOUND;
             }
 
@@ -231,25 +231,69 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     @Override
-    public List<RunKey> queuedRuns(int limit) {
+    public List<RunCandidate> runnableRuns(int limit) {
         if (limit <= 0) return List.of();
         return jdbc.query("""
-                        SELECT user_id, run_id FROM agent_run
-                        WHERE execution_mode = 'ASYNC' AND status = 'QUEUED'
+                        SELECT user_id, run_id, status, version FROM agent_run
+                        WHERE execution_mode = 'ASYNC' AND status IN ('QUEUED', 'RESUME_PENDING')
                         ORDER BY created_at, user_id, run_id LIMIT ?
                         """,
-                (rs, rowNum) -> new RunKey(rs.getLong("user_id"), UUID.fromString(rs.getString("run_id"))), limit);
+                (rs, rowNum) -> new RunCandidate(rs.getLong("user_id"), UUID.fromString(rs.getString("run_id")),
+                        AgentRunState.Status.valueOf(rs.getString("status")), rs.getLong("version")), limit);
     }
 
     @Override
-    public Optional<AgentRunState> claimRun(RunKey key) {
+    public Optional<AgentRunState> claimRun(RunCandidate candidate) {
+        if (candidate.status() != AgentRunState.Status.QUEUED
+                && candidate.status() != AgentRunState.Status.RESUME_PENDING) return Optional.empty();
         return transaction.execute(tx -> {
             int updated = jdbc.update("""
                     UPDATE agent_run SET status = 'RUNNING', version = version + 1
-                    WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' AND status = 'QUEUED'
-                    """, key.userId(), key.runId().toString());
-            return updated == 1 ? load(key.userId(), key.runId()) : Optional.empty();
+                    WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' AND status = ? AND version = ?
+                    """, candidate.userId(), candidate.runId().toString(), candidate.status().name(), candidate.version());
+            return updated == 1 ? load(candidate.userId(), candidate.runId()) : Optional.empty();
         });
+    }
+
+    @Override
+    public List<FinishedTask> finishedTasks(int limit) {
+        if (limit <= 0) return List.of();
+        return jdbc.query("""
+                        SELECT r.user_id, r.run_id, r.version, t.task_id, t.tool_name, t.status,
+                               CASE WHEN JSON_TYPE(t.result_json) = 'OBJECT' THEN t.result_json END AS result_json
+                        FROM agent_run r
+                        JOIN agent_task t ON t.user_id = r.user_id AND t.run_id = r.run_id
+                          AND JSON_UNQUOTE(JSON_EXTRACT(r.checkpoint_json,
+                              '$.pendingToolCall.taskId')) = t.task_id
+                        WHERE r.execution_mode = 'ASYNC' AND r.status = 'WAITING_TASK'
+                          AND t.status IN ('SUCCEEDED', 'FAILED')
+                        ORDER BY t.updated_at, r.user_id, r.run_id LIMIT ?
+                        """,
+                (rs, rowNum) -> new FinishedTask(rs.getLong("user_id"), UUID.fromString(rs.getString("run_id")),
+                        rs.getLong("version"), UUID.fromString(rs.getString("task_id")), rs.getString("tool_name"),
+                        rs.getString("status"), readObject(rs.getString("result_json"))), limit);
+    }
+
+    @Override
+    public boolean saveResumption(AgentRunState state, UUID taskId, String error) {
+        boolean validResult = switch (state.status()) {
+            case RESUME_PENDING -> error == null;
+            case FAILED -> error != null && !error.isBlank();
+            default -> false;
+        };
+        if (!validResult || state.mode() != AgentRunState.Mode.ASYNC || state.pendingToolCall() != null) {
+            throw new IllegalArgumentException("Agent 任务恢复数据无效");
+        }
+        return jdbc.update("""
+                        UPDATE agent_run
+                        SET status = ?, checkpoint_json = ?, error_message = ?,
+                            version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE user_id = ? AND run_id = ? AND version = ?
+                          AND execution_mode = 'ASYNC' AND status = 'WAITING_TASK'
+                          AND JSON_UNQUOTE(JSON_EXTRACT(checkpoint_json,
+                              '$.pendingToolCall.taskId')) = ?
+                        """, state.status().name(), serialize(state.checkpoint()), error,
+                state.userId(), state.runId().toString(), state.version(), taskId.toString()) == 1;
     }
 
     @Override

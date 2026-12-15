@@ -17,6 +17,7 @@ public record AgentTraceEvent(
 
     public enum Type {
         RUN_STARTED,
+        RUN_RESUMED,
         GUIDANCE_APPLIED,
         MODEL_STARTED,
         MODEL_COMPLETED,

@@ -65,9 +65,38 @@ public class AgentLoop {
             case STEP_LIMIT -> new Result("step_limit", null);
             case WAITING_TASK -> new Result("waiting_task", null);
             case QUEUED -> new Result("queued", null);
+            case RESUME_PENDING -> new Result("resume_pending", null);
             case FAILED -> new Result("failed", null);
             case RUNNING -> throw new IllegalStateException("Agent 运行尚未结束");
         };
+    }
+
+    /** 继续领取到的运行；已完成的后台观察可直接结束，无需额外模型决策。 */
+    public Result resume(AgentRunState state) {
+        var history = state.history();
+        if (state.mode() != AgentRunState.Mode.ASYNC || state.status() != AgentRunState.Status.RUNNING
+                || history.isEmpty() || !(history.getLast() instanceof AgentModel.ToolExchange exchange)) {
+            throw new IllegalArgumentException("Agent 恢复状态无效");
+        }
+        state.startIfNeeded();
+        int step = Math.min(state.decisionCount(), MAX_DECISIONS);
+        emit(state, step, Type.RUN_RESUMED, null, null, null, null, null);
+        emit(state, step, Type.TOOL_COMPLETED, null, exchange.toolCall().name(),
+                toolOutcome(exchange.observation()), null, null);
+        if (exchange.observation().terminalAnswer() != null
+                && !exchange.observation().authorizationRejected() &&
+                repository.pendingGuidance(state.userId(), state.runId()).isEmpty()) {
+            try {
+                state.complete(exchange.observation().terminalAnswer());
+                repository.complete(state);
+            } catch (RuntimeException failure) {
+                emit(state, step, Type.RUN_FAILED, elapsed(state.startedAtNanos()), null, null, null, failure);
+                throw failure;
+            }
+            emit(state, step, Type.RUN_COMPLETED, elapsed(state.startedAtNanos()), null, null, null, null);
+            return new Result("completed", state.answer());
+        }
+        return run(state);
     }
 
     /** 推进一次模型决策及对应的工具处理。已结束的运行保持原状。 */
@@ -148,8 +177,13 @@ public class AgentLoop {
         long started = System.nanoTime();
         Optional<ToolResult> result;
         try {
-            result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(),
-                    new ToolInvocationContext(state.userId(), step < MAX_DECISIONS, state.mode()));
+            ToolInvocationContext context = new ToolInvocationContext(
+                    state.userId(), step < MAX_DECISIONS, state.mode());
+            if (state.mode() == AgentRunState.Mode.ASYNC) {
+                result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context, state.history());
+            } else {
+                result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context);
+            }
         } catch (RuntimeException failure) {
             emit(state, step, Type.TOOL_FAILED, elapsed(started), call.name(), null, null, failure);
             throw failure;

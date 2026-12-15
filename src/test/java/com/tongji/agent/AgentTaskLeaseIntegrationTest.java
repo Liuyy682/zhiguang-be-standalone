@@ -1,6 +1,7 @@
 package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tongji.agent.tool.ToolRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -81,6 +82,10 @@ class AgentTaskLeaseIntegrationTest {
         UUID taskId = createTask();
         var first = repository.claimTask(taskId, OWNER_ONE).orElseThrow();
         assertThat(repository.retryTask(first, "temporary 1")).isTrue();
+        var recovery = new AgentResumeScheduler(repository, new ToolRegistry(List.of(), mapper));
+        recovery.pollFinishedTasks();
+        assertThat(repository.load(USER_ID, first.runId()).orElseThrow().status())
+                .isEqualTo(AgentRunState.Status.WAITING_TASK);
         assertThat(repository.claimableTasks(10)).doesNotContain(taskId);
         assertThat(repository.claimTask(taskId, OWNER_ONE)).isEmpty();
         makeAvailable(taskId);
@@ -96,6 +101,15 @@ class AgentTaskLeaseIntegrationTest {
         var third = repository.claimTask(taskId, OWNER_ONE).orElseThrow();
         assertThat(third.attempts()).isEqualTo(3);
         assertThat(repository.retryTask(third, "temporary 3")).isTrue();
+        // 同批存在格式错误的历史结果，也必须传播重试耗尽的失败。
+        var malformed = repository.claimTask(createTask(), OWNER_TWO).orElseThrow();
+        jdbc.update("UPDATE agent_task SET status = 'SUCCEEDED', result_json = JSON_ARRAY() WHERE task_id = ?",
+                malformed.taskId().toString());
+        recovery.pollFinishedTasks();
+        assertThat(repository.getSnapshot(USER_ID, malformed.runId()).orElseThrow().status()).isEqualTo("failed");
+        var failed = repository.getSnapshot(USER_ID, third.runId()).orElseThrow();
+        assertThat(failed.status()).isEqualTo("failed");
+        assertThat(failed.errorMessage()).isEqualTo("反馈报告生成失败");
         assertThat(taskStatus(taskId)).isEqualTo("FAILED");
         assertThat(repository.claimableTasks(10)).doesNotContain(taskId);
     }
@@ -124,7 +138,9 @@ class AgentTaskLeaseIntegrationTest {
         UUID taskId = UUID.randomUUID();
         runIds.add(runId);
         repository.create(AgentRunState.queued("lease integration", USER_ID, runId));
-        var state = repository.claimRun(new AgentRunRepository.RunKey(USER_ID, runId)).orElseThrow();
+        var candidate = repository.runnableRuns(10).stream()
+                .filter(run -> run.runId().equals(runId)).findFirst().orElseThrow();
+        var state = repository.claimRun(candidate).orElseThrow();
         state.suspend(new AgentModel.ToolCall("generate_feedback_report", mapper.createObjectNode().put("postId", "17")), taskId);
         repository.suspendWithTask(state);
         return taskId;

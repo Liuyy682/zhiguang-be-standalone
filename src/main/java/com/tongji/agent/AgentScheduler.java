@@ -60,7 +60,8 @@ public class AgentScheduler {
 
     @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
     public void pollRuns() {
-        dispatch(runExecutor, repository::queuedRuns, key -> repository.claimRun(key).ifPresent(this::run));
+        dispatch(runExecutor, repository::runnableRuns, candidate -> repository.claimRun(candidate)
+                .ifPresent(state -> run(state, candidate.status())));
     }
 
     @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
@@ -85,9 +86,13 @@ public class AgentScheduler {
         }
     }
 
-    private void run(AgentRunState state) {
+    private void run(AgentRunState state, AgentRunState.Status previousStatus) {
         try {
-            loop.run(state);
+            if (previousStatus == AgentRunState.Status.RESUME_PENDING) {
+                loop.resume(state);
+            } else {
+                loop.run(state);
+            }
         } catch (RuntimeException failure) {
             log.error("Agent 运行失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
             repository.failRun(state, "Agent 运行失败");

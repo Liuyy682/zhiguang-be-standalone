@@ -1,9 +1,10 @@
 package com.tongji.agent.tool;
 
-import com.tongji.agent.AgentRunState;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tongji.agent.AgentModel;
+import com.tongji.agent.AgentRunState;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -44,18 +45,42 @@ public class ToolRegistry {
 
     /** 执行次数已用完且调用参数有效时返回空值。 */
     public Optional<ToolResult> invoke(String toolName, ObjectNode rawArgs, ToolInvocationContext context) {
+        return invoke(toolName, rawArgs, context, List.of());
+    }
+
+    /** 同步执行以外可传入本次运行的历史，用于复用已生成的帖子反馈报告。 */
+    public Optional<ToolResult> invoke(String toolName, ObjectNode rawArgs, ToolInvocationContext context,
+                                       List<AgentModel.HistoryEntry> history) {
         AgentTool<?, ?> tool = toolsByName.get(toolName);
         if (tool == null) {
             throw invalidDecision();
         }
-        return invokeRegistered(toolName, tool, rawArgs, context);
+        return invokeRegistered(toolName, tool, rawArgs, context, history);
+    }
+
+    /** 将数据库中的后台工具原始 Observation JSON 校验并恢复为标准完成结果。 */
+    public ToolResult.Completed restoreBackgroundResult(String toolName, ObjectNode result) {
+        if (!(toolsByName.get(toolName) instanceof GenerateFeedbackReportTool tool) || result == null) {
+            throw invalidBackgroundResult();
+        }
+        String postId = result.path("postId").textValue();
+        String status = result.path("status").textValue();
+        String report = result.path("report").textValue();
+        if (postId == null || !postId.matches("[1-9][0-9]{0,18}")
+                || !("ok".equals(status) || "degraded".equals(status) || "unavailable".equals(status))
+                || report == null || report.isBlank()) {
+            throw invalidBackgroundResult();
+        }
+        var observation = new GenerateFeedbackReportTool.Observation(postId, status, report);
+        return completed(toolName, tool, observation, status.equals("unavailable"));
     }
 
     private <A, R extends Record> Optional<ToolResult> invokeRegistered(
             String toolName,
             AgentTool<A, R> tool,
             ObjectNode rawArgs,
-            ToolInvocationContext context) {
+            ToolInvocationContext context,
+            List<AgentModel.HistoryEntry> history) {
         A arguments = tool.parseArguments(rawArgs).orElseThrow(ToolRegistry::invalidDecision);
         if (!context.executionAllowed()) {
             return Optional.empty();
@@ -66,12 +91,36 @@ public class ToolRegistry {
         if (rejection.isPresent()) {
             return Optional.of(completed(toolName, tool, rejection.get(), true));
         }
+        if (context.mode() == AgentRunState.Mode.ASYNC
+                && tool instanceof GenerateFeedbackReportTool
+                && arguments instanceof GenerateFeedbackReportTool.Arguments requested) {
+            Optional<ToolResult.Completed> previous = reusableReport(requested, history);
+            if (previous.isPresent()) return Optional.of(previous.get());
+        }
         if (context.mode() == AgentRunState.Mode.ASYNC && tool.supportsBackgroundExecution()) {
             return Optional.of(new ToolResult.Pending(UUID.randomUUID()));
         }
         R observation = tool.execute(arguments, context);
 
         return Optional.of(completed(toolName, tool, observation, false));
+    }
+
+    private static Optional<ToolResult.Completed> reusableReport(
+            GenerateFeedbackReportTool.Arguments requested, List<AgentModel.HistoryEntry> history) {
+        String postId = Long.toString(requested.postId());
+        for (var entry : history) {
+            if (!(entry instanceof AgentModel.ToolExchange exchange)
+                    || !"generate_feedback_report".equals(exchange.toolCall().name())) continue;
+            var observation = exchange.observation();
+            var data = observation.data();
+            String status = data.path("status").textValue();
+            if (!observation.authorizationRejected() && postId.equals(data.path("postId").textValue())
+                    && ("ok".equals(status) || "degraded".equals(status))) {
+                // 复用时交还模型结合新指令推理，不直接交付旧报告。
+                return Optional.of(new ToolResult.Completed(new Observation(data.deepCopy(), observation.images())));
+            }
+        }
+        return Optional.empty();
     }
 
     private <R extends Record> ToolResult.Completed completed(String toolName, AgentTool<?, R> tool,
@@ -89,6 +138,10 @@ public class ToolRegistry {
 
     private static IllegalStateException invalidDecision() {
         return new IllegalStateException("模型返回了无效的 Agent 决策");
+    }
+
+    private static IllegalArgumentException invalidBackgroundResult() {
+        return new IllegalArgumentException("Agent 后台工具结果无效");
     }
 
     public record Observation(ObjectNode data, List<PostImagesTool.Image> images, String terminalAnswer,

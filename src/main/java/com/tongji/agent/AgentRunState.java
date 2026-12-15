@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.tool.ToolRegistry;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -120,6 +121,25 @@ public final class AgentRunState {
         status = Status.WAITING_TASK;
     }
 
+    void applyTaskResult(UUID taskId, ToolRegistry.Observation observation) {
+        requireWaitingFor(taskId);
+        history.add(new AgentModel.ToolExchange(pendingToolCall.call(), observation));
+        pendingToolCall = null;
+        status = Status.RESUME_PENDING;
+    }
+
+    void failWaitingTask(UUID taskId) {
+        requireWaitingFor(taskId);
+        pendingToolCall = null;
+        status = Status.FAILED;
+    }
+
+    private void requireWaitingFor(UUID taskId) {
+        if (status != Status.WAITING_TASK || !pendingToolCall.taskId().equals(taskId)) {
+            throw new IllegalStateException("Agent 当前未等待该任务");
+        }
+    }
+
     void complete(String answer) {
         requireRunning();
         this.answer = answer;
@@ -137,5 +157,5 @@ public final class AgentRunState {
 
     public enum Mode { SYNC, ASYNC }
 
-    public enum Status { QUEUED, RUNNING, WAITING_TASK, COMPLETED, STEP_LIMIT, FAILED }
+    public enum Status { QUEUED, RUNNING, WAITING_TASK, RESUME_PENDING, COMPLETED, STEP_LIMIT, FAILED }
 }

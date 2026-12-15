@@ -2,6 +2,7 @@ package com.tongji.agent.tool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tongji.agent.AgentModel;
 import com.tongji.agent.AgentRunState;
 import org.junit.jupiter.api.Test;
 
@@ -11,6 +12,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class ToolRegistryTest {
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -116,6 +121,96 @@ class ToolRegistryTest {
         assertThat(completed(result).authorizationRejected()).isTrue();
         assertThat(tool.authorizationCalls.get()).isOne();
         assertThat(tool.executionCalls.get()).isZero();
+    }
+
+    @Test
+    void restoresValidatedBackgroundFeedbackResultAsTerminalCompletion() {
+        GenerateFeedbackReportTool tool = feedbackTool();
+        var report = new GenerateFeedbackReportTool.Observation("123", "ok", "报告");
+        when(tool.terminalAnswer(report)).thenReturn("报告");
+        var registry = new ToolRegistry(List.of(tool), objectMapper);
+        ObjectNode raw = objectMapper.createObjectNode()
+                .put("postId", "123").put("status", "ok").put("report", "报告");
+
+        ToolRegistry.Observation restored = registry.restoreBackgroundResult(
+                "generate_feedback_report", raw).observation();
+
+        assertThat(restored.terminalAnswer()).isEqualTo("报告");
+        assertThat(restored.data().path("tool").asText()).isEqualTo("generate_feedback_report");
+        assertThat(restored.data().path("postId").asText()).isEqualTo("123");
+        assertThat(restored.authorizationRejected()).isFalse();
+    }
+
+    @Test
+    void rejectsInvalidBackgroundFeedbackResults() {
+        var registry = new ToolRegistry(List.of(feedbackTool()), objectMapper);
+
+        assertThatThrownBy(() -> registry.restoreBackgroundResult("unknown", objectMapper.createObjectNode()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> registry.restoreBackgroundResult("generate_feedback_report",
+                objectMapper.createObjectNode().put("postId", 123).put("status", "ok").put("report", "报告")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> registry.restoreBackgroundResult("generate_feedback_report",
+                objectMapper.createObjectNode().put("postId", "123").put("status", "unavailable").put("report", "")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void asyncFeedbackReusesPriorPostReportOnlyAfterAuthorization() {
+        GenerateFeedbackReportTool tool = feedbackTool();
+        var args = new GenerateFeedbackReportTool.Arguments(123, "new focus");
+        var context = new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC);
+        var request = objectMapper.createObjectNode().put("postId", "123").put("focus", "new focus");
+        when(tool.parseArguments(request)).thenReturn(Optional.of(args));
+        when(tool.authorizationRejection(args, context)).thenReturn(Optional.empty());
+        var registry = new ToolRegistry(List.of(tool), objectMapper);
+        var oldObservation = new ToolRegistry.Observation(objectMapper.createObjectNode()
+                .put("tool", "generate_feedback_report").put("postId", "123")
+                .put("status", "ok").put("report", "已有报告"), List.of(), "已有报告", false);
+        var oldExchange = new AgentModel.ToolExchange(
+                new AgentModel.ToolCall("generate_feedback_report", objectMapper.createObjectNode().put("postId", "123")), oldObservation);
+
+        ToolResult.Completed result = (ToolResult.Completed) registry.invoke("generate_feedback_report",
+                request, context, List.of(oldExchange)).orElseThrow();
+
+        assertThat(result.observation().data().path("report").asText()).isEqualTo("已有报告");
+        assertThat(result.observation().terminalAnswer()).isNull();
+        verify(tool).authorizationRejection(args, context);
+        verify(tool, never()).execute(args, context);
+
+        var other = objectMapper.createObjectNode().put("postId", "124");
+        when(tool.parseArguments(other)).thenReturn(Optional.of(new GenerateFeedbackReportTool.Arguments(124, null)));
+        when(tool.supportsBackgroundExecution()).thenReturn(true);
+        assertThat(registry.invoke("generate_feedback_report", other, context, List.of(oldExchange)).orElseThrow())
+                .isInstanceOf(ToolResult.Pending.class);
+    }
+
+    @Test
+    void asyncFeedbackAuthorizationRejectionDoesNotReusePriorReport() {
+        GenerateFeedbackReportTool tool = feedbackTool();
+        var args = new GenerateFeedbackReportTool.Arguments(123, "new focus");
+        var context = new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC);
+        var rejection = new GenerateFeedbackReportTool.Observation("123", "unavailable", "不可用");
+        var request = objectMapper.createObjectNode().put("postId", "123").put("focus", "new focus");
+        when(tool.parseArguments(request)).thenReturn(Optional.of(args));
+        when(tool.authorizationRejection(args, context)).thenReturn(Optional.of(rejection));
+        when(tool.terminalAnswer(rejection)).thenReturn("不可用");
+        var registry = new ToolRegistry(List.of(tool), objectMapper);
+        var prior = new AgentModel.ToolExchange(new AgentModel.ToolCall("generate_feedback_report", objectMapper.createObjectNode().put("postId", "123")),
+                new ToolRegistry.Observation(objectMapper.createObjectNode()
+                        .put("postId", "123").put("status", "ok").put("report", "已有报告"), List.of()));
+
+        ToolResult.Completed result = (ToolResult.Completed) registry.invoke("generate_feedback_report",
+                request, context, List.of(prior)).orElseThrow();
+
+        assertThat(result.observation().authorizationRejected()).isTrue();
+        assertThat(result.observation().data().path("report").asText()).isEqualTo("不可用");
+    }
+
+    private GenerateFeedbackReportTool feedbackTool() {
+        GenerateFeedbackReportTool tool = mock(GenerateFeedbackReportTool.class);
+        when(tool.definition()).thenReturn(new ToolDefinition("generate_feedback_report", "test", List.of()));
+        return tool;
     }
 
     private ObjectNode arguments(String value) {

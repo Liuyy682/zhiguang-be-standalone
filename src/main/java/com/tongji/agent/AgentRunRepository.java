@@ -24,9 +24,13 @@ public interface AgentRunRepository {
 
     Optional<Snapshot> getSnapshot(long userId, UUID runId);
 
-    List<RunKey> queuedRuns(int limit);
+    List<RunCandidate> runnableRuns(int limit);
 
-    Optional<AgentRunState> claimRun(RunKey key);
+    Optional<AgentRunState> claimRun(RunCandidate candidate);
+
+    List<FinishedTask> finishedTasks(int limit);
+
+    boolean saveResumption(AgentRunState state, UUID taskId, String error);
 
     void failRun(AgentRunState state, String error);
 
@@ -42,7 +46,10 @@ public interface AgentRunRepository {
 
     boolean renewTask(Task task);
 
-    record RunKey(long userId, UUID runId) {}
+    record RunCandidate(long userId, UUID runId, AgentRunState.Status status, long version) {}
+
+    record FinishedTask(long userId, UUID runId, long version, UUID taskId, String toolName,
+                        String status, ObjectNode result) {}
 
     record Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
                 String leaseOwner, long fence, int attempts) {}

@@ -242,7 +242,7 @@ class AgentLoopTest {
                 0, null, 1, AgentRunState.queued(REQUEST, USER_ID, runId).checkpoint(), AgentRunState.Mode.ASYNC);
         when(model.decide(eq(REQUEST), anyList())).thenReturn(action);
         when(tools.invoke(eq(action.name()), eq(action.arguments()),
-                eq(new ToolInvocationContext(USER_ID, true, AgentRunState.Mode.ASYNC))))
+                eq(new ToolInvocationContext(USER_ID, true, AgentRunState.Mode.ASYNC)), anyList()))
                 .thenReturn(Optional.of(new ToolResult.Pending(runId)));
 
         loop.step(state);
@@ -256,5 +256,65 @@ class AgentLoopTest {
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
                 Type.TOOL_STARTED, Type.TOOL_PENDING, Type.RUN_WAITING_TASK)
                 .doesNotContain(Type.TOOL_COMPLETED);
+    }
+
+    @Test
+    void resumeCompletesPersistedTerminalObservationWithoutAnotherDecision() {
+        UUID runId = UUID.randomUUID();
+        UUID traceId = UUID.randomUUID();
+        var terminalObservation = new ToolRegistry.Observation(
+                JsonNodeFactory.instance.objectNode().put("report", "报告"), List.of(), "报告", false);
+        var terminalExchange = new AgentModel.ToolExchange(action, terminalObservation);
+        AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
+                1, null, 2, new AgentCheckpoint(traceId, List.of(terminalExchange), null),
+                AgentRunState.Mode.ASYNC);
+
+        AgentLoop.Result result = loop.resume(state);
+
+        assertThat(result).isEqualTo(new AgentLoop.Result("completed", "报告"));
+        assertThat(state.decisionCount()).isOne();
+        assertThat(state.answer()).isEqualTo("报告");
+        verify(runs).pendingGuidance(USER_ID, runId);
+        verify(runs).complete(state);
+        verifyNoMoreInteractions(runs, model, tools);
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
+                Type.RUN_RESUMED, Type.TOOL_COMPLETED, Type.RUN_COMPLETED);
+        assertThat(events).extracting(AgentTraceEvent::traceId).containsOnly(traceId);
+    }
+
+    @Test
+    void nonTerminalObservationContinuesWithOriginalHistory() {
+        var state = AgentRunState.restore(UUID.randomUUID(), USER_ID, REQUEST, AgentRunState.Status.RUNNING,
+                1, null, 3, new AgentCheckpoint(UUID.randomUUID(), List.of(exchange), null),
+                AgentRunState.Mode.ASYNC);
+        when(model.decide(REQUEST, List.of(exchange))).thenReturn(new AgentModel.FinalAnswer("已完成比较"));
+
+        assertThat(loop.resume(state).answer()).isEqualTo("已完成比较");
+        assertThat(state.decisionCount()).isEqualTo(2);
+        verify(runs).complete(state);
+        verifyNoMoreInteractions(tools);
+    }
+
+    @Test
+    void resumeWithGuidanceContinuesNormalDecisionFlow() {
+        UUID runId = UUID.randomUUID();
+        var terminalObservation = new ToolRegistry.Observation(
+                JsonNodeFactory.instance.objectNode().put("report", "报告"), List.of(), "报告", false);
+        var terminalExchange = new AgentModel.ToolExchange(action, terminalObservation);
+        AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
+                1, null, 2, new AgentCheckpoint(UUID.randomUUID(), List.of(terminalExchange), null),
+                AgentRunState.Mode.ASYNC);
+        when(runs.pendingGuidance(USER_ID, runId)).thenReturn(List.of(
+                new AgentRunRegistry.Guidance(UUID.randomUUID(), "再看正文")));
+        when(model.decide(eq(REQUEST), anyList())).thenReturn(new AgentModel.FinalAnswer("完成"));
+
+        assertThat(loop.resume(state)).isEqualTo(new AgentLoop.Result("completed", "完成"));
+
+        verify(model).decide(eq(REQUEST), anyList());
+        verify(runs).complete(state);
+        assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
+                Type.RUN_RESUMED, Type.TOOL_COMPLETED, Type.GUIDANCE_APPLIED,
+                Type.MODEL_STARTED, Type.RUN_COMPLETED);
+        assertThat(events.stream().filter(event -> event.type() == Type.RUN_STARTED)).isEmpty();
     }
 }

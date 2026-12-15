@@ -199,6 +199,23 @@ class AgentChatTest {
     }
 
     @Test
+    void runQueryReturnsBackfillAndTerminalStatesForOriginalId() throws Exception {
+        String path = "/api/v1/agent/runs/" + RUN_ID;
+        when(runs.getSnapshot(USER_ID, RUN_ID))
+                .thenReturn(Optional.of(new AgentRunRepository.Snapshot(
+                        RUN_ID, "resume_pending", null, null, null, List.of())))
+                .thenReturn(Optional.of(new AgentRunRepository.Snapshot(
+                        RUN_ID, "completed", "报告已生成", null, null, List.of())));
+        mvc.perform(get(path).with(jwt().jwt(token -> token.claim("uid", USER_ID))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("resume_pending"))
+                .andExpect(jsonPath("$.answer").value(nullValue()));
+        mvc.perform(get(path).with(jwt().jwt(token -> token.claim("uid", USER_ID))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("completed"))
+                .andExpect(jsonPath("$.answer").value("报告已生成"))
+                .andExpect(jsonPath("$.task").value(nullValue()));
+    }
+
+    @Test
     void requiresLoginBeforeCallingModel() throws Exception {
         mvc.perform(post(CHAT_PATH).contentType(APPLICATION_JSON).content("{\"message\":\"你好\"}"))
                 .andExpect(status().isUnauthorized());
