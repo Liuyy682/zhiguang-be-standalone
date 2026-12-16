@@ -78,6 +78,7 @@ public class AgentLoop {
                 || history.isEmpty() || !(history.getLast() instanceof AgentModel.ToolExchange exchange)) {
             throw new IllegalArgumentException("Agent 恢复状态无效");
         }
+        repository.requireRunLease(state.lease());
         state.startIfNeeded();
         int step = Math.min(state.decisionCount(), MAX_DECISIONS);
         emit(state, step, Type.RUN_RESUMED, null, null, null, null, null);
@@ -90,7 +91,7 @@ public class AgentLoop {
                 state.complete(exchange.observation().terminalAnswer());
                 repository.complete(state);
             } catch (RuntimeException failure) {
-                emit(state, step, Type.RUN_FAILED, elapsed(state.startedAtNanos()), null, null, null, failure);
+                traceRunFailure(state, step, failure);
                 throw failure;
             }
             emit(state, step, Type.RUN_COMPLETED, elapsed(state.startedAtNanos()), null, null, null, null);
@@ -122,7 +123,7 @@ public class AgentLoop {
             }
             state.clearAppliedGuidanceIds();
         } catch (RuntimeException failure) {
-            emit(state, step, Type.RUN_FAILED, elapsed(state.startedAtNanos()), null, null, null, failure);
+            traceRunFailure(state, step, failure);
             throw failure;
         }
         if (state.status() != AgentRunState.Status.RUNNING) {
@@ -152,6 +153,7 @@ public class AgentLoop {
             }
         }
 
+        if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
         emit(state, step, Type.MODEL_STARTED, null, null, null, null, null);
         long started = System.nanoTime();
         AgentModel.Decision decision;
@@ -173,6 +175,7 @@ public class AgentLoop {
     }
 
     private void invokeTool(AgentRunState state, int step, AgentModel.ToolCall call) {
+        if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
         emit(state, step, Type.TOOL_STARTED, null, call.name(), null, null, null);
         long started = System.nanoTime();
         Optional<ToolResult> result;
@@ -208,6 +211,13 @@ public class AgentLoop {
                     state.addHistoryEntry(new AgentModel.ToolExchange(call, observation));
                 }
             }
+        }
+    }
+
+    private void traceRunFailure(AgentRunState state, int step, RuntimeException failure) {
+        // 失去执行权时，原 Run 仍可由新执行者继续。
+        if (!(failure instanceof AgentRunRepository.LeaseLostException)) {
+            emit(state, step, Type.RUN_FAILED, elapsed(state.startedAtNanos()), null, null, null, failure);
         }
     }
 

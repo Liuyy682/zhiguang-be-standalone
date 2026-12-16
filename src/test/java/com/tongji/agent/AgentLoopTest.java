@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -240,6 +241,7 @@ class AgentLoopTest {
         UUID runId = UUID.randomUUID();
         AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
                 0, null, 1, AgentRunState.queued(REQUEST, USER_ID, runId).checkpoint(), AgentRunState.Mode.ASYNC);
+        state.attachLease(new AgentRunRepository.RunLease(USER_ID, runId, "test", 1));
         when(model.decide(eq(REQUEST), anyList())).thenReturn(action);
         when(tools.invoke(eq(action.name()), eq(action.arguments()),
                 eq(new ToolInvocationContext(USER_ID, true, AgentRunState.Mode.ASYNC)), anyList()))
@@ -250,6 +252,7 @@ class AgentLoopTest {
         assertThat(state.status()).isEqualTo(AgentRunState.Status.WAITING_TASK);
         assertThat(state.pendingToolCall()).isEqualTo(new AgentCheckpoint.PendingToolCall(runId, action));
         assertThat(state.checkpoint().pendingToolCall()).isEqualTo(state.pendingToolCall());
+        verify(runs, atLeastOnce()).requireRunLease(state.lease());
         verify(runs).pendingGuidance(USER_ID, runId);
         verify(runs).suspendWithTask(state);
         verifyNoMoreInteractions(runs);
@@ -268,12 +271,14 @@ class AgentLoopTest {
         AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
                 1, null, 2, new AgentCheckpoint(traceId, List.of(terminalExchange), null),
                 AgentRunState.Mode.ASYNC);
+        state.attachLease(new AgentRunRepository.RunLease(USER_ID, runId, "test", 1));
 
         AgentLoop.Result result = loop.resume(state);
 
         assertThat(result).isEqualTo(new AgentLoop.Result("completed", "报告"));
         assertThat(state.decisionCount()).isOne();
         assertThat(state.answer()).isEqualTo("报告");
+        verify(runs, atLeastOnce()).requireRunLease(state.lease());
         verify(runs).pendingGuidance(USER_ID, runId);
         verify(runs).complete(state);
         verifyNoMoreInteractions(runs, model, tools);
@@ -287,10 +292,12 @@ class AgentLoopTest {
         var state = AgentRunState.restore(UUID.randomUUID(), USER_ID, REQUEST, AgentRunState.Status.RUNNING,
                 1, null, 3, new AgentCheckpoint(UUID.randomUUID(), List.of(exchange), null),
                 AgentRunState.Mode.ASYNC);
+        state.attachLease(new AgentRunRepository.RunLease(USER_ID, state.runId(), "test", 1));
         when(model.decide(REQUEST, List.of(exchange))).thenReturn(new AgentModel.FinalAnswer("已完成比较"));
 
         assertThat(loop.resume(state).answer()).isEqualTo("已完成比较");
         assertThat(state.decisionCount()).isEqualTo(2);
+        verify(runs, atLeastOnce()).requireRunLease(state.lease());
         verify(runs).complete(state);
         verifyNoMoreInteractions(tools);
     }
@@ -304,12 +311,14 @@ class AgentLoopTest {
         AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
                 1, null, 2, new AgentCheckpoint(UUID.randomUUID(), List.of(terminalExchange), null),
                 AgentRunState.Mode.ASYNC);
+        state.attachLease(new AgentRunRepository.RunLease(USER_ID, runId, "test", 1));
         when(runs.pendingGuidance(USER_ID, runId)).thenReturn(List.of(
                 new AgentRunRegistry.Guidance(UUID.randomUUID(), "再看正文")));
         when(model.decide(eq(REQUEST), anyList())).thenReturn(new AgentModel.FinalAnswer("完成"));
 
         assertThat(loop.resume(state)).isEqualTo(new AgentLoop.Result("completed", "完成"));
 
+        verify(runs, atLeastOnce()).requireRunLease(state.lease());
         verify(model).decide(eq(REQUEST), anyList());
         verify(runs).complete(state);
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(

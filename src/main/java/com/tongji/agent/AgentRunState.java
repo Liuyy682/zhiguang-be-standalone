@@ -19,6 +19,8 @@ public final class AgentRunState {
     private List<UUID> appliedGuidanceIds = List.of();
     private int decisionCount;
     private long version;
+    // 执行权只由领取事务授予，不随 Checkpoint 恢复。
+    private AgentRunRepository.RunLease lease;
     private Status status;
     private String answer;
     private AgentCheckpoint.PendingToolCall pendingToolCall;
@@ -96,6 +98,19 @@ public final class AgentRunState {
 
     void setAppliedGuidanceIds(List<UUID> ids) { appliedGuidanceIds = List.copyOf(ids); }
     void clearAppliedGuidanceIds() { appliedGuidanceIds = List.of(); }
+
+    void attachLease(AgentRunRepository.RunLease lease) {
+        if (mode != Mode.ASYNC || status != Status.RUNNING || this.lease != null
+                || userId != lease.userId() || !runId.equals(lease.runId())) {
+            throw new IllegalStateException("运行与租约不匹配");
+        }
+        this.lease = lease;
+    }
+
+    AgentRunRepository.RunLease lease() {
+        if (lease == null) throw new AgentRunRepository.LeaseLostException(runId);
+        return lease;
+    }
 
     void incrementVersion() { version = Math.incrementExact(version); }
 

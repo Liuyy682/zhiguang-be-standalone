@@ -10,6 +10,7 @@ import com.tongji.knowpost.comment.PostCommentService;
 import com.tongji.knowpost.mapper.KnowPostMapper;
 import com.tongji.knowpost.model.KnowPost;
 import com.tongji.agent.tool.ToolRegistry;
+import com.tongji.agent.tool.ToolResult;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +36,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -58,7 +60,7 @@ class AgentAsyncIntegrationTest {
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        taskProperties = new AgentTaskProperties(3, 1, 3, 10);
+        taskProperties = new AgentTaskProperties(3, 1, 3, 10, 3, 1, 3);
         repository = new JdbcAgentRunRepository(jdbc, mapper, taskProperties);
         runExecutor = executor("agent-run-test-");
         taskExecutor = executor("agent-task-test-");
@@ -193,7 +195,7 @@ class AgentAsyncIntegrationTest {
         assertThat(repository.submitGuidance(USER_ID, reportRunId, UUID.randomUUID(), "迟到的指令"))
                 .isEqualTo(AgentRunRegistry.Submission.NOT_FOUND);
         assertThat(repository.claimRun(new AgentRunRepository.RunCandidate(USER_ID, reportRunId,
-                resumeCandidate.status(), resumeCandidate.version() - 1))).isEmpty();
+                resumeCandidate.status(), resumeCandidate.version() - 1), "stale-candidate-test")).isEmpty();
         scheduler.pollRuns();
         await(() -> "completed".equals(snapshot(reportRunId).status()));
         assertThat(snapshot(reportRunId).answer()).isEqualTo("已根据补充意见完成报告分析");
@@ -230,7 +232,7 @@ class AgentAsyncIntegrationTest {
         var model = mock(AgentModel.class);
         when(model.decide("普通请求", history)).thenReturn(new AgentModel.FinalAnswer("完成"));
         var candidate = fresh.runnableRuns(10).stream().filter(run -> run.runId().equals(id)).findFirst().orElseThrow();
-        var state = fresh.claimRun(candidate).orElseThrow();
+        var state = fresh.claimRun(candidate, "history-test-worker").orElseThrow().state();
         new AgentLoop(model, mock(ToolRegistry.class), event -> {}, fresh).run(state);
         assertThat(snapshot(id).unappliedGuidanceIds()).isEmpty();
         assertThat(repository.load(USER_ID, id).orElseThrow().history()).isEqualTo(history);
@@ -246,16 +248,16 @@ class AgentAsyncIntegrationTest {
         var fresh = freshRepository();
         var candidate = fresh.runnableRuns(10).stream().filter(run -> run.runId().equals(runId)).findFirst().orElseThrow();
         assertThat(candidate.status()).isEqualTo(AgentRunState.Status.QUEUED);
-        var claimed = claimOnce(() -> fresh.claimRun(candidate));
-        assertThat(claimed.mode()).isEqualTo(AgentRunState.Mode.ASYNC);
+        var claimed = claimOnce(() -> fresh.claimRun(candidate, "claim-test-worker"));
+        assertThat(claimed.state().mode()).isEqualTo(AgentRunState.Mode.ASYNC);
 
         jdbc.update("""
                 INSERT INTO agent_task (task_id, user_id, run_id, tool_name, input_json, status)
                 VALUES (?, ?, ?, ?, ?, 'PENDING')
                 """, taskId.toString(), USER_ID, runId.toString(), "generate_feedback_report", "{\"postId\":\"17\"}");
         var call = new AgentModel.ToolCall("generate_feedback_report", mapper.createObjectNode().put("postId", "17"));
-        claimed.suspend(call, taskId);
-        assertThatThrownBy(() -> fresh.suspendWithTask(claimed)).isInstanceOf(DuplicateKeyException.class);
+        claimed.state().suspend(call, taskId);
+        assertThatThrownBy(() -> fresh.suspendWithTask(claimed.state())).isInstanceOf(DuplicateKeyException.class);
         assertThat(jdbc.queryForObject("SELECT status FROM agent_run WHERE user_id = ? AND run_id = ?",
                 String.class, USER_ID, runId.toString())).isEqualTo("RUNNING");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_task WHERE task_id = ?", Integer.class,
@@ -267,7 +269,7 @@ class AgentAsyncIntegrationTest {
         fresh.create(AgentRunState.queued("恢复任务", USER_ID, pendingRunId));
         var pendingCandidate = fresh.runnableRuns(10).stream()
                 .filter(run -> run.runId().equals(pendingRunId)).findFirst().orElseThrow();
-        var pendingRun = fresh.claimRun(pendingCandidate).orElseThrow();
+        var pendingRun = fresh.claimRun(pendingCandidate, "pending-run-worker").orElseThrow().state();
         pendingRun.suspend(call, pendingTaskId);
         fresh.suspendWithTask(pendingRun);
         var afterRestart = freshRepository();
@@ -298,7 +300,7 @@ class AgentAsyncIntegrationTest {
         repository.create(AgentRunState.queued("任务异常", USER_ID, waitingId));
         var candidate = repository.runnableRuns(10).stream()
                 .filter(run -> run.runId().equals(waitingId)).findFirst().orElseThrow();
-        var state = repository.claimRun(candidate).orElseThrow();
+        var state = repository.claimRun(candidate, "failure-test-worker").orElseThrow().state();
         state.suspend(new AgentModel.ToolCall("generate_feedback_report",
                 mapper.createObjectNode().put("postId", "17")), UUID.randomUUID());
         repository.suspendWithTask(state);
@@ -350,28 +352,90 @@ class AgentAsyncIntegrationTest {
         var afterBackfillRestart = freshRepository();
         var candidate = afterBackfillRestart.runnableRuns(10).stream()
                 .filter(run -> run.runId().equals(claimedRunId)).findFirst().orElseThrow();
-        assertThat(claimOnce(() -> afterBackfillRestart.claimRun(candidate)).runId()).isEqualTo(claimedRunId);
-        assertThat(afterBackfillRestart.claimRun(candidate)).isEmpty();
+        var claimedRun = claimOnce(() -> afterBackfillRestart.claimRun(candidate, "backfill-test-worker"));
+        assertThat(claimedRun.state().runId()).isEqualTo(claimedRunId);
+        assertThat(claimedRun.resumeMode()).isEqualTo(AgentRunRepository.ResumeMode.RESUME);
+        // 模拟新调度器领取后宕机，租约过期后由运行调度器直接交付后台结果。
+        expireRunLease(claimedRunId);
         var model = mock(AgentModel.class);
         var loop = new AgentLoop(model, tools, event -> { }, afterBackfillRestart);
-        var claimed = afterBackfillRestart.load(USER_ID, claimedRunId).orElseThrow();
-        assertThat(loop.resume(claimed).answer()).isEqualTo("后台报告直接交付");
+        var scheduler = scheduler(afterBackfillRestart, loop, report);
+        await(() -> {
+            scheduler.pollRuns();
+            return "completed".equals(snapshot(claimedRunId).status())
+                    && "completed".equals(snapshot(scheduledRunId).status());
+        });
         verifyNoInteractions(model);
         assertThat(snapshot(claimedRunId).status()).isEqualTo("completed");
         assertThat(snapshot(claimedRunId).answer()).isEqualTo("后台报告直接交付");
 
-        var scheduler = scheduler(afterBackfillRestart, loop, report);
-        scheduler.pollRuns();
-        await(() -> "completed".equals(snapshot(scheduledRunId).status()));
         assertThat(snapshot(scheduledRunId).answer()).isEqualTo("后台报告直接交付");
         assertThat(snapshot(scheduledRunId).task()).isNull();
+    }
+
+    @Test
+    void leaseLostDuringModelCallStopsToolAndNextRunnerReplaysOnlyUncommittedDecision() throws Exception {
+        UUID id = UUID.randomUUID();
+        runIds.add(id);
+        repository.create(AgentRunState.queued("查询帖子", USER_ID, id));
+        var tools = mock(ToolRegistry.class);
+        var model = mock(AgentModel.class);
+        when(model.decide("查询帖子", List.of())).thenAnswer(invocation -> {
+            expireRunLease(id);
+            return new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17"));
+        }).thenReturn(new AgentModel.FinalAnswer("已恢复"));
+        var scheduler = scheduler(repository, new AgentLoop(model, tools, event -> { }, repository),
+                mock(GenerateFeedbackReportTool.class));
+        scheduler.pollRuns();
+        await(() -> "running".equals(snapshot(id).status()) && runExecutor.getActiveCount() == 0);
+        assertThat(repository.load(USER_ID, id).orElseThrow().decisionCount()).isZero();
+        scheduler.pollRuns();
+        await(() -> "completed".equals(snapshot(id).status()));
+        assertThat(snapshot(id).answer()).isEqualTo("已恢复");
+        verifyNoInteractions(tools);
+    }
+
+    @Test
+    void resumedRunWithNewCheckpointSwitchesBackToRunMode() {
+        UUID runId = UUID.randomUUID();
+        runIds.add(runId);
+        completeBackgroundReport(runId, "恢复后继续分析");
+        var report = reportWithTerminalAnswer();
+        var restoredTools = new ToolRegistry(List.of(report), mapper);
+        new AgentResumeScheduler(repository, restoredTools).pollFinishedTasks();
+
+        var candidate = repository.runnableRuns(10).stream()
+                .filter(run -> run.runId().equals(runId)).findFirst().orElseThrow();
+        var claimed = repository.claimRun(candidate, "resume-progress-worker").orElseThrow();
+        assertThat(claimed.resumeMode()).isEqualTo(AgentRunRepository.ResumeMode.RESUME);
+
+        var call = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17"));
+        var model = mock(AgentModel.class);
+        repository.submitGuidance(USER_ID, runId, UUID.randomUUID(), "补充正文");
+        when(model.decide(eq("恢复后继续分析"), anyList())).thenReturn(call)
+                .thenThrow(new IllegalStateException("模拟保存新进度后中断"))
+                .thenReturn(new AgentModel.FinalAnswer("继续完成"));
+        var tools = mock(ToolRegistry.class);
+        when(tools.invoke(eq(call.name()), any(), any(), anyList())).thenReturn(Optional.of(
+                new ToolResult.Completed(new ToolRegistry.Observation(
+                        mapper.createObjectNode().put("title", "正文"), List.of()))));
+        var loop = new AgentLoop(model, tools, event -> { }, repository);
+
+        assertThatThrownBy(() -> loop.resume(claimed.state())).hasMessage("模拟保存新进度后中断");
+        expireRunLease(runId);
+        var recovered = repository.claimRun(repository.runnableRuns(10).stream()
+                .filter(run -> run.runId().equals(runId)).findFirst().orElseThrow(), "new-worker").orElseThrow();
+        assertThat(recovered.resumeMode()).isEqualTo(AgentRunRepository.ResumeMode.RUN);
+        assertThat(recovered.state().history()).isEqualTo(claimed.state().history());
+        assertThat(loop.run(recovered.state()).answer()).isEqualTo("继续完成");
+        verify(tools).invoke(eq(call.name()), any(), any(), anyList());
     }
 
     private void completeBackgroundReport(UUID runId, String message) {
         repository.create(AgentRunState.queued(message, USER_ID, runId));
         var candidate = repository.runnableRuns(10).stream()
                 .filter(run -> run.runId().equals(runId)).findFirst().orElseThrow();
-        var state = repository.claimRun(candidate).orElseThrow();
+        var state = repository.claimRun(candidate, "task-setup-worker").orElseThrow().state();
         UUID taskId = UUID.randomUUID();
         state.suspend(new AgentModel.ToolCall("generate_feedback_report",
                 mapper.createObjectNode().put("postId", "17")), taskId);
@@ -486,5 +550,10 @@ class AgentAsyncIntegrationTest {
             Thread.sleep(20);
         }
         throw new AssertionError("等待异步状态超时");
+    }
+
+    private void expireRunLease(UUID runId) {
+        jdbc.update("UPDATE agent_run SET lease_until = DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 SECOND) "
+                + "WHERE user_id = ? AND run_id = ?", USER_ID, runId.toString());
     }
 }

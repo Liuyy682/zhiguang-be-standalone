@@ -31,7 +31,7 @@ class AgentTaskLeaseIntegrationTest {
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        repository = new JdbcAgentRunRepository(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10));
+        repository = new JdbcAgentRunRepository(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3));
     }
 
     @AfterEach
@@ -140,7 +140,7 @@ class AgentTaskLeaseIntegrationTest {
         repository.create(AgentRunState.queued("lease integration", USER_ID, runId));
         var candidate = repository.runnableRuns(10).stream()
                 .filter(run -> run.runId().equals(runId)).findFirst().orElseThrow();
-        var state = repository.claimRun(candidate).orElseThrow();
+        var state = repository.claimRun(candidate, OWNER_ONE).orElseThrow().state();
         state.suspend(new AgentModel.ToolCall("generate_feedback_report", mapper.createObjectNode().put("postId", "17")), taskId);
         repository.suspendWithTask(state);
         return taskId;

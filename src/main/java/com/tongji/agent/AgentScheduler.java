@@ -60,8 +60,10 @@ public class AgentScheduler {
 
     @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
     public void pollRuns() {
-        dispatch(runExecutor, repository::runnableRuns, candidate -> repository.claimRun(candidate)
-                .ifPresent(state -> run(state, candidate.status())));
+        int exhausted = repository.failExhaustedRuns(32);
+        if (exhausted > 0) log.warn("Agent 运行恢复次数耗尽 count={}", exhausted);
+        dispatch(runExecutor, repository::runnableRuns, candidate ->
+                repository.claimRun(candidate, owner).ifPresent(this::run));
     }
 
     @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
@@ -86,22 +88,30 @@ public class AgentScheduler {
         }
     }
 
-    private void run(AgentRunState state, AgentRunState.Status previousStatus) {
-        try {
-            if (previousStatus == AgentRunState.Status.RESUME_PENDING) {
-                loop.resume(state);
-            } else {
-                loop.run(state);
+    private void run(AgentRunRepository.ClaimedRun claimed) {
+        var state = claimed.state();
+        var lease = claimed.lease();
+        try (var heartbeat = new Lease("run", state.runId(), properties.runRenewSeconds(),
+                () -> repository.renewRun(lease))) {
+            try {
+                switch (claimed.resumeMode()) {
+                    case RESUME -> loop.resume(state);
+                    case RUN -> loop.run(state);
+                }
+            } catch (AgentRunRepository.LeaseLostException lost) {
+                throw lost;
+            } catch (RuntimeException failure) {
+                log.error("Agent 运行失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
+                repository.failRun(state, "Agent 运行失败");
             }
-        } catch (RuntimeException failure) {
-            log.error("Agent 运行失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
-            repository.failRun(state, "Agent 运行失败");
+        } catch (AgentRunRepository.LeaseLostException lost) {
+            log.info("Agent 执行者停止运行 runId={} fence={}", state.runId(), lease.fence());
         }
     }
 
     private void execute(AgentRunRepository.Task task) {
         UUID id = task.taskId();
-        try (Lease lease = new Lease(task)) {
+        try (Lease lease = new Lease("task", id, properties.renewSeconds(), () -> repository.renewTask(task))) {
             ObjectNode result;
             try {
                 if (!report.definition().name().equals(task.toolName())) {
@@ -143,13 +153,17 @@ public class AgentScheduler {
     }
 
     private final class Lease implements AutoCloseable {
-        private final AgentRunRepository.Task task;
+        private final String kind;
+        private final UUID id;
+        private final BooleanSupplier renewLease;
         private boolean valid = true;
         private final ScheduledFuture<?> renewal;
 
-        private Lease(AgentRunRepository.Task task) {
-            this.task = task;
-            Duration interval = Duration.ofSeconds(properties.renewSeconds());
+        private Lease(String kind, UUID id, int renewSeconds, BooleanSupplier renewLease) {
+            this.kind = kind;
+            this.id = id;
+            this.renewLease = renewLease;
+            Duration interval = Duration.ofSeconds(renewSeconds);
             synchronized (this) {
                 renewal = leaseScheduler.scheduleAtFixedRate(this::renew, Instant.now().plus(interval), interval);
             }
@@ -158,23 +172,23 @@ public class AgentScheduler {
         private synchronized void renew() {
             if (!valid) return;
             try {
-                if (!repository.renewTask(task)) {
+                if (!renewLease.getAsBoolean()) {
                     close();
-                    log.info("Agent 任务租约已失效 taskId={}", task.taskId());
+                    log.info("Agent 租约已失效 kind={} id={}", kind, id);
                 }
             } catch (TransientDataAccessException | DataAccessResourceFailureException temporary) {
-                log.warn("Agent 任务续租暂时失败 taskId={} errorType={}",
-                        task.taskId(), temporary.getClass().getSimpleName());
+                log.warn("Agent 续租暂时失败 kind={} id={} errorType={}",
+                        kind, id, temporary.getClass().getSimpleName());
             } catch (RuntimeException failure) {
                 close();
-                log.error("Agent 任务续租失败 taskId={} errorType={}",
-                        task.taskId(), failure.getClass().getSimpleName());
+                log.error("Agent 续租失败 kind={} id={} errorType={}",
+                        kind, id, failure.getClass().getSimpleName());
             }
         }
 
         private synchronized void writeIfValid(BooleanSupplier write) {
             if (valid && !write.getAsBoolean()) {
-                log.info("Agent 任务提交时租约已失效 taskId={}", task.taskId());
+                log.info("Agent 任务提交时租约已失效 taskId={}", id);
             }
         }
 

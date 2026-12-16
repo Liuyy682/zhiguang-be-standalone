@@ -17,9 +17,11 @@ public class ThreadPoolConfig {
     }
 
     @Bean
-    public ThreadPoolTaskScheduler agentLeaseScheduler(@Value("${agent.task-threads:2}") int threads) {
+    public ThreadPoolTaskScheduler agentLeaseScheduler(
+            @Value("${agent.task-threads:2}") int taskThreads,
+            @Value("${agent.run-threads:4}") int runThreads) {
         var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(threads);
+        scheduler.setPoolSize(taskThreads + runThreads);
         scheduler.setThreadNamePrefix("AgentLease-");
         scheduler.setRemoveOnCancelPolicy(true);
         return scheduler;

@@ -20,10 +20,14 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** MySQL 存储的 Agent 运行状态仓库。 */
 @Repository
 public class JdbcAgentRunRepository implements AgentRunRepository {
+
+    private static final Logger log = LoggerFactory.getLogger(JdbcAgentRunRepository.class);
 
     private static final String STATE_COLUMNS = "user_id, run_id, status, message, checkpoint_json, "
             + "decision_count, answer, version, execution_mode, error_message";
@@ -92,16 +96,23 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     private void persistState(AgentRunState state) {
+        RunLease lease = state.mode() == AgentRunState.Mode.ASYNC ? state.lease() : null;
+        boolean running = state.status() == AgentRunState.Status.RUNNING;
         int updated = jdbc.update("""
-                            UPDATE agent_run
-                            SET status = ?, checkpoint_json = ?, decision_count = ?, answer = ?,
-                                error_message = NULL,
-                                version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
-                            WHERE user_id = ? AND run_id = ? AND version = ? AND status = 'RUNNING'
-                              AND execution_mode = ?
-                            """,
-                    state.status().name(), serialize(state.checkpoint()), state.decisionCount(), state.answer(),
-                    state.userId(), state.runId().toString(), state.version(), state.mode().name());
+                        UPDATE agent_run
+                        SET status = ?, checkpoint_json = ?, decision_count = ?, answer = ?,
+                            error_message = NULL, resume_mode = 'RUN', recovery_count = 0,
+                            lease_owner = IF(?, lease_owner, NULL), lease_until = IF(?, lease_until, NULL),
+                            version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE user_id = ? AND run_id = ? AND version = ? AND status = 'RUNNING'
+                          AND execution_mode = ? AND (execution_mode = 'SYNC' OR
+                              (lease_owner = ? AND fence = ? AND lease_until > CURRENT_TIMESTAMP(3)))
+                        """, state.status().name(), serialize(state.checkpoint()), state.decisionCount(), state.answer(),
+                running, running, state.userId(), state.runId().toString(), state.version(), state.mode().name(),
+                lease == null ? null : lease.owner(), lease == null ? null : lease.fence());
+        if (updated != 1 && state.mode() == AgentRunState.Mode.ASYNC) {
+            throw new LeaseLostException(state.runId());
+        }
         requireOne(updated, state.runId(), "Agent 运行版本冲突或状态已变化");
     }
 
@@ -235,24 +246,87 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         if (limit <= 0) return List.of();
         return jdbc.query("""
                         SELECT user_id, run_id, status, version FROM agent_run
-                        WHERE execution_mode = 'ASYNC' AND status IN ('QUEUED', 'RESUME_PENDING')
-                        ORDER BY created_at, user_id, run_id LIMIT ?
+                        WHERE execution_mode = 'ASYNC' AND (
+                            status IN ('QUEUED', 'RESUME_PENDING') OR
+                            (status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)
+                                AND recovery_count < ?))
+                        ORDER BY CASE WHEN status = 'RUNNING' THEN lease_until ELSE created_at END,
+                                 user_id, run_id LIMIT ?
                         """,
                 (rs, rowNum) -> new RunCandidate(rs.getLong("user_id"), UUID.fromString(rs.getString("run_id")),
-                        AgentRunState.Status.valueOf(rs.getString("status")), rs.getLong("version")), limit);
+                        AgentRunState.Status.valueOf(rs.getString("status")), rs.getLong("version")),
+                properties.runMaxRecoveries(), limit);
     }
 
     @Override
-    public Optional<AgentRunState> claimRun(RunCandidate candidate) {
+    public Optional<ClaimedRun> claimRun(RunCandidate candidate, String owner) {
+        requireOwner(owner);
         if (candidate.status() != AgentRunState.Status.QUEUED
-                && candidate.status() != AgentRunState.Status.RESUME_PENDING) return Optional.empty();
+                && candidate.status() != AgentRunState.Status.RESUME_PENDING
+                && candidate.status() != AgentRunState.Status.RUNNING) return Optional.empty();
         return transaction.execute(tx -> {
             int updated = jdbc.update("""
-                    UPDATE agent_run SET status = 'RUNNING', version = version + 1
-                    WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' AND status = ? AND version = ?
-                    """, candidate.userId(), candidate.runId().toString(), candidate.status().name(), candidate.version());
-            return updated == 1 ? load(candidate.userId(), candidate.runId()) : Optional.empty();
+                            UPDATE agent_run SET status = 'RUNNING', lease_owner = ?,
+                                lease_until = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND),
+                                fence = fence + 1, recovery_count = recovery_count + ?,
+                                version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
+                            WHERE user_id = ? AND run_id = ? AND version = ? AND status = ?
+                              AND execution_mode = 'ASYNC'
+                              AND (status IN ('QUEUED', 'RESUME_PENDING') OR
+                                  (status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)
+                                      AND recovery_count < ?))
+                            """, owner, properties.runLeaseSeconds(),
+                    candidate.status() == AgentRunState.Status.RUNNING ? 1 : 0, candidate.userId(),
+                    candidate.runId().toString(), candidate.version(), candidate.status().name(),
+                    properties.runMaxRecoveries());
+            if (updated != 1) return Optional.empty();
+            return jdbc.query("SELECT " + STATE_COLUMNS + ", fence, recovery_count, resume_mode FROM agent_run "
+                            + "WHERE user_id = ? AND run_id = ?",
+                    (rs, rowNum) -> {
+                        AgentRunState state = STATE_MAPPER.mapRow(rs, rowNum);
+                        RunLease lease = new RunLease(candidate.userId(), candidate.runId(), owner, rs.getLong("fence"));
+                        state.attachLease(lease);
+                        ResumeMode resumeMode = ResumeMode.valueOf(rs.getString("resume_mode"));
+                        log.info("Agent 领取运行 runId={} previousStatus={} fence={} recoveryCount={} resumeMode={}",
+                                candidate.runId(), candidate.status(), lease.fence(), rs.getInt("recovery_count"), resumeMode);
+                        return new ClaimedRun(state, lease, resumeMode);
+                    }, candidate.userId(), candidate.runId().toString()).stream().findFirst();
         });
+    }
+
+    @Override
+    public boolean renewRun(RunLease lease) {
+        return jdbc.update("""
+                        UPDATE agent_run SET lease_until = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND),
+                            updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC'
+                          AND status = 'RUNNING' AND lease_owner = ? AND fence = ?
+                          AND lease_until > CURRENT_TIMESTAMP(3)
+                        """, properties.runLeaseSeconds(), lease.userId(), lease.runId().toString(),
+                lease.owner(), lease.fence()) == 1;
+    }
+
+    @Override
+    public void requireRunLease(RunLease lease) {
+        Integer found = jdbc.queryForObject("""
+                        SELECT COUNT(*) FROM agent_run WHERE user_id = ? AND run_id = ?
+                          AND execution_mode = 'ASYNC' AND status = 'RUNNING'
+                          AND lease_owner = ? AND fence = ? AND lease_until > CURRENT_TIMESTAMP(3)
+                        """, Integer.class, lease.userId(), lease.runId().toString(), lease.owner(), lease.fence());
+        if (found == null || found != 1) throw new LeaseLostException(lease.runId());
+    }
+
+    @Override
+    public int failExhaustedRuns(int limit) {
+        if (limit <= 0) return 0;
+        return jdbc.update("""
+                        UPDATE agent_run SET status = 'FAILED', error_message = '异步运行恢复次数已耗尽',
+                            lease_owner = NULL, lease_until = NULL, version = version + 1,
+                            updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE execution_mode = 'ASYNC' AND status = 'RUNNING'
+                          AND lease_until <= CURRENT_TIMESTAMP(3) AND recovery_count >= ?
+                        ORDER BY lease_until, user_id, run_id LIMIT ?
+                        """, properties.runMaxRecoveries(), limit);
     }
 
     @Override
@@ -286,7 +360,8 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         }
         return jdbc.update("""
                         UPDATE agent_run
-                        SET status = ?, checkpoint_json = ?, error_message = ?,
+                        SET status = ?, checkpoint_json = ?, error_message = ?, resume_mode = 'RESUME', recovery_count = 0,
+                            lease_owner = NULL, lease_until = NULL,
                             version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
                         WHERE user_id = ? AND run_id = ? AND version = ?
                           AND execution_mode = 'ASYNC' AND status = 'WAITING_TASK'
@@ -299,14 +374,18 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     @Override
     public void failRun(AgentRunState state, String error) {
         if (error == null || error.isBlank()) throw new IllegalArgumentException("Agent 运行错误信息不能为空");
+        RunLease lease = state.lease();
         transaction.executeWithoutResult(tx -> {
             int updated = jdbc.update("""
                             UPDATE agent_run SET status = 'FAILED', error_message = ?,
+                                lease_owner = NULL, lease_until = NULL,
                                 version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
                             WHERE user_id = ? AND run_id = ? AND version = ?
                               AND status = 'RUNNING' AND execution_mode = 'ASYNC'
-                            """, error, state.userId(), state.runId().toString(), state.version());
-            requireOne(updated, state.runId(), "Agent 运行版本冲突或状态已结束");
+                              AND lease_owner = ? AND fence = ? AND lease_until > CURRENT_TIMESTAMP(3)
+                            """, error, state.userId(), state.runId().toString(), state.version(),
+                    lease.owner(), lease.fence());
+            if (updated != 1) throw new LeaseLostException(state.runId());
         });
     }
 
@@ -427,7 +506,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     private static void requireOwner(String owner) {
         if (owner == null || owner.isBlank() || owner.length() > 64) {
-            throw new IllegalArgumentException("Agent 任务租约所有者无效");
+            throw new IllegalArgumentException("Agent 租约所有者无效");
         }
     }
 

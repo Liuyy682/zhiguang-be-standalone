@@ -26,7 +26,13 @@ public interface AgentRunRepository {
 
     List<RunCandidate> runnableRuns(int limit);
 
-    Optional<AgentRunState> claimRun(RunCandidate candidate);
+    Optional<ClaimedRun> claimRun(RunCandidate candidate, String owner);
+
+    boolean renewRun(RunLease lease);
+
+    void requireRunLease(RunLease lease);
+
+    int failExhaustedRuns(int limit);
 
     List<FinishedTask> finishedTasks(int limit);
 
@@ -45,6 +51,18 @@ public interface AgentRunRepository {
     boolean failTask(Task task, String error);
 
     boolean renewTask(Task task);
+
+    enum ResumeMode { RUN, RESUME }
+
+    record RunLease(long userId, UUID runId, String owner, long fence) {}
+
+    record ClaimedRun(AgentRunState state, RunLease lease, ResumeMode resumeMode) {}
+
+    final class LeaseLostException extends RuntimeException {
+        public LeaseLostException(UUID runId) {
+            super("Agent 运行租约已失效 " + runId);
+        }
+    }
 
     record RunCandidate(long userId, UUID runId, AgentRunState.Status status, long version) {}
 

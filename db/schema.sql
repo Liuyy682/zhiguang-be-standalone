@@ -108,10 +108,16 @@ CREATE TABLE IF NOT EXISTS agent_run (
     execution_mode VARCHAR(8) NOT NULL DEFAULT 'SYNC',
     error_message TEXT NULL,
     version BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    lease_owner VARCHAR(64) NULL,
+    lease_until DATETIME(3) NULL,
+    fence BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    recovery_count INT UNSIGNED NOT NULL DEFAULT 0,
+    resume_mode VARCHAR(16) NOT NULL DEFAULT 'RUN',
     created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (user_id, run_id),
-    KEY ix_agent_run_queue (execution_mode, status, created_at)
+    KEY ix_agent_run_queue (execution_mode, status, created_at),
+    KEY ix_agent_run_lease (execution_mode, status, lease_until, recovery_count)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS agent_task (

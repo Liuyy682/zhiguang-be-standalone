@@ -31,6 +31,7 @@ class AgentTaskSchedulerTest {
             "worker", 1, 1);
     private final GenerateFeedbackReportTool.Observation degraded =
             new GenerateFeedbackReportTool.Observation("17", "degraded", "部分报告");
+    private final AgentLoop loop = mock(AgentLoop.class);
     private AgentScheduler scheduler;
 
     @BeforeEach
@@ -47,8 +48,36 @@ class AgentTaskSchedulerTest {
         when(repository.claimTask(eq(task.taskId()), anyString())).thenReturn(Optional.of(task));
         when(report.definition()).thenReturn(new ToolDefinition(task.toolName(), "报告", List.of()));
         when(report.parseArguments(task.input())).thenReturn(Optional.of(new GenerateFeedbackReportTool.Arguments(17L, null)));
-        scheduler = new AgentScheduler(repository, mock(AgentLoop.class), report, mapper, executor, executor,
-                timer, new AgentTaskProperties(60, 20, 3, 10));
+        scheduler = new AgentScheduler(repository, loop, report, mapper, executor, executor,
+                timer, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3));
+    }
+
+    @Test
+    void lostRunLeaseStopsHeartbeatWithoutFailingTheNewRunner() {
+        UUID id = UUID.randomUUID();
+        var candidate = new AgentRunRepository.RunCandidate(1, id, AgentRunState.Status.QUEUED, 0);
+        var state = AgentRunState.restore(id, 1, "查询帖子", AgentRunState.Status.RUNNING, 0, null, 1,
+                AgentRunState.queued("查询帖子", 1, id).checkpoint(), AgentRunState.Mode.ASYNC);
+        var lease = new AgentRunRepository.RunLease(1, id, "worker", 1);
+        state.attachLease(lease);
+        when(repository.runnableRuns(1)).thenReturn(List.of(candidate));
+        when(repository.claimRun(eq(candidate), anyString())).thenReturn(Optional.of(
+                new AgentRunRepository.ClaimedRun(state, lease, AgentRunRepository.ResumeMode.RUN)));
+        when(repository.renewRun(lease)).thenThrow(new DataAccessResourceFailureException("暂时断开"))
+                .thenReturn(true, false);
+        when(loop.run(state)).thenAnswer(invocation -> {
+            heartbeat.getValue().run();
+            heartbeat.getValue().run();
+            heartbeat.getValue().run();
+            verify(renewal).cancel(false);
+            throw new AgentRunRepository.LeaseLostException(id);
+        });
+
+        scheduler.pollRuns();
+
+        verify(repository, times(3)).renewRun(lease);
+        verify(repository, never()).failRun(any(), anyString());
+        verify(renewal).cancel(false);
     }
 
     @Test
