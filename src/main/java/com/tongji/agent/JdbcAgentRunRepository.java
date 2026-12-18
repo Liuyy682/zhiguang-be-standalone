@@ -90,6 +90,41 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         updateState(state);
     }
 
+    @Override
+    public boolean tryCompleteWithoutPendingGuidance(AgentRunState state, String answer) {
+        if (state.mode() != AgentRunState.Mode.ASYNC || state.status() != AgentRunState.Status.RUNNING) {
+            throw new IllegalArgumentException("只能结束持有租约的异步运行");
+        }
+        Boolean completed = transaction.execute(tx -> {
+            RunLease lease = state.lease();
+            List<Integer> locked = jdbc.query("""
+                            SELECT 1 FROM agent_run
+                            WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' AND status = 'RUNNING'
+                              AND version = ? AND lease_owner = ? AND fence = ?
+                              AND lease_until > CURRENT_TIMESTAMP(3)
+                            FOR UPDATE
+                            """,
+                    (rs, rowNum) -> rs.getInt(1), state.userId(), state.runId().toString(), state.version(),
+                    lease.owner(), lease.fence());
+            if (locked.isEmpty()) throw new LeaseLostException(state.runId());
+
+            List<Integer> pending = jdbc.query("""
+                            SELECT 1 FROM agent_guidance
+                            WHERE user_id = ? AND run_id = ? AND applied_at IS NULL
+                            ORDER BY id LIMIT 1 FOR UPDATE
+                            """,
+                    (rs, rowNum) -> rs.getInt(1), state.userId(), state.runId().toString());
+            if (!pending.isEmpty()) return false;
+
+            persistState(state, AgentRunState.Status.COMPLETED, answer);
+            return true;
+        });
+        if (!Boolean.TRUE.equals(completed)) return false;
+        state.complete(answer);
+        state.incrementVersion();
+        return true;
+    }
+
     private void updateState(AgentRunState state) {
         transaction.executeWithoutResult(tx -> {
             persistState(state);
@@ -99,8 +134,12 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     private void persistState(AgentRunState state) {
+        persistState(state, state.status(), state.answer());
+    }
+
+    private void persistState(AgentRunState state, AgentRunState.Status targetStatus, String answer) {
         RunLease lease = state.mode() == AgentRunState.Mode.ASYNC ? state.lease() : null;
-        boolean running = state.status() == AgentRunState.Status.RUNNING;
+        boolean running = targetStatus == AgentRunState.Status.RUNNING;
         int updated = jdbc.update("""
                         UPDATE agent_run
                         SET status = ?, checkpoint_json = ?, decision_count = ?, answer = ?,
@@ -110,7 +149,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                         WHERE user_id = ? AND run_id = ? AND version = ? AND status = 'RUNNING'
                           AND execution_mode = ? AND (execution_mode = 'SYNC' OR
                               (lease_owner = ? AND fence = ? AND lease_until > CURRENT_TIMESTAMP(3)))
-                        """, state.status().name(), serialize(state.checkpoint()), state.decisionCount(), state.answer(),
+                        """, targetStatus.name(), serialize(state.checkpoint()), state.decisionCount(), answer,
                 running, running, state.userId(), state.runId().toString(), state.version(), state.mode().name(),
                 lease == null ? null : lease.owner(), lease == null ? null : lease.fence());
         if (updated != 1 && state.mode() == AgentRunState.Mode.ASYNC) {

@@ -15,6 +15,8 @@ public interface AgentRunRepository {
 
     void complete(AgentRunState state);
 
+    boolean tryCompleteWithoutPendingGuidance(AgentRunState state, String answer);
+
     Optional<AgentRunState> load(long userId, UUID runId);
 
     void suspendWithTask(AgentRunState state);

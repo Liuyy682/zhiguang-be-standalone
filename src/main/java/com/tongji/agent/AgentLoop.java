@@ -85,15 +85,15 @@ public class AgentLoop {
         emit(state, step, Type.TOOL_COMPLETED, null, exchange.toolCall().name(),
                 toolOutcome(exchange.observation()), null, null);
         if (exchange.observation().terminalAnswer() != null
-                && !exchange.observation().authorizationRejected() &&
-                repository.pendingGuidance(state.userId(), state.runId()).isEmpty()) {
+                && !exchange.observation().authorizationRejected()) {
+            boolean completed;
             try {
-                state.complete(exchange.observation().terminalAnswer());
-                repository.complete(state);
+                completed = repository.tryCompleteWithoutPendingGuidance(state, exchange.observation().terminalAnswer());
             } catch (RuntimeException failure) {
                 traceRunFailure(state, step, failure);
                 throw failure;
             }
+            if (!completed) return run(state);
             emit(state, step, Type.RUN_COMPLETED, elapsed(state.startedAtNanos()), null, null, null, null);
             return new Result("completed", state.answer());
         }

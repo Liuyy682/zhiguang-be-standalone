@@ -472,6 +472,119 @@ class AgentAsyncIntegrationTest {
         verify(tools).invoke(eq(call.name()), any(), any(), anyList());
     }
 
+    private AgentRunState claimReportForResume() {
+        UUID id = UUID.randomUUID();
+        runIds.add(id);
+        completeBackgroundReport(id, "生成报告");
+        var tools = new ToolRegistry(List.of(reportWithTerminalAnswer()), mapper);
+        new AgentResumeScheduler(repository, tools).pollFinishedTasks();
+        var candidate = repository.runnableRuns(10).stream()
+                .filter(run -> run.runId().equals(id)).findFirst().orElseThrow();
+        var claimed = repository.claimRun(candidate, "resume-worker").orElseThrow();
+        assertThat(claimed.resumeMode()).isEqualTo(AgentRunRepository.ResumeMode.RESUME);
+        return claimed.state();
+    }
+
+    // 在第一笔事务完成检查、即将写入时暂停，让第二笔事务竞争同一把 Run 行锁。
+    private JdbcAgentRunRepository beforeWrite(Runnable hook) {
+        var controlled = new JdbcTemplate(jdbc.getDataSource()) {
+            @Override
+            public int update(String sql, Object... args) {
+                hook.run();
+                return super.update(sql, args);
+            }
+        };
+        return new JdbcAgentRunRepository(controlled, mapper, taskProperties);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void directCompletionSerializesWithGuidance(boolean guidanceFirst) throws Exception {
+        var state = claimReportForResume();
+        UUID id = state.runId();
+        long version = state.version();
+        var locked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var first = beforeWrite(() -> {
+            locked.countDown();
+            try {
+                assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        });
+        var started = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var guidance = pool.submit(() -> {
+                if (!guidanceFirst) {
+                    assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+                    started.countDown();
+                }
+                return (guidanceFirst ? first : repository).submitGuidance(USER_ID, id, UUID.randomUUID(), "追加要求");
+            });
+            var completion = pool.submit(() -> {
+                if (guidanceFirst) {
+                    assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+                    started.countDown();
+                }
+                return (guidanceFirst ? repository : first).tryCompleteWithoutPendingGuidance(state, "后台报告直接交付");
+            });
+            try {
+                assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+                var waiting = guidanceFirst ? completion : guidance;
+                assertThatThrownBy(() -> waiting.get(200, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            } finally {
+                release.countDown();
+            }
+            assertThat(completion.get(5, TimeUnit.SECONDS)).isEqualTo(!guidanceFirst);
+            assertThat(guidance.get(5, TimeUnit.SECONDS)).isEqualTo(guidanceFirst
+                    ? AgentRunRegistry.Submission.ACCEPTED : AgentRunRegistry.Submission.NOT_FOUND);
+        }
+        if (guidanceFirst) {
+            assertThat(state.status()).isEqualTo(AgentRunState.Status.RUNNING);
+            assertThat(state.version()).isEqualTo(version);
+            assertThat(repository.load(USER_ID, id).orElseThrow().version()).isEqualTo(version);
+            var model = mock(AgentModel.class);
+            when(model.decide(eq("生成报告"), anyList())).thenReturn(new AgentModel.FinalAnswer("已应用追加要求"));
+            var loop = new AgentLoop(model, mock(ToolRegistry.class), event -> {}, repository);
+            assertThat(loop.run(state).answer()).isEqualTo("已应用追加要求");
+            assertThat(repository.load(USER_ID, id).orElseThrow().history()).endsWith(new AgentModel.UserGuidance("追加要求"));
+        } else {
+            assertThat(snapshot(id).answer()).isEqualTo("后台报告直接交付");
+        }
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.COMPLETED);
+        assertThat(state.version()).isEqualTo(version + 1);
+        assertThat(snapshot(id).unappliedGuidanceIds()).isEmpty();
+    }
+
+    @Test
+    void lostLeasePreventsDirectCompletion() {
+        var state = claimReportForResume();
+        expireRunLease(state.runId());
+        assertThatThrownBy(() -> repository.tryCompleteWithoutPendingGuidance(state, "不应完成"))
+                .isInstanceOf(AgentRunRepository.LeaseLostException.class);
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.RUNNING);
+        assertThat(snapshot(state.runId()).status()).isEqualTo("running");
+    }
+
+    @Test
+    void failedDirectWriteLeavesRunUnchanged() {
+        var state = claimReportForResume();
+        long version = state.version();
+        var failure = new IllegalStateException("模拟写入失败");
+        var failing = beforeWrite(() -> { throw failure; });
+        assertThatThrownBy(() -> failing.tryCompleteWithoutPendingGuidance(state, "不应完成")).isSameAs(failure);
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.RUNNING);
+        assertThat(state.version()).isEqualTo(version);
+        assertThat(state.answer()).isNull();
+        var saved = repository.load(USER_ID, state.runId()).orElseThrow();
+        assertThat(saved.status()).isEqualTo(AgentRunState.Status.RUNNING);
+        assertThat(saved.version()).isEqualTo(version);
+        assertThat(saved.answer()).isNull();
+    }
+
     private void completeBackgroundReport(UUID runId, String message) {
         repository.create(AgentRunState.queued(message, USER_ID, runId));
         var candidate = repository.runnableRuns(10).stream()

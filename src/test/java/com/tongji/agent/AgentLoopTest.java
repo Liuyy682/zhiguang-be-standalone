@@ -261,17 +261,35 @@ class AgentLoopTest {
                 .doesNotContain(Type.TOOL_COMPLETED);
     }
 
+    private AgentRunState resumedReport() {
+        var report = new ToolRegistry.Observation(
+                JsonNodeFactory.instance.objectNode().put("report", "报告"), List.of(), "报告", false);
+        var checkpoint = new AgentCheckpoint(UUID.randomUUID(), List.of(new AgentModel.ToolExchange(action, report)), null);
+        var state = AgentRunState.restore(UUID.randomUUID(), USER_ID, REQUEST, AgentRunState.Status.RUNNING,
+                1, null, 2, checkpoint, AgentRunState.Mode.ASYNC);
+        state.attachLease(new AgentRunRepository.RunLease(USER_ID, state.runId(), "test", 1));
+        return state;
+    }
+
+    @Test
+    void leaseLostDuringDirectCompletionDoesNotEmitTerminalEvents() {
+        var state = resumedReport();
+        var failure = new AgentRunRepository.LeaseLostException(state.runId());
+        when(runs.tryCompleteWithoutPendingGuidance(state, "报告")).thenThrow(failure);
+
+        assertThat(catchThrowable(() -> loop.resume(state))).isSameAs(failure);
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(Type.RUN_RESUMED, Type.TOOL_COMPLETED);
+        verifyNoMoreInteractions(model, tools);
+    }
+
     @Test
     void resumeCompletesPersistedTerminalObservationWithoutAnotherDecision() {
-        UUID runId = UUID.randomUUID();
-        UUID traceId = UUID.randomUUID();
-        var terminalObservation = new ToolRegistry.Observation(
-                JsonNodeFactory.instance.objectNode().put("report", "报告"), List.of(), "报告", false);
-        var terminalExchange = new AgentModel.ToolExchange(action, terminalObservation);
-        AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
-                1, null, 2, new AgentCheckpoint(traceId, List.of(terminalExchange), null),
-                AgentRunState.Mode.ASYNC);
-        state.attachLease(new AgentRunRepository.RunLease(USER_ID, runId, "test", 1));
+        var state = resumedReport();
+        when(runs.tryCompleteWithoutPendingGuidance(state, "报告")).thenAnswer(invocation -> {
+            state.complete("报告");
+            state.incrementVersion();
+            return true;
+        });
 
         AgentLoop.Result result = loop.resume(state);
 
@@ -279,12 +297,11 @@ class AgentLoopTest {
         assertThat(state.decisionCount()).isOne();
         assertThat(state.answer()).isEqualTo("报告");
         verify(runs, atLeastOnce()).requireRunLease(state.lease());
-        verify(runs).pendingGuidance(USER_ID, runId);
-        verify(runs).complete(state);
+        verify(runs).tryCompleteWithoutPendingGuidance(state, "报告");
         verifyNoMoreInteractions(runs, model, tools);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
                 Type.RUN_RESUMED, Type.TOOL_COMPLETED, Type.RUN_COMPLETED);
-        assertThat(events).extracting(AgentTraceEvent::traceId).containsOnly(traceId);
+        assertThat(events).extracting(AgentTraceEvent::traceId).containsOnly(state.traceId());
     }
 
     @Test
@@ -299,27 +316,24 @@ class AgentLoopTest {
         assertThat(state.decisionCount()).isEqualTo(2);
         verify(runs, atLeastOnce()).requireRunLease(state.lease());
         verify(runs).complete(state);
-        verifyNoMoreInteractions(tools);
+        verify(runs).pendingGuidance(USER_ID, state.runId());
+        verifyNoMoreInteractions(runs, tools);
     }
 
     @Test
     void resumeWithGuidanceContinuesNormalDecisionFlow() {
-        UUID runId = UUID.randomUUID();
-        var terminalObservation = new ToolRegistry.Observation(
-                JsonNodeFactory.instance.objectNode().put("report", "报告"), List.of(), "报告", false);
-        var terminalExchange = new AgentModel.ToolExchange(action, terminalObservation);
-        AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
-                1, null, 2, new AgentCheckpoint(UUID.randomUUID(), List.of(terminalExchange), null),
-                AgentRunState.Mode.ASYNC);
-        state.attachLease(new AgentRunRepository.RunLease(USER_ID, runId, "test", 1));
-        when(runs.pendingGuidance(USER_ID, runId)).thenReturn(List.of(
+        var state = resumedReport();
+        var terminalExchange = state.history().getLast();
+        when(runs.tryCompleteWithoutPendingGuidance(state, "报告")).thenReturn(false);
+        when(runs.pendingGuidance(USER_ID, state.runId())).thenReturn(List.of(
                 new AgentRunRegistry.Guidance(UUID.randomUUID(), "再看正文")));
         when(model.decide(eq(REQUEST), anyList())).thenReturn(new AgentModel.FinalAnswer("完成"));
 
         assertThat(loop.resume(state)).isEqualTo(new AgentLoop.Result("completed", "完成"));
 
         verify(runs, atLeastOnce()).requireRunLease(state.lease());
-        verify(model).decide(eq(REQUEST), anyList());
+        verify(runs).tryCompleteWithoutPendingGuidance(state, "报告");
+        verify(model).decide(REQUEST, List.of(terminalExchange, new AgentModel.UserGuidance("再看正文")));
         verify(runs).complete(state);
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
                 Type.RUN_RESUMED, Type.TOOL_COMPLETED, Type.GUIDANCE_APPLIED,
