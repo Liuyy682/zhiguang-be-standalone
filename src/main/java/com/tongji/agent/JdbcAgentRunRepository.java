@@ -10,12 +10,14 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.TransactionDefinition;
@@ -35,6 +37,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     private static final String ACTIVE_LEASE = """
             WHERE task_id = ? AND status = 'RUNNING' AND lease_owner = ? AND fence = ?
               AND lease_until > CURRENT_TIMESTAMP(3)
+              AND deadline_at > CURRENT_TIMESTAMP(3)
             """;
 
     private final JdbcTemplate jdbc;
@@ -133,11 +136,12 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
             persistState(state);
             jdbc.update("""
                             INSERT INTO agent_task
-                                (task_id, user_id, run_id, tool_name, input_json, status)
-                            VALUES (?, ?, ?, ?, ?, 'PENDING')
+                                (task_id, user_id, run_id, tool_name, input_json, status, deadline_at)
+                            VALUES (?, ?, ?, ?, ?, 'PENDING',
+                                DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND))
                             """,
                     pending.taskId().toString(), state.userId(), state.runId().toString(),
-                    pending.call().name(), serialize(pending.call().arguments()));
+                    pending.call().name(), serialize(pending.call().arguments()), properties.deadlineSeconds());
             markGuidanceApplied(state);
         });
         state.incrementVersion();
@@ -330,10 +334,30 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     @Override
+    public int failExpiredTasks(int limit) {
+        if (limit <= 0) return 0;
+        // 多实例直接按状态范围更新会在二级索引上产生间隙锁死锁。先无锁选取，再按主键更新并复查。
+        var ids = jdbc.queryForList("""
+                        SELECT task_id FROM agent_task
+                        WHERE status IN ('PENDING', 'RUNNING') AND deadline_at <= CURRENT_TIMESTAMP(3)
+                        ORDER BY deadline_at, task_id LIMIT ?
+                        """, String.class, limit);
+        if (ids.isEmpty()) return 0;
+        return new NamedParameterJdbcTemplate(jdbc).update("""
+                        UPDATE agent_task FORCE INDEX (PRIMARY)
+                        SET status = 'FAILED', error_message = :message,
+                            lease_owner = NULL, lease_until = NULL, updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE task_id IN (:ids) AND status IN ('PENDING', 'RUNNING')
+                          AND deadline_at <= CURRENT_TIMESTAMP(3)
+                        """, Map.of("ids", ids, "message", TASK_TIMEOUT_MESSAGE));
+    }
+
+    @Override
     public List<FinishedTask> finishedTasks(int limit) {
         if (limit <= 0) return List.of();
         return jdbc.query("""
                         SELECT r.user_id, r.run_id, r.version, t.task_id, t.tool_name, t.status,
+                               t.error_message,
                                CASE WHEN JSON_TYPE(t.result_json) = 'OBJECT' THEN t.result_json END AS result_json
                         FROM agent_run r
                         JOIN agent_task t ON t.user_id = r.user_id AND t.run_id = r.run_id
@@ -345,7 +369,8 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                         """,
                 (rs, rowNum) -> new FinishedTask(rs.getLong("user_id"), UUID.fromString(rs.getString("run_id")),
                         rs.getLong("version"), UUID.fromString(rs.getString("task_id")), rs.getString("tool_name"),
-                        rs.getString("status"), readObject(rs.getString("result_json"))), limit);
+                        rs.getString("status"), readObject(rs.getString("result_json")),
+                        TASK_TIMEOUT_MESSAGE.equals(rs.getString("error_message"))), limit);
     }
 
     @Override
@@ -396,10 +421,12 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                         SELECT task_id FROM (
                             (SELECT task_id, available_at AS due_at FROM agent_task
                              WHERE status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP(3)
+                               AND deadline_at > CURRENT_TIMESTAMP(3)
                              ORDER BY available_at, task_id LIMIT ?)
                             UNION ALL
                             (SELECT task_id, lease_until AS due_at FROM agent_task
                              WHERE status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)
+                               AND deadline_at > CURRENT_TIMESTAMP(3)
                              ORDER BY lease_until, task_id LIMIT ?)
                         ) claimable
                         ORDER BY due_at, task_id LIMIT ?
@@ -413,6 +440,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         return transaction.execute(tx -> {
             List<TaskLease> rows = jdbc.query("""
                             SELECT status, fence, attempts FROM agent_task WHERE task_id = ?
+                              AND deadline_at > CURRENT_TIMESTAMP(3)
                               AND ((status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP(3))
                                 OR (status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)))
                             FOR UPDATE
@@ -427,16 +455,18 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                                 UPDATE agent_task SET status = 'FAILED', lease_owner = NULL, lease_until = NULL,
                                     error_message = 'Agent 任务重试次数已耗尽', updated_at = CURRENT_TIMESTAMP(3)
                                 WHERE task_id = ? AND status = ? AND fence = ? AND attempts >= ?
+                                  AND deadline_at > CURRENT_TIMESTAMP(3)
                                   AND (status = 'PENDING' OR lease_until <= CURRENT_TIMESTAMP(3))
                                 """, taskId.toString(), lease.status(), lease.fence(), properties.maxAttempts());
                 return Optional.empty();
             }
             int updated = jdbc.update("""
                             UPDATE agent_task SET status = 'RUNNING', lease_owner = ?,
-                                lease_until = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND),
+                                lease_until = LEAST(deadline_at,
+                                    DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND)),
                                 fence = fence + 1, attempts = attempts + 1,
                                 updated_at = CURRENT_TIMESTAMP(3)
-                            WHERE task_id = ? AND fence = ? AND (
+                            WHERE task_id = ? AND fence = ? AND deadline_at > CURRENT_TIMESTAMP(3) AND (
                                 (status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP(3)) OR
                                 (status = 'RUNNING' AND lease_until <= CURRENT_TIMESTAMP(3)))
                             """, owner, properties.leaseSeconds(), taskId.toString(), lease.fence());
@@ -486,22 +516,28 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     public boolean renewTask(Task task) {
         requireTask(task);
         return jdbc.update("""
-                        UPDATE agent_task SET lease_until = GREATEST(lease_until,
-                                DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND)),
+                        UPDATE agent_task SET lease_until = LEAST(deadline_at,
+                                GREATEST(lease_until,
+                                    DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND))),
                             updated_at = CURRENT_TIMESTAMP(3)
                         """ + ACTIVE_LEASE, properties.leaseSeconds(), task.taskId().toString(),
                 task.leaseOwner(), task.fence()) == 1;
     }
 
     private Optional<Task> readTask(UUID taskId) {
+        // 从查询发出时计时，避免把响应传输和反序列化耗时再加回任务预算。
+        long queryStart = System.nanoTime();
         return jdbc.query("""
-                        SELECT task_id, user_id, run_id, tool_name, input_json, lease_owner, fence, attempts
-                        FROM agent_task WHERE task_id = ?
+                        SELECT task_id, user_id, run_id, tool_name, input_json, lease_owner, fence, attempts,
+                               TIMESTAMPDIFF(MICROSECOND, CURRENT_TIMESTAMP(3), deadline_at) AS remaining_micros
+                        FROM agent_task WHERE task_id = ? AND deadline_at > CURRENT_TIMESTAMP(3)
                         """,
                 (rs, rowNum) -> new Task(UUID.fromString(rs.getString("task_id")), rs.getLong("user_id"),
                         UUID.fromString(rs.getString("run_id")), rs.getString("tool_name"),
                         readObject(rs.getString("input_json")), rs.getString("lease_owner"),
-                        rs.getLong("fence"), rs.getInt("attempts")), taskId.toString()).stream().findFirst();
+                        rs.getLong("fence"), rs.getInt("attempts"),
+                        ReportDeadline.fromDatabase(queryStart, rs.getLong("remaining_micros"))),
+                taskId.toString()).stream().findFirst();
     }
 
     private static void requireOwner(String owner) {

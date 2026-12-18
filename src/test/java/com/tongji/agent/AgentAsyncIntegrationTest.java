@@ -60,7 +60,7 @@ class AgentAsyncIntegrationTest {
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        taskProperties = new AgentTaskProperties(3, 1, 3, 10, 3, 1, 3);
+        taskProperties = new AgentTaskProperties(3, 1, 3, 10, 3, 1, 3, 300, 90, 5);
         repository = new JdbcAgentRunRepository(jdbc, mapper, taskProperties);
         runExecutor = executor("agent-run-test-");
         taskExecutor = executor("agent-task-test-");
@@ -109,7 +109,7 @@ class AgentAsyncIntegrationTest {
                 List.of(new GetPostMetricsTool.Item("17", "ok", 8L, 3L))));
         var toolStarted = new CountDownLatch(1);
         var releaseTool = new CountDownLatch(1);
-        when(completion.completeFeedbackReport(any(), any())).thenAnswer(invocation -> {
+        when(completion.completeFeedbackReport(any(), any(), any())).thenAnswer(invocation -> {
             toolStarted.countDown();
             if (!releaseTool.await(15, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("测试未及时释放模型");
@@ -178,7 +178,7 @@ class AgentAsyncIntegrationTest {
         assertThat(result.answer()).isNull();
         assertThat(result.unappliedGuidanceIds()).containsExactly(guidanceId);
         assertThat(result.task().result().path("report").asText()).contains("补充时间").doesNotContain("优先分析评论");
-        verify(completion).completeFeedbackReport(any(), any());
+        verify(completion).completeFeedbackReport(any(), any(), any());
         assertThat(repository.submitGuidance(USER_ID, reportRunId, UUID.randomUUID(), "补充说明"))
                 .isEqualTo(AgentRunRegistry.Submission.NOT_FOUND);
         await(() -> leaseScheduler.getScheduledThreadPoolExecutor().getQueue().isEmpty());
@@ -207,7 +207,7 @@ class AgentAsyncIntegrationTest {
         assertThat(resumed.history().get(1)).isEqualTo(new AgentModel.UserGuidance("优先分析评论中的建议"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_task WHERE user_id = ? AND run_id = ?",
                 Integer.class, USER_ID, reportRunId.toString())).isEqualTo(1);
-        verify(completion).completeFeedbackReport(any(), any());
+        verify(completion).completeFeedbackReport(any(), any(), any());
     }
 
     @Test
@@ -252,8 +252,8 @@ class AgentAsyncIntegrationTest {
         assertThat(claimed.state().mode()).isEqualTo(AgentRunState.Mode.ASYNC);
 
         jdbc.update("""
-                INSERT INTO agent_task (task_id, user_id, run_id, tool_name, input_json, status)
-                VALUES (?, ?, ?, ?, ?, 'PENDING')
+                INSERT INTO agent_task (task_id, user_id, run_id, tool_name, input_json, deadline_at, status)
+                VALUES (?, ?, ?, ?, ?, DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL 5 MINUTE), 'PENDING')
                 """, taskId.toString(), USER_ID, runId.toString(), "generate_feedback_report", "{\"postId\":\"17\"}");
         var call = new AgentModel.ToolCall("generate_feedback_report", mapper.createObjectNode().put("postId", "17"));
         claimed.state().suspend(call, taskId);
@@ -278,6 +278,44 @@ class AgentAsyncIntegrationTest {
         assertThat(claimedTask.taskId()).isEqualTo(pendingTaskId);
         assertThat(claimedTask.fence()).isEqualTo(1);
         assertThat(claimedTask.attempts()).isEqualTo(1);
+    }
+
+    @Test
+    void expiredTaskCleanupWinsConcurrentCompletionAndBackfillsRunTimeout() throws Exception {
+        UUID runId = UUID.randomUUID();
+        runIds.add(runId);
+        repository.create(AgentRunState.queued("到期报告", USER_ID, runId));
+        var candidate = repository.runnableRuns(10).stream()
+                .filter(run -> run.runId().equals(runId)).findFirst().orElseThrow();
+        var state = repository.claimRun(candidate, "timeout-setup-worker").orElseThrow().state();
+        UUID taskId = UUID.randomUUID();
+        state.suspend(new AgentModel.ToolCall("generate_feedback_report",
+                mapper.createObjectNode().put("postId", "17")), taskId);
+        repository.suspendWithTask(state);
+        var task = repository.claimTask(taskId, "timeout-race-worker").orElseThrow();
+        expireTaskDeadline(taskId);
+
+        var start = new CyclicBarrier(3);
+        try (var pool = Executors.newFixedThreadPool(3)) {
+            var completion = pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return repository.completeTask(task, mapper.createObjectNode().put("report", "late result"));
+            });
+            java.util.concurrent.Callable<Integer> cleanup = () -> {
+                start.await(5, TimeUnit.SECONDS);
+                return repository.failExpiredTasks(32);
+            };
+            var first = pool.submit(cleanup);
+            var second = pool.submit(cleanup);
+            assertThat(completion.get(5, TimeUnit.SECONDS)).isFalse();
+            assertThat(first.get(5, TimeUnit.SECONDS) + second.get(5, TimeUnit.SECONDS)).isEqualTo(1);
+        }
+
+        assertThat(snapshot(runId).task().status()).isEqualTo("failed");
+        assertThat(snapshot(runId).task().errorMessage()).isEqualTo("反馈报告生成超时");
+        new AgentResumeScheduler(repository, new ToolRegistry(List.of(), mapper)).pollFinishedTasks();
+        assertThat(snapshot(runId).status()).isEqualTo("failed");
+        assertThat(snapshot(runId).errorMessage()).isEqualTo("反馈报告生成超时");
     }
 
     @Test
@@ -326,6 +364,9 @@ class AgentAsyncIntegrationTest {
         runIds.add(scheduledRunId);
         completeBackgroundReport(claimedRunId, "并发恢复");
         completeBackgroundReport(scheduledRunId, "调度恢复");
+        // 按时提交的结果在重启后仍可回填，即使此时已过任务期限。
+        expireTaskDeadline(snapshot(scheduledRunId).task().taskId());
+        assertThat(repository.failExpiredTasks(32)).isZero();
 
         var report = reportWithTerminalAnswer();
         var tools = new ToolRegistry(List.of(report), mapper);
@@ -555,5 +596,10 @@ class AgentAsyncIntegrationTest {
     private void expireRunLease(UUID runId) {
         jdbc.update("UPDATE agent_run SET lease_until = DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 SECOND) "
                 + "WHERE user_id = ? AND run_id = ?", USER_ID, runId.toString());
+    }
+
+    private void expireTaskDeadline(UUID taskId) {
+        jdbc.update("UPDATE agent_task SET deadline_at = DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 SECOND) "
+                + "WHERE task_id = ?", taskId.toString());
     }
 }

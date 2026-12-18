@@ -85,7 +85,7 @@ class GenerateFeedbackReportToolTest {
 
     @Test
     void generatesBodyAndImageAdviceEvenWhenThereAreNoComments() {
-        when(completionClient.completeFeedbackReport(any(), any())).thenReturn(
+        when(completionClient.completeFeedbackReport(any(), any(), eq(context.deadline()))).thenReturn(
                 new AgentCompletionClient.FeedbackCompletion("""
                         {"topics":[],"suggestions":[
                           {"text":"补充出发时间","bodyQuote":"正文原句：从北门出发。"},
@@ -100,13 +100,25 @@ class GenerateFeedbackReportToolTest {
                 .doesNotContain("高频反馈\n-", "回复 commentId");
         var prompt = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(completionClient).completeFeedbackReport(prompt.capture(), eq(List.of(
-                new PostImagesTool.Image(1, "https://images.test/1.jpg"))));
+                new PostImagesTool.Image(1, "https://images.test/1.jpg"))), eq(context.deadline()));
         assertThat(prompt.getValue()).contains("路线清晰度", "\"comments\":[]");
     }
 
     @Test
+    void keepsSourceSummaryWhenReportRequestTimesOut() {
+        when(completionClient.completeFeedbackReport(any(), any(), eq(context.deadline())))
+                .thenThrow(new org.springframework.web.client.RestClientException("请求超时",
+                        new java.net.http.HttpTimeoutException("timeout")));
+
+        var result = tool.execute(new GenerateFeedbackReportTool.Arguments(POST_ID, null), context);
+
+        assertThat(result.status()).isEqualTo("degraded");
+        assertThat(result.report()).contains("点赞 8", "模型未能返回可用的结构化报告");
+    }
+
+    @Test
     void stillReportsSourceCoverageWhenModelReturnsNoReportForAnEmptyThread() {
-        when(completionClient.completeFeedbackReport(any(), any()))
+        when(completionClient.completeFeedbackReport(any(), any(), eq(context.deadline())))
                 .thenReturn(new AgentCompletionClient.FeedbackCompletion(null, false));
 
         var result = tool.execute(new GenerateFeedbackReportTool.Arguments(POST_ID, null), context);
@@ -121,7 +133,7 @@ class GenerateFeedbackReportToolTest {
         when(comments.list(any())).thenReturn(Optional.of(new PostCommentService.Page(List.of(
                 new PostCommentService.Comment("comment-1", "希望标清入口", "2026-12-01T10:00:00"),
                 new PostCommentService.Comment("comment-2", "入口位置不明显", "2026-12-01T11:00:00")), null)));
-        when(completionClient.completeFeedbackReport(any(), any())).thenReturn(
+        when(completionClient.completeFeedbackReport(any(), any(), eq(context.deadline()))).thenReturn(
                 new AgentCompletionClient.FeedbackCompletion("""
                         {"topics":[{"title":"入口信息","commentIds":["comment-1","unknown-99","comment-2"]}],
                          "suggestions":[{"text":"有效建议","bodyQuote":"正文原句：从北门出发。"},
@@ -137,6 +149,6 @@ class GenerateFeedbackReportToolTest {
                         "未发布")
                 .doesNotContain("unknown-99", "伪造引文", "伪造图片", "不该显示", "正文里没有这句话");
         verify(comments).list(any());
-        verify(completionClient).completeFeedbackReport(any(), any());
+        verify(completionClient).completeFeedbackReport(any(), any(), eq(context.deadline()));
     }
 }

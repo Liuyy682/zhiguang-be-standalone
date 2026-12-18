@@ -68,6 +68,8 @@ public class AgentScheduler {
 
     @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
     public void pollTasks() {
+        int expired = repository.failExpiredTasks(32);
+        if (expired > 0) log.warn("Agent 任务执行超时 count={}", expired);
         dispatch(taskExecutor, repository::claimableTasks,
                 id -> repository.claimTask(id, owner).ifPresent(this::execute));
     }
@@ -121,7 +123,11 @@ public class AgentScheduler {
                         .orElseThrow(() -> new IllegalArgumentException("反馈报告任务参数无效"));
                 // 直接执行现有工具，沿用其读取帖子时的权限复查。
                 result = mapper.valueToTree(report.execute(arguments,
-                        new ToolInvocationContext(task.userId(), true, AgentRunState.Mode.ASYNC)));
+                        new ToolInvocationContext(task.userId(), true, AgentRunState.Mode.ASYNC, task.deadline())));
+            } catch (ReportDeadline.ExpiredException expired) {
+                // 由数据库按截止时间统一标记失败，避免旧 Worker 覆盖终态。
+                log.info("反馈报告已无剩余执行时间 taskId={}", id);
+                return;
             } catch (RuntimeException failure) {
                 log.error("反馈报告执行失败 taskId={} runId={} errorType={}", id, task.runId(), failure.getClass().getSimpleName());
                 lease.writeIfValid(() -> {

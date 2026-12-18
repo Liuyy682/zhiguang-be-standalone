@@ -37,7 +37,7 @@ class AgentRunLeaseIntegrationTest {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
         repository = new JdbcAgentRunRepository(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10,
-                60, 20, 3));
+                60, 20, 3, 300, 90, 5));
     }
 
     @AfterEach

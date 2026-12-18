@@ -31,7 +31,8 @@ class AgentTaskLeaseIntegrationTest {
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        repository = new JdbcAgentRunRepository(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3));
+        repository = new JdbcAgentRunRepository(jdbc, mapper,
+                new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5));
     }
 
     @AfterEach
@@ -133,6 +134,65 @@ class AgentTaskLeaseIntegrationTest {
         assertThat(taskStatus(taskId)).isEqualTo("FAILED");
     }
 
+    @Test
+    void deadlineCapsClaimAndRenewalAndSurvivesRetryAndTakeover() {
+        UUID taskId = createTask();
+        jdbc.update("UPDATE agent_task SET deadline_at = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL 20 SECOND) "
+                + "WHERE task_id = ?", taskId.toString());
+        var originalDeadline = deadline(taskId);
+
+        var first = repository.claimTask(taskId, OWNER_ONE).orElseThrow();
+        assertLeaseDoesNotExceedDeadline(taskId);
+        assertThat(repository.renewTask(first)).isTrue();
+        assertLeaseDoesNotExceedDeadline(taskId);
+        assertThat(repository.retryTask(first, "temporary")).isTrue();
+        assertThat(deadline(taskId)).isEqualTo(originalDeadline);
+
+        makeAvailable(taskId);
+        var retry = repository.claimTask(taskId, OWNER_TWO).orElseThrow();
+        assertThat(retry.attempts()).isEqualTo(2);
+        assertThat(deadline(taskId)).isEqualTo(originalDeadline);
+        assertLeaseDoesNotExceedDeadline(taskId);
+
+        expireLease(taskId);
+        var takeover = repository.claimTask(taskId, OWNER_ONE).orElseThrow();
+        assertThat(takeover.attempts()).isEqualTo(3);
+        assertThat(deadline(taskId)).isEqualTo(originalDeadline);
+        assertLeaseDoesNotExceedDeadline(taskId);
+    }
+
+    @Test
+    void expiredPendingAndRunningTasksAreFailedAndBackfilledWithTimeoutMessage() {
+        UUID pendingTaskId = createTask();
+        UUID runningTaskId = createTask();
+        assertThat(jdbc.queryForObject("SELECT deadline_at = DATE_ADD(created_at, INTERVAL 300 SECOND) "
+                + "FROM agent_task WHERE task_id = ?", Boolean.class, pendingTaskId.toString())).isTrue();
+        var running = repository.claimTask(runningTaskId, OWNER_ONE).orElseThrow();
+        expireDeadline(pendingTaskId);
+        expireDeadline(runningTaskId);
+
+        assertThat(repository.claimableTasks(10)).doesNotContain(pendingTaskId, runningTaskId);
+        assertThat(repository.claimTask(pendingTaskId, OWNER_ONE)).isEmpty();
+        assertStaleWritesRejected(running);
+        assertThat(repository.claimTask(runningTaskId, OWNER_TWO)).isEmpty();
+        assertThat(repository.failExpiredTasks(32)).isEqualTo(2);
+        assertThat(taskStatus(pendingTaskId)).isEqualTo("FAILED");
+        assertThat(taskStatus(runningTaskId)).isEqualTo("FAILED");
+        assertThat(taskError(pendingTaskId)).isEqualTo("反馈报告生成超时");
+        assertThat(taskError(runningTaskId)).isEqualTo("反馈报告生成超时");
+        assertThat(repository.finishedTasks(10))
+                .filteredOn(AgentRunRepository.FinishedTask::timedOut)
+                .extracting(AgentRunRepository.FinishedTask::taskId)
+                .containsExactlyInAnyOrder(pendingTaskId, runningTaskId);
+
+        var resume = new AgentResumeScheduler(repository, new ToolRegistry(List.of(), mapper));
+        resume.pollFinishedTasks();
+        assertThat(repository.getSnapshot(USER_ID, runIdForTask(pendingTaskId)).orElseThrow().errorMessage())
+                .isEqualTo("反馈报告生成超时");
+        assertThat(repository.getSnapshot(USER_ID, runIdForTask(runningTaskId)).orElseThrow().errorMessage())
+                .isEqualTo("反馈报告生成超时");
+    }
+
     private UUID createTask() {
         UUID runId = UUID.randomUUID();
         UUID taskId = UUID.randomUUID();
@@ -154,6 +214,31 @@ class AgentTaskLeaseIntegrationTest {
     private void makeAvailable(UUID taskId) {
         jdbc.update("UPDATE agent_task SET available_at = DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 SECOND) WHERE task_id = ?",
                 taskId.toString());
+    }
+
+    private void expireDeadline(UUID taskId) {
+        jdbc.update("UPDATE agent_task SET deadline_at = DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 SECOND) "
+                + "WHERE task_id = ?", taskId.toString());
+    }
+
+    private java.sql.Timestamp deadline(UUID taskId) {
+        return jdbc.queryForObject("SELECT deadline_at FROM agent_task WHERE task_id = ?",
+                java.sql.Timestamp.class, taskId.toString());
+    }
+
+    private void assertLeaseDoesNotExceedDeadline(UUID taskId) {
+        assertThat(jdbc.queryForObject("SELECT lease_until <= deadline_at FROM agent_task WHERE task_id = ?",
+                Boolean.class, taskId.toString())).isTrue();
+    }
+
+    private String taskError(UUID taskId) {
+        return jdbc.queryForObject("SELECT error_message FROM agent_task WHERE task_id = ?",
+                String.class, taskId.toString());
+    }
+
+    private UUID runIdForTask(UUID taskId) {
+        return UUID.fromString(jdbc.queryForObject("SELECT run_id FROM agent_task WHERE task_id = ?",
+                String.class, taskId.toString()));
     }
 
     private String taskStatus(UUID taskId) {

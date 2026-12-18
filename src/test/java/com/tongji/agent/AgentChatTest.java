@@ -123,6 +123,8 @@ class AgentChatTest {
 
     @MockBean
     private AgentRunRepository runs;
+    @MockBean
+    private AgentReportClient reportClient;
     @MockBean(name = "deepSeekChatModel")
     private ChatModel model;
     @MockBean
@@ -435,10 +437,10 @@ class AgentChatTest {
         when(model.call(any(Prompt.class))).thenReturn(
                 reply("""
                         {"type":"action","tool":"generate_feedback_report","postId":"123","focus":"路线清晰度"}
-                        """),
-                reply("""
-                        {"topics":[],"suggestions":[{"text":"补充出发时间","bodyQuote":"正文原句：从北门出发。"}],"drafts":[]}
                         """));
+        when(reportClient.complete(any(), any())).thenReturn("""
+                        {"topics":[],"suggestions":[{"text":"补充出发时间","bodyQuote":"正文原句：从北门出发。"}],"drafts":[]}
+                        """);
 
         chat("生成我帖子 123 的反馈报告")
                 .andExpect(status().isOk())
@@ -448,7 +450,7 @@ class AgentChatTest {
                 .andExpect(jsonPath("$.answer", containsString("补充出发时间")))
                 .andExpect(jsonPath("$.answer", containsString("读取 0 条")));
 
-        verify(model, times(2)).call(any(Prompt.class));
+        verify(model).call(any(Prompt.class));
         verifyNoInteractions(vectors);
     }
 
@@ -465,11 +467,12 @@ class AgentChatTest {
         when(counters.getAvailableCountsBatch("knowpost", List.of("123"), List.of("like", "fav")))
                 .thenReturn(Map.of("123", Map.of("like", 8L, "fav", 3L)));
         when(model.call(any(Prompt.class))).thenReturn(
-                reply("{\"type\":\"action\",\"tool\":\"generate_feedback_report\",\"postId\":\"123\"}"),
-                reply("{\"topics\":[],\"suggestions\":[{\"text\":\"补充出发时间\",\"bodyQuote\":\"正文原句：从北门出发。\"}],\"drafts\":[]}"));
-        visionTransport.server().expect(requestTo(DEEPSEEK_COMPLETIONS))
-                .andRespond(withBadRequest().contentType(APPLICATION_JSON)
-                        .body("{\"error\":{\"message\":\"Image download failed\"}}"));
+                reply("{\"type\":\"action\",\"tool\":\"generate_feedback_report\",\"postId\":\"123\"}"));
+        when(reportClient.complete(any(), any()))
+                .thenThrow(new org.springframework.web.client.RestClientException("Image download failed"))
+                .thenReturn("""
+                        {"topics":[],"suggestions":[{"text":"补充出发时间","bodyQuote":"正文原句：从北门出发。"}],"drafts":[]}
+                        """);
 
         chat("生成我帖子 123 的反馈报告")
                 .andExpect(status().isOk())
@@ -477,8 +480,8 @@ class AgentChatTest {
                 .andExpect(jsonPath("$.answer", containsString("视觉服务失败，已退化为正文和评论分析")))
                 .andExpect(jsonPath("$.answer", containsString("补充出发时间")));
 
-        verify(model, times(2)).call(any(Prompt.class));
-        visionTransport.server().verify();
+        verify(model).call(any(Prompt.class));
+        verify(reportClient, times(2)).complete(any(), any());
     }
 
     @Test
@@ -490,7 +493,7 @@ class AgentChatTest {
         var deepSeek = DeepSeekChatModel.builder().deepSeekApi(deepSeekApi).build();
         var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
         var agentModel = new AgentModel(new AgentCompletionClient(
-                new LlmConfig().chatClient(deepSeek), visionTransport.client()), objectMapper, registry);
+                new LlmConfig().chatClient(deepSeek), visionTransport.client(), reportClient), objectMapper, registry);
         var loop = new AgentLoop(agentModel, registry, new LoggingAgentTracer(), runs);
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));

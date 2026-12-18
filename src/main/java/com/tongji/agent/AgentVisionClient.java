@@ -24,8 +24,8 @@ import java.util.function.Supplier;
 @Component
 public class AgentVisionClient {
 
-    private static final String MODEL = "deepseek-flash";
-    private static final int MAX_TOKENS = 4096;
+    static final String MODEL = "deepseek-flash";
+    static final int MAX_TOKENS = 4096;
 
     private final Supplier<DeepSeekApi> deepSeekApi;
 

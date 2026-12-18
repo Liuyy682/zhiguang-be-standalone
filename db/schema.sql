@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS agent_task (
     tool_name VARCHAR(64) NOT NULL,
     input_json JSON NOT NULL,
     status VARCHAR(16) NOT NULL,
+    deadline_at DATETIME(3) NOT NULL,
     lease_owner VARCHAR(64) NULL,
     lease_until DATETIME(3) NULL,
     fence BIGINT UNSIGNED NOT NULL DEFAULT 0,
@@ -140,6 +141,7 @@ CREATE TABLE IF NOT EXISTS agent_task (
     KEY ix_agent_task_queue (status, available_at, task_id),
     KEY ix_agent_task_lease (status, lease_until, task_id),
     KEY ix_agent_task_run (user_id, run_id, created_at),
+    KEY ix_agent_task_deadline (status, deadline_at, task_id),
     CONSTRAINT fk_agent_task_run FOREIGN KEY (user_id, run_id)
         REFERENCES agent_run(user_id, run_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

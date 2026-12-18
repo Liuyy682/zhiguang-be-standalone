@@ -7,6 +7,7 @@ import java.util.UUID;
 
 /** Agent 运行状态的持久化入口。 */
 public interface AgentRunRepository {
+    String TASK_TIMEOUT_MESSAGE = "反馈报告生成超时";
 
     void create(AgentRunState state);
 
@@ -33,6 +34,8 @@ public interface AgentRunRepository {
     void requireRunLease(RunLease lease);
 
     int failExhaustedRuns(int limit);
+
+    int failExpiredTasks(int limit);
 
     List<FinishedTask> finishedTasks(int limit);
 
@@ -67,10 +70,10 @@ public interface AgentRunRepository {
     record RunCandidate(long userId, UUID runId, AgentRunState.Status status, long version) {}
 
     record FinishedTask(long userId, UUID runId, long version, UUID taskId, String toolName,
-                        String status, ObjectNode result) {}
+                        String status, ObjectNode result, boolean timedOut) {}
 
     record Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
-                String leaseOwner, long fence, int attempts) {}
+                String leaseOwner, long fence, int attempts, ReportDeadline deadline) {}
 
     record Snapshot(UUID runId, String status, String answer, String errorMessage,
                     TaskView task, List<UUID> unappliedGuidanceIds) {}

@@ -43,7 +43,7 @@ public class AgentResumeScheduler {
         String error = null;
         var call = state.pendingToolCall().call();
         if ("FAILED".equals(task.status())) {
-            error = "反馈报告生成失败";
+            error = task.timedOut() ? AgentRunRepository.TASK_TIMEOUT_MESSAGE : "反馈报告生成失败";
         } else if (!call.name().equals(task.toolName()) || task.result() == null
                 || !call.arguments().path("postId").equals(task.result().path("postId"))) {
             error = "后台工具结果与调用不匹配";

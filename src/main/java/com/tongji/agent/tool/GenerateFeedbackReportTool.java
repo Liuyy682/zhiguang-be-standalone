@@ -163,7 +163,7 @@ public class GenerateFeedbackReportTool implements AgentTool<GenerateFeedbackRep
             }
             try {
                 completion = completionClient.completeFeedbackReport(
-                        buildPrompt(post, body, comments, arguments.focus()), declaredImages);
+                        buildPrompt(post, body, comments, arguments.focus()), declaredImages, context.deadline());
                 structured = parseModelReport(completion.content(), comments.items(), body, declaredImages,
                         completion.imagesAnalyzed());
             } catch (JsonProcessingException exception) {

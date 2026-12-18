@@ -28,7 +28,7 @@ class AgentTaskSchedulerTest {
     private final ArgumentCaptor<Runnable> heartbeat = ArgumentCaptor.forClass(Runnable.class);
     private final AgentRunRepository.Task task = new AgentRunRepository.Task(UUID.randomUUID(), 1L,
             UUID.randomUUID(), "generate_feedback_report", mapper.createObjectNode().put("postId", "17"),
-            "worker", 1, 1);
+            "worker", 1, 1, ReportDeadline.fromDatabase(System.nanoTime(), 300_000_000L));
     private final GenerateFeedbackReportTool.Observation degraded =
             new GenerateFeedbackReportTool.Observation("17", "degraded", "部分报告");
     private final AgentLoop loop = mock(AgentLoop.class);
@@ -49,7 +49,7 @@ class AgentTaskSchedulerTest {
         when(report.definition()).thenReturn(new ToolDefinition(task.toolName(), "报告", List.of()));
         when(report.parseArguments(task.input())).thenReturn(Optional.of(new GenerateFeedbackReportTool.Arguments(17L, null)));
         scheduler = new AgentScheduler(repository, loop, report, mapper, executor, executor,
-                timer, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3));
+                timer, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5));
     }
 
     @Test
@@ -88,6 +88,35 @@ class AgentTaskSchedulerTest {
         verify(repository).retryTask(task, "反馈报告生成失败");
         verify(repository, never()).failTask(any(), anyString());
         verify(renewal).cancel(false);
+    }
+
+    @Test
+    void expiredTasksAreCleanedBeforeScanningAndExpiredWorkerCannotRetry() {
+        when(report.execute(any(), argThat(context -> context.deadline() == task.deadline())))
+                .thenThrow(new ReportDeadline.ExpiredException());
+        scheduler.pollTasks();
+        var order = inOrder(repository);
+        order.verify(repository).failExpiredTasks(32);
+        order.verify(repository).claimableTasks(1);
+        verify(repository, never()).retryTask(any(), anyString());
+        verify(repository, never()).failTask(any(), anyString());
+        verify(repository, never()).completeTask(any(), any());
+        verify(renewal).cancel(false);
+    }
+
+    @Test
+    void expirationCleanupRunsWhenTaskExecutorIsFull() {
+        var fullExecutor = mock(ThreadPoolTaskExecutor.class);
+        when(fullExecutor.getMaxPoolSize()).thenReturn(1);
+        when(fullExecutor.getActiveCount()).thenReturn(1);
+        var fullScheduler = new AgentScheduler(repository, loop, report, mapper,
+                fullExecutor, fullExecutor, mock(TaskScheduler.class),
+                new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5));
+
+        fullScheduler.pollTasks();
+
+        verify(repository).failExpiredTasks(32);
+        verify(repository, never()).claimableTasks(anyInt());
     }
 
     @Test
