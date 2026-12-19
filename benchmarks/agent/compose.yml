@@ -1,0 +1,116 @@
+name: agentbench
+x-app: &app
+  image: maven:3.9.9-eclipse-temurin-21
+  cpus: 2
+  mem_limit: 2g
+  volumes:
+    - ./.runtime/keys:/keys:ro
+    - ./.runtime/${REV:-6a87d2b}.jar:/app.jar:ro
+  entrypoint: ["java", "-jar", "/app.jar"]
+  environment:
+    SPRING_PROFILES_ACTIVE: docker
+    SPRING_KAFKA_LISTENER_AUTO_STARTUP: "false"
+    SPRING_KAFKA_ADMIN_AUTO_CREATE: "false"
+    MYSQL_DATABASE: bench
+    MYSQL_USER: bench
+    MYSQL_PASSWORD: bench
+    REDIS_PASSWORD: bench
+    JWT_PRIVATE_KEY: file:/keys/private.pem
+    JWT_PUBLIC_KEY: file:/keys/public.pem
+    DEEPSEEK_API_KEY: mock
+    DEEPSEEK_BASE_URL: http://mock:8000
+    OPENAI_API_KEY: mock
+    OPENAI_BASE_URL: http://mock:8000
+    OSS_ENDPOINT: http://mock:8000
+    OSS_ACCESS_KEY_ID: bench
+    OSS_ACCESS_KEY_SECRET: bench
+    OSS_BUCKET: bench
+    OSS_PUBLIC_DOMAIN: https://images.bench.invalid
+    AGENT_POLL_INTERVAL_MS: ${POLL:-1000}
+    SPRING_APPLICATION_JSON: '${APP_CONFIG}'
+    LOGGING_LEVEL_COM_TONGJI: INFO
+  logging:
+    options: {max-size: 20m, max-file: "2"}
+x-python: &python
+  image: python:3.12-slim
+  working_dir: /suite
+  environment:
+    PYTHONPATH: /libbench
+    PYTHONDONTWRITEBYTECODE: 1
+    PYTHONUNBUFFERED: 1
+  volumes:
+    - .:/suite:ro
+    - ./.runtime/lib:/libbench:ro
+    - ./.runtime/keys:/keys:ro
+    - ./results:/results
+services:
+  elasticsearch:
+    image: zhiguang-elasticsearch:latest
+    mem_limit: 1200m
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9200"]
+      interval: 3s
+      retries: 50
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: bench
+      MYSQL_USER: bench
+      MYSQL_PASSWORD: bench
+    volumes:
+      - data:/var/lib/mysql
+      - ../../db/schema.sql:/docker-entrypoint-initdb.d/01.sql:ro
+      - ./seed.sql:/docker-entrypoint-initdb.d/02.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL","mysql -h127.0.0.1 -ubench -pbench bench -e 'select id from know_posts where id=17'"]
+      interval: 2s
+      retries: 45
+  redis:
+    image: redis:7.4
+    command: redis-server --requirepass bench
+  mock:
+    image: python:3.12-slim
+    command: python -u /mock.py
+    volumes: ["./mock.py:/mock.py:ro"]
+    networks:
+      default:
+        aliases: [bench.mock]
+  a:
+    <<: *app
+    container_name: agentbench-a
+  b:
+    <<: *app
+    container_name: agentbench-b
+  tools:
+    <<: *python
+    profiles: [tools]
+  monitor:
+    <<: *python
+    pid: "service:a"
+    profiles: [tools]
+  recovery:
+    <<: *python
+    profiles: [tools]
+    volumes:
+      - .:/suite:ro
+      - ./.runtime/lib:/libbench:ro
+      - ./.runtime/keys:/keys:ro
+      - ./results:/results
+      - /var/run/docker.sock:/var/run/docker.sock
+  k6:
+    image: grafana/k6:1.4.2
+    profiles: [tools]
+    user: "0"
+    volumes:
+      - ./load.js:/load.js:ro
+      - ./results:/results
+networks:
+  default:
+    internal: true
+volumes:
+  data:
