@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="480" viewBox="0 0 900 480">
+<rect width="100%" height="100%" fill="white"/>
+<text x="450.0" y="30" text-anchor="middle" font-size="20" font-family="sans-serif">Feed 混合负载延迟（各轮中位数，毫秒）</text>
+<line x1="70" y1="55.0" x2="875" y2="55.0" stroke="#ddd"/>
+<text x="62" y="59.0" text-anchor="end" font-size="11">166</text>
+<line x1="70" y1="126.0" x2="875" y2="126.0" stroke="#ddd"/>
+<text x="62" y="130.0" text-anchor="end" font-size="11">133</text>
+<line x1="70" y1="197.0" x2="875" y2="197.0" stroke="#ddd"/>
+<text x="62" y="201.0" text-anchor="end" font-size="11">100</text>
+<line x1="70" y1="268.0" x2="875" y2="268.0" stroke="#ddd"/>
+<text x="62" y="272.0" text-anchor="end" font-size="11">66</text>
+<line x1="70" y1="339.0" x2="875" y2="339.0" stroke="#ddd"/>
+<text x="62" y="343.0" text-anchor="end" font-size="11">33</text>
+<line x1="70" y1="410.0" x2="875" y2="410.0" stroke="#ddd"/>
+<text x="62" y="414.0" text-anchor="end" font-size="11">0</text>
+<text x="204.2" y="432" text-anchor="middle" font-size="11">50 RPS</text>
+<text x="472.5" y="432" text-anchor="middle" font-size="11">100 RPS</text>
+<text x="740.8" y="432" text-anchor="middle" font-size="11">200 RPS</text>
+<polyline points="204.2,381.0 472.5,393.1 740.8,397.5" fill="none" stroke="#dc2626" stroke-width="2"/>
+<polyline points="204.2,102.8 472.5,108.8 740.8,385.8" fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="5 4"/>
+<polyline points="204.2,379.9 472.5,392.9 740.8,398.6" fill="none" stroke="#059669" stroke-width="2"/>
+<polyline points="204.2,102.9 472.5,121.8 740.8,387.0" fill="none" stroke="#059669" stroke-width="2" stroke-dasharray="5 4"/>
+<line x1="70" y1="458" x2="94" y2="458" stroke="#dc2626" stroke-width="2"/>
+<text x="99" y="462" font-size="12">B p95</text>
+<line x1="195" y1="458" x2="219" y2="458" stroke="#059669" stroke-width="2"/>
+<text x="224" y="462" font-size="12">C p95</text>
+<line x1="320" y1="458" x2="344" y2="458" stroke="#dc2626" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="349" y="462" font-size="12">B p99</text>
+<line x1="445" y1="458" x2="469" y2="458" stroke="#059669" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="474" y="462" font-size="12">C p99</text>
+</svg>

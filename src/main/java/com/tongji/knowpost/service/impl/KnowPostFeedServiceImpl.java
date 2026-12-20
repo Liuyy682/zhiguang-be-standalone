@@ -36,7 +36,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
     private final Cache<String, FeedPageResponse> feedMineCache;
     private final HotKeyDetector hotKey;
     private static final Logger log = LoggerFactory.getLogger(KnowPostFeedServiceImpl.class);
-    private static final int LAYOUT_VER = 1;
+    private static final int LAYOUT_VER = 2;
     private final ConcurrentHashMap<String, Object> singleFlight = new ConcurrentHashMap<>();
 
     /**
@@ -95,8 +95,8 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         // 按小时分片的片段缓存键：降低跨小时内容更新导致的大面积失效风险
         // 将分页维度（size/page）与时间维度（hourSlot）组合，避免热门页在整站失效时同时回源
         long hourSlot = System.currentTimeMillis() / 3600000L;
-        String idsKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage;
-        String hasMoreKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage + ":hasMore";
+        String idsKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage + ":v" + LAYOUT_VER;
+        String hasMoreKey = idsKey + ":hasMore";
 
         // L1: 先从本地缓存拿数据，高并发时抗 80% 流量
         FeedPageResponse local = feedPublicCache.getIfPresent(localPageKey);
@@ -247,11 +247,12 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
      */
     private FeedPageResponse assembleFromCache(String idsKey, String hasMoreKey, int page, int size, Long uid) {
         // 需要展示知文的 ID 列表
-        List<String> idList = redis.opsForList().range(idsKey, 0, size - 1);
-        String hasMoreStr = redis.opsForValue().get(hasMoreKey);
-        if (idList == null || idList.isEmpty()) {
+        String ids = redis.opsForValue().get(idsKey);
+        if (ids == null) {
             return null;
         }
+        List<String> idList = List.of(ids.split(","));
+        String hasMoreStr = redis.opsForValue().get(hasMoreKey);
 
         // 构造内容元数据（标题，内容等）的 Redis Key
         List<String> itemKeys = new ArrayList<>(idList.size());
@@ -337,8 +338,8 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         }
 
         if (!idVals.isEmpty()) {
-            redis.opsForList().leftPushAll(idsKey, idVals);
-            redis.expire(idsKey, frTtl);
+            // 每页最多 50 个数字 ID，按查询顺序整页覆盖，避免并发回填重复追加。
+            redis.opsForValue().set(idsKey, String.join(",", idVals), frTtl);
             // 软缓存 hasMore：仅在满页时缓存 true，TTL 很短
             if (idVals.size() == size && hasMore) {
                 redis.opsForValue().set(hasMoreKey, "1", Duration.ofSeconds(10 + ThreadLocalRandom.current().nextInt(11)));
