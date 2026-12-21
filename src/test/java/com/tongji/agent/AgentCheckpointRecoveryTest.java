@@ -3,6 +3,7 @@ package com.tongji.agent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.tongji.agent.tool.PostImagesTool;
+import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.tool.ToolResult;
@@ -18,10 +19,10 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.tongji.agent.AgentContextMatchers.matchingContext;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -74,9 +75,9 @@ class AgentCheckpointRecoveryTest {
         when(tools.invoke(comments.name(), comments.arguments(), context))
                 .thenReturn(Optional.of(new ToolResult.Completed(replies)));
         var model = mock(AgentModel.class);
-        when(model.decide(eq(state.message()), anyList())).thenReturn(post, comments)
+        when(model.decide(matchingContext(state.message()))).thenReturn(post, comments)
                 .thenThrow(new IllegalStateException("模型不可用"));
-        var loop = new AgentLoop(model, tools, event -> { }, repository);
+        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
         assertThatThrownBy(() -> loop.run(state)).hasMessage("模型不可用");
 
         var fresh = new JdbcAgentRunRepository(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper(),
@@ -89,8 +90,8 @@ class AgentCheckpointRecoveryTest {
         List<AgentModel.HistoryEntry> history = List.of(new AgentModel.ToolExchange(post, body),
                 new AgentModel.ToolExchange(comments, replies));
         var next = mock(AgentModel.class);
-        when(next.decide("分析帖子", history)).thenReturn(new AgentModel.FinalAnswer("分析完成"));
-        var resumed = new AgentLoop(next, tools, event -> { }, fresh);
+        when(next.decide(matchingContext("分析帖子", history))).thenReturn(new AgentModel.FinalAnswer("分析完成"));
+        var resumed = new AgentLoop(next, tools, event -> { }, fresh, new AgentContextBuilder(tools));
         var result = resumed.run(restored);
         var completed = fresh.load(USER_ID, runId).orElseThrow();
         assertThat(completed.status()).isEqualTo(AgentRunState.Status.COMPLETED);
@@ -98,9 +99,10 @@ class AgentCheckpointRecoveryTest {
         assertThat(completed.decisionCount()).isEqualTo(3);
         assertThat(completed.version()).isEqualTo(3);
         assertThat(resumed.run(completed)).isEqualTo(result);
-        verify(next).decide("分析帖子", history);
+        verify(next).decide(matchingContext("分析帖子", history));
         verify(tools).invoke(post.name(), post.arguments(), context);
         verify(tools).invoke(comments.name(), comments.arguments(), context);
+        verify(tools, org.mockito.Mockito.times(2)).definitions();
         verifyNoMoreInteractions(next, tools);
         assertThatThrownBy(() -> fresh.complete(completed)).isInstanceOf(OptimisticLockingFailureException.class);
     }
@@ -128,7 +130,7 @@ class AgentCheckpointRecoveryTest {
         var state = create("权限");
         AgentModel.ToolCall call = new AgentModel.ToolCall("probe", JsonNodeFactory.instance.objectNode());
         AgentModel model = mock(AgentModel.class);
-        when(model.decide(eq("权限"), anyList())).thenReturn(call);
+        when(model.decide(matchingContext("权限"))).thenReturn(call);
         ToolRegistry tools = mock(ToolRegistry.class);
         ToolInvocationContext allowed = new ToolInvocationContext(USER_ID, true);
         ToolInvocationContext denied = new ToolInvocationContext(USER_ID, false);
@@ -137,7 +139,7 @@ class AgentCheckpointRecoveryTest {
                         new ToolRegistry.Observation(JsonNodeFactory.instance.objectNode(), List.of()))));
         when(tools.invoke(eq(call.name()), eq(call.arguments()), eq(denied))).thenReturn(Optional.empty());
 
-        var loop = new AgentLoop(model, tools, event -> { }, repository);
+        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
         loop.step(state);
         loop.run(repository.load(USER_ID, runId).orElseThrow());
 
@@ -160,8 +162,9 @@ class AgentCheckpointRecoveryTest {
     void persistsTerminalStateAndRejectsMalformedSnapshot() {
         var state = create("终态");
         AgentModel model = mock(AgentModel.class);
-        when(model.decide(eq("终态"), anyList())).thenReturn(new AgentModel.FinalAnswer("结束"));
-        new AgentLoop(model, mock(ToolRegistry.class), event -> { }, repository).step(state);
+        ToolRegistry checkpointTools = mock(ToolRegistry.class);
+        when(model.decide(matchingContext("终态"))).thenReturn(new AgentModel.FinalAnswer("结束"));
+        new AgentLoop(model, checkpointTools, event -> { }, repository, new AgentContextBuilder(checkpointTools)).step(state);
         AgentRunState completed = repository.load(USER_ID, runId).orElseThrow();
         assertThat(completed.status()).isEqualTo(AgentRunState.Status.COMPLETED);
         assertThat(completed.answer()).isEqualTo("结束");

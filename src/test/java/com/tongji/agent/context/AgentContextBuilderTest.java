@@ -1,0 +1,100 @@
+package com.tongji.agent.context;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tongji.agent.AgentCheckpoint;
+import com.tongji.agent.AgentModel;
+import com.tongji.agent.AgentRunState;
+import com.tongji.agent.tool.PostImagesTool.Image;
+import com.tongji.agent.tool.ToolDefinition;
+import com.tongji.agent.tool.ToolRegistry;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class AgentContextBuilderTest {
+
+    private final ObjectMapper mapper = new ObjectMapper();
+    private final ToolDefinition tool = new ToolDefinition("read_post", "读取正文", List.of());
+    private final AgentContextBuilder builder;
+
+    AgentContextBuilderTest() {
+        var registry = mock(ToolRegistry.class);
+        when(registry.definitions()).thenReturn(List.of(tool));
+        builder = new AgentContextBuilder(registry);
+    }
+
+    @Test
+    void buildsFieldsAndPreservesInterleavedHistory() {
+        AgentRunState state = state(List.of(new AgentModel.UserGuidance("补充指示"), new AgentModel.ToolExchange(
+                new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", 12)),
+                new ToolRegistry.Observation(mapper.createObjectNode().put("body", "正文"), List.of()))), 1);
+
+        AgentContext context = builder.build(state);
+
+        assertEquals("问题", context.question());
+        assertEquals(1, context.decisionCount());
+        assertEquals(AgentRunState.MAX_DECISIONS - 1, context.remainingDecisions());
+        assertEquals(List.of(tool), context.toolDefinitions());
+        assertTrue(context.systemPrompt().endsWith("- `read_post`：读取正文\n  参数：无。\n"));
+        assertEquals(List.of(AgentModel.UserGuidance.class, AgentModel.ToolExchange.class),
+                context.history().stream().map(Object::getClass).toList());
+        assertEquals("补充指示", ((AgentModel.UserGuidance) context.history().get(0)).message());
+        assertEquals("正文", ((AgentModel.ToolExchange) context.history().get(1))
+                .observation().data().path("body").asText());
+    }
+
+    @Test
+    void snapshotsAreIsolatedInBothDirectionsAndListsAreImmutable() {
+        ObjectNode arguments = mapper.createObjectNode().put("postId", 12);
+        ObjectNode data = mapper.createObjectNode().put("body", "原文");
+        var images = new ArrayList<>(List.of(new Image(2, "https://example.org/2.png")));
+        var state = state(List.of(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post", arguments),
+                new ToolRegistry.Observation(data, images, "报告", false))), 1);
+
+        AgentContext context = builder.build(state);
+        images.clear();
+        arguments.put("postId", 99);
+        data.put("body", "源状态修改");
+        AgentModel.ToolExchange snapshot = (AgentModel.ToolExchange) context.history().get(0);
+        assertEquals(2, snapshot.observation().images().getFirst().index());
+        assertEquals("报告", snapshot.observation().terminalAnswer());
+        assertThrows(UnsupportedOperationException.class, () -> snapshot.observation().images().clear());
+        assertEquals(12, snapshot.toolCall().arguments().path("postId").asInt());
+        assertEquals("原文", snapshot.observation().data().path("body").asText());
+
+        snapshot.toolCall().arguments().put("postId", 33);
+        snapshot.observation().data().put("body", "快照修改");
+        AgentModel.ToolExchange source = (AgentModel.ToolExchange) state.history().get(0);
+        assertEquals(99, source.toolCall().arguments().path("postId").asInt());
+        assertEquals("源状态修改", source.observation().data().path("body").asText());
+        assertNotSame(source.observation().data(), snapshot.observation().data());
+        assertThrows(UnsupportedOperationException.class, () -> context.history().clear());
+        assertThrows(UnsupportedOperationException.class, () -> context.toolDefinitions().clear());
+    }
+
+    @Test
+    void reportsFirstAndLastDecisionBudgets() {
+        AgentContext first = builder.build(state(List.of(), 0));
+        AgentContext last = builder.build(state(List.of(), 3));
+
+        assertEquals(0, first.decisionCount());
+        assertEquals(AgentRunState.MAX_DECISIONS, first.remainingDecisions());
+        assertEquals(3, last.decisionCount());
+        assertEquals(1, last.remainingDecisions());
+    }
+
+    private static AgentRunState state(List<AgentModel.HistoryEntry> history, int decisions) {
+        return AgentRunState.restore(UUID.randomUUID(), 7, "问题", AgentRunState.Status.RUNNING, decisions,
+                null, 0, new AgentCheckpoint(UUID.randomUUID(), history, null), AgentRunState.Mode.SYNC);
+    }
+}

@@ -8,6 +8,8 @@ import java.util.UUID;
 /** 单次运行的内存状态。由同一执行方在完整步骤之间暂停和恢复。 */
 public final class AgentRunState {
 
+    public static final int MAX_DECISIONS = 4;
+
     private final UUID runId;
     private final UUID traceId;
     private Long startedAtNanos;

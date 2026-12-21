@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.tool.ToolResult;
@@ -14,18 +15,21 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
+import static com.tongji.agent.AgentRunState.MAX_DECISIONS;
+
 @Service
 public class AgentLoop {
 
-    private static final int MAX_DECISIONS = 4;
-
+    private final AgentContextBuilder contextBuilder;
     private final AgentModel model;
     private final ToolRegistry toolRegistry;
     private final AgentTracer tracer;
 
     private final AgentRunRepository repository;
 
-    public AgentLoop(AgentModel model, ToolRegistry toolRegistry, AgentTracer tracer, AgentRunRepository repository) {
+    public AgentLoop(AgentModel model, ToolRegistry toolRegistry, AgentTracer tracer,
+                     AgentRunRepository repository, AgentContextBuilder contextBuilder) {
+        this.contextBuilder = contextBuilder;
         this.repository = repository;
         this.model = model;
         this.toolRegistry = toolRegistry;
@@ -158,7 +162,8 @@ public class AgentLoop {
         long started = System.nanoTime();
         AgentModel.Decision decision;
         try {
-            decision = model.decide(state.message(), state.history());
+            var context = contextBuilder.build(state);
+            decision = model.decide(context);
         } catch (RuntimeException failure) {
             emit(state, step, Type.MODEL_FAILED, elapsed(started), null, null, null, failure);
             throw failure;

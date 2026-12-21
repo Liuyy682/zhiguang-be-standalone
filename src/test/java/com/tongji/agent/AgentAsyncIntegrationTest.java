@@ -1,6 +1,8 @@
 package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tongji.agent.context.AgentContext;
+import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.tool.GenerateFeedbackReportTool;
 import com.tongji.agent.tool.GetPostMetricsTool;
 import com.tongji.agent.tool.PostImagesTool;
@@ -30,12 +32,12 @@ import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 import java.util.concurrent.TimeUnit;
 
+import static com.tongji.agent.AgentContextMatchers.matchingContext;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -121,9 +123,10 @@ class AgentAsyncIntegrationTest {
 
         var call = new AgentModel.ToolCall("generate_feedback_report", mapper.createObjectNode().put("postId", "17"));
         var model = mock(AgentModel.class);
-        when(model.decide(anyString(), anyList())).thenAnswer(invocation -> {
-            String message = invocation.getArgument(0);
-            List<AgentModel.HistoryEntry> history = invocation.getArgument(1);
+        when(model.decide(any(AgentContext.class))).thenAnswer(invocation -> {
+            AgentContext context = invocation.getArgument(0);
+            String message = context.question();
+            List<AgentModel.HistoryEntry> history = context.history();
             if ("普通请求".equals(message)) return new AgentModel.FinalAnswer("普通请求完成");
             if (history.isEmpty()) return call;
             if (history.getLast() instanceof AgentModel.UserGuidance) {
@@ -132,7 +135,7 @@ class AgentAsyncIntegrationTest {
             return new AgentModel.FinalAnswer("已根据补充意见完成报告分析");
         });
         var tools = new ToolRegistry(List.of(report), mapper);
-        var loop = new AgentLoop(model, tools, event -> { }, repository);
+        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
         var scheduler = scheduler(repository, loop, report);
         var resumeScheduler = new AgentResumeScheduler(repository, tools);
 
@@ -230,10 +233,11 @@ class AgentAsyncIntegrationTest {
                 .isEqualTo(AgentRunRegistry.Submission.LIMIT_REACHED);
         var fresh = freshRepository();
         var model = mock(AgentModel.class);
-        when(model.decide("普通请求", history)).thenReturn(new AgentModel.FinalAnswer("完成"));
+        var freshTools = mock(ToolRegistry.class);
+        when(model.decide(matchingContext("普通请求", history))).thenReturn(new AgentModel.FinalAnswer("完成"));
         var candidate = fresh.runnableRuns(10).stream().filter(run -> run.runId().equals(id)).findFirst().orElseThrow();
         var state = fresh.claimRun(candidate, "history-test-worker").orElseThrow().state();
-        new AgentLoop(model, mock(ToolRegistry.class), event -> {}, fresh).run(state);
+        new AgentLoop(model, freshTools, event -> {}, fresh, new AgentContextBuilder(freshTools)).run(state);
         assertThat(snapshot(id).unappliedGuidanceIds()).isEmpty();
         assertThat(repository.load(USER_ID, id).orElseThrow().history()).isEqualTo(history);
     }
@@ -399,7 +403,7 @@ class AgentAsyncIntegrationTest {
         // 模拟新调度器领取后宕机，租约过期后由运行调度器直接交付后台结果。
         expireRunLease(claimedRunId);
         var model = mock(AgentModel.class);
-        var loop = new AgentLoop(model, tools, event -> { }, afterBackfillRestart);
+        var loop = new AgentLoop(model, tools, event -> { }, afterBackfillRestart, new AgentContextBuilder(tools));
         var scheduler = scheduler(afterBackfillRestart, loop, report);
         await(() -> {
             scheduler.pollRuns();
@@ -421,11 +425,11 @@ class AgentAsyncIntegrationTest {
         repository.create(AgentRunState.queued("查询帖子", USER_ID, id));
         var tools = mock(ToolRegistry.class);
         var model = mock(AgentModel.class);
-        when(model.decide("查询帖子", List.of())).thenAnswer(invocation -> {
+        when(model.decide(matchingContext("查询帖子", List.of()))).thenAnswer(invocation -> {
             expireRunLease(id);
             return new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17"));
         }).thenReturn(new AgentModel.FinalAnswer("已恢复"));
-        var scheduler = scheduler(repository, new AgentLoop(model, tools, event -> { }, repository),
+        var scheduler = scheduler(repository, new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools)),
                 mock(GenerateFeedbackReportTool.class));
         scheduler.pollRuns();
         await(() -> "running".equals(snapshot(id).status()) && runExecutor.getActiveCount() == 0);
@@ -433,7 +437,8 @@ class AgentAsyncIntegrationTest {
         scheduler.pollRuns();
         await(() -> "completed".equals(snapshot(id).status()));
         assertThat(snapshot(id).answer()).isEqualTo("已恢复");
-        verifyNoInteractions(tools);
+        verify(tools).definitions();
+        org.mockito.Mockito.verifyNoMoreInteractions(tools);
     }
 
     @Test
@@ -453,14 +458,14 @@ class AgentAsyncIntegrationTest {
         var call = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17"));
         var model = mock(AgentModel.class);
         repository.submitGuidance(USER_ID, runId, UUID.randomUUID(), "补充正文");
-        when(model.decide(eq("恢复后继续分析"), anyList())).thenReturn(call)
+        when(model.decide(matchingContext("恢复后继续分析"))).thenReturn(call)
                 .thenThrow(new IllegalStateException("模拟保存新进度后中断"))
                 .thenReturn(new AgentModel.FinalAnswer("继续完成"));
         var tools = mock(ToolRegistry.class);
         when(tools.invoke(eq(call.name()), any(), any(), anyList())).thenReturn(Optional.of(
                 new ToolResult.Completed(new ToolRegistry.Observation(
                         mapper.createObjectNode().put("title", "正文"), List.of()))));
-        var loop = new AgentLoop(model, tools, event -> { }, repository);
+        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
 
         assertThatThrownBy(() -> loop.resume(claimed.state())).hasMessage("模拟保存新进度后中断");
         expireRunLease(runId);
@@ -547,8 +552,9 @@ class AgentAsyncIntegrationTest {
             assertThat(state.version()).isEqualTo(version);
             assertThat(repository.load(USER_ID, id).orElseThrow().version()).isEqualTo(version);
             var model = mock(AgentModel.class);
-            when(model.decide(eq("生成报告"), anyList())).thenReturn(new AgentModel.FinalAnswer("已应用追加要求"));
-            var loop = new AgentLoop(model, mock(ToolRegistry.class), event -> {}, repository);
+            when(model.decide(matchingContext("生成报告"))).thenReturn(new AgentModel.FinalAnswer("已应用追加要求"));
+            var tools = mock(ToolRegistry.class);
+            var loop = new AgentLoop(model, tools, event -> {}, repository, new AgentContextBuilder(tools));
             assertThat(loop.run(state).answer()).isEqualTo("已应用追加要求");
             assertThat(repository.load(USER_ID, id).orElseThrow().history()).endsWith(new AgentModel.UserGuidance("追加要求"));
         } else {
@@ -651,8 +657,9 @@ class AgentAsyncIntegrationTest {
         assertThat(snapshot(id).status()).isEqualTo("resume_pending");
         runExecutor = executor("agent-recovered-test-");
         var report = reportWithTerminalAnswer();
-        var loop = new AgentLoop(mock(AgentModel.class), new ToolRegistry(List.of(report), mapper),
-                event -> { }, afterRestart);
+        var tools = new ToolRegistry(List.of(report), mapper);
+        var loop = new AgentLoop(mock(AgentModel.class), tools, event -> { }, afterRestart,
+                new AgentContextBuilder(tools));
         scheduler(afterRestart, loop, report).pollRuns();
         await(() -> "completed".equals(snapshot(id).status()));
         assertThat(snapshot(id).answer()).isEqualTo("后台报告直接交付");

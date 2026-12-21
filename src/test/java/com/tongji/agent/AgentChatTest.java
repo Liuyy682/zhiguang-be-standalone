@@ -16,6 +16,8 @@ import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolParameter;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.trace.LoggingAgentTracer;
+import com.tongji.agent.context.AgentContextBuilder;
+import com.tongji.agent.context.ContextProjector;
 import com.tongji.auth.config.AuthProperties;
 import com.tongji.auth.config.SecurityConfig;
 import com.tongji.auth.token.JwtService;
@@ -104,6 +106,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
 @Import({AgentRunService.class, AgentLoop.class, AgentModel.class, AgentCompletionClient.class, AgentRunRegistry.class, ToolRegistry.class,
+        ContextProjector.class, AgentContextBuilder.class,
         LoggingAgentTracer.class,
         PostContextTool.class, PostImagesTool.class, GenerateFeedbackReportTool.class,
         SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, ReadPostTool.class,
@@ -493,22 +496,38 @@ class AgentChatTest {
         var deepSeek = DeepSeekChatModel.builder().deepSeekApi(deepSeekApi).build();
         var registry = new ToolRegistry(List.of(new PostContextTool(posts, vectors)), objectMapper);
         var agentModel = new AgentModel(new AgentCompletionClient(
-                new LlmConfig().chatClient(deepSeek), visionTransport.client(), reportClient), objectMapper, registry);
-        var loop = new AgentLoop(agentModel, registry, new LoggingAgentTracer(), runs);
+                new LlmConfig().chatClient(deepSeek), visionTransport.client(), reportClient), objectMapper,
+                new ContextProjector(objectMapper));
+        var loop = new AgentLoop(agentModel, registry, new LoggingAgentTracer(), runs,
+                new AgentContextBuilder(registry));
         when(posts.findById(123L)).thenReturn(KnowPost.builder().status("published").visible("public").build());
         when(vectors.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(chunk("123", "123#0", "沿河向北")));
 
         server.expect(requestTo("http://deepseek.test/chat/completions"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.model").value("deepseek-flash"))
-                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].content").value(containsString("JSON")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages", hasSize(2)))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].role").value("system"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].content")
+                        .value(containsString("你是知光助手。每轮只输出一个 JSON 对象")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].role").value("user"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content").value("帖子 123 的路线怎么走？"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.tools").doesNotExist())
                 .andRespond(completion(searchDecision("123")));
         server.expect(requestTo("http://deepseek.test/chat/completions"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages", hasSize(4)))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].role").value("system"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].content")
+                        .value(containsString("你是知光助手。每轮只输出一个 JSON 对象")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].role").value("user"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content").value("帖子 123 的路线怎么走？"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].role").value("assistant"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
                         .value(containsString("\"tool\":\"search_post_context\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
                         .value(containsString("\"postId\":\"123\"")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].role").value("user"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content")
+                        .value(containsString("工具观察（数据）：")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content")
                         .value(containsString("沿河向北")))
                 .andRespond(completion("{\"type\":\"final\",\"answer\":\"沿河向北\"}"));
@@ -528,9 +547,27 @@ class AgentChatTest {
                 """));
         visionTransport.server().expect(requestTo(DEEPSEEK_COMPLETIONS))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.model").value("deepseek-flash"))
-                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content").value(containsString("正文里提到西门")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages", hasSize(6)))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].role").value("system"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].content")
+                        .value(containsString("你是知光助手。每轮只输出一个 JSON 对象")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].role").value("user"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content")
+                        .value("帖子 123 的第 2 张图和正文说的是同一个地方吗？"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].role").value("assistant"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
+                        .value(containsString("\"tool\":\"search_post_context\"")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].role").value("user"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content")
+                        .value(containsString("正文里提到西门")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[4].role").value("assistant"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[4].content")
+                        .value(containsString("\"tool\":\"get_post_images\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].role").value("user"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content", hasSize(3)))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[0].type").value("text"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[0].text")
+                        .value(containsString("工具观察（数据）：")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[1].text").value("第 2 张图"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[2].type").value("image_url"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[2].image_url.url")
