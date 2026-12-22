@@ -104,10 +104,10 @@ class AgentLoopTest {
         assertThat(result).isEqualTo(new AgentLoop.Result("completed", "完成"));
         assertThat(state.status()).isEqualTo(AgentRunState.Status.COMPLETED);
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
-                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
+                Type.RUN_STARTED, Type.CONTEXT_BUILT, Type.MODEL_STARTED,
                 Type.MODEL_COMPLETED, Type.TOOL_STARTED,
                 Type.TOOL_COMPLETED, Type.GUIDANCE_APPLIED,
-                Type.MODEL_STARTED, Type.CONTEXT_BUILT, Type.MODEL_COMPLETED,
+                Type.CONTEXT_BUILT, Type.MODEL_STARTED, Type.MODEL_COMPLETED,
                 Type.RUN_COMPLETED);
         assertThat(events.stream().filter(event -> event.type() == Type.RUN_STARTED)).hasSize(1);
         assertThat(events).extracting(AgentTraceEvent::traceId).doesNotContainNull().containsOnly(events.getFirst().traceId());
@@ -150,6 +150,8 @@ class AgentLoopTest {
         assertThat(state.decisionCount()).isEqualTo(4);
         assertThat(state.history()).containsExactly(exchange, exchange, exchange);
         assertThat(contexts).hasSize(4);
+        assertThat(events).filteredOn(event -> event.step() == 4 && event.type() == Type.MODEL_COMPLETED)
+                .extracting(AgentTraceEvent::outcome).containsExactly(Outcome.TOOL_CALL);
         for (int index = 0; index < contexts.size(); index++) {
             var runtime = contexts.get(index).runtimeState();
             assertThat(runtime.step()).isEqualTo(index + 1);
@@ -171,6 +173,56 @@ class AgentLoopTest {
     }
 
     @Test
+    void buildFailureDoesNotStartModel() {
+        when(tools.definitions()).thenReturn(null);
+        var state = new AgentRunState(REQUEST, USER_ID, null);
+        assertThat(catchThrowable(() -> loop.step(state))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(Type.RUN_STARTED, Type.RUN_FAILED);
+        assertThat(state.decisionCount()).isZero();
+        verifyNoMoreInteractions(model);
+    }
+
+    @Test
+    void emptyCatalogAllowsImmediateAnswer() {
+        when(tools.definitions()).thenReturn(List.of());
+        when(model.decide(matchingContext(REQUEST))).thenReturn(new AgentModel.FinalAnswer("完成"));
+        var state = new AgentRunState(REQUEST, USER_ID, null);
+        assertThat(loop.run(state)).isEqualTo(new AgentLoop.Result("completed", "完成"));
+        assertThat(state.decisionCount()).isOne();
+        verify(tools).definitions();
+        verifyNoMoreInteractions(tools);
+    }
+
+    @Test
+    void emptyCatalogActionFailsBeforeCountingDecision() {
+        when(tools.definitions()).thenReturn(List.of());
+        when(model.decide(matchingContext(REQUEST))).thenReturn(action);
+        var state = new AgentRunState(REQUEST, USER_ID, null);
+        assertThat(catchThrowable(() -> loop.step(state))).isInstanceOf(IllegalStateException.class)
+                .hasMessage("模型返回了无效的 Agent 决策");
+        assertThat(state.decisionCount()).isZero();
+        assertThat(state.status()).isEqualTo(AgentRunState.Status.RUNNING);
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(Type.RUN_STARTED, Type.CONTEXT_BUILT,
+                Type.MODEL_STARTED, Type.MODEL_FAILED, Type.RUN_FAILED);
+        verify(tools).definitions();
+        verifyNoMoreInteractions(tools, runs);
+    }
+
+    @Test
+    void measurementFailureStillAllowsDecision() {
+        var builder = mock(AgentContextBuilder.class);
+        var state = new AgentRunState(REQUEST, USER_ID, null);
+        var context = mock(ContextEnvelope.class);
+        when(builder.build(state)).thenReturn(context);
+        when(context.measurePayloadSizes(org.mockito.ArgumentMatchers.any())).thenThrow(new IllegalStateException());
+        when(model.decide(context)).thenReturn(new AgentModel.FinalAnswer("完成"));
+        var resilient = new AgentLoop(model, tools, events::add, runs, builder);
+        assertThat(resilient.run(state)).isEqualTo(new AgentLoop.Result("completed", "完成"));
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(Type.RUN_STARTED,
+                Type.MODEL_STARTED, Type.MODEL_COMPLETED, Type.RUN_COMPLETED);
+    }
+
+    @Test
     void directFinalAnswerCompletesOnceWithoutToolEvents() {
         when(model.decide(matchingContext(REQUEST))).thenReturn(new AgentModel.FinalAnswer("直接回答"));
         AgentRunState state = new AgentRunState(REQUEST, USER_ID, null);
@@ -179,7 +231,7 @@ class AgentLoopTest {
         loop.step(state);
 
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
-                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
+                Type.RUN_STARTED, Type.CONTEXT_BUILT, Type.MODEL_STARTED,
                 Type.MODEL_COMPLETED, Type.RUN_COMPLETED);
         assertThat(events.get(3).outcome()).isEqualTo(Outcome.FINAL_ANSWER);
     }
@@ -229,7 +281,7 @@ class AgentLoopTest {
         assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
                 .isSameAs(modelFailure);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
-                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
+                Type.RUN_STARTED, Type.CONTEXT_BUILT, Type.MODEL_STARTED,
                 Type.MODEL_FAILED, Type.RUN_FAILED);
         assertThat(events.get(3).errorType()).isEqualTo("IllegalArgumentException");
     }
@@ -242,7 +294,7 @@ class AgentLoopTest {
         assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
                 .isSameAs(toolFailure);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
-                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
+                Type.RUN_STARTED, Type.CONTEXT_BUILT, Type.MODEL_STARTED,
                 Type.MODEL_COMPLETED, Type.TOOL_STARTED,
                 Type.TOOL_FAILED, Type.RUN_FAILED);
         assertThat(events.get(5).errorType()).isEqualTo("IllegalStateException");

@@ -159,18 +159,22 @@ public class AgentLoop {
         }
 
         if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
+        ContextEnvelope context = contextBuilder.build(state);
+        try {
+            tracer.record(AgentTraceEvent.contextBuilt(state.traceId(), state.runId(), step, context));
+        } catch (RuntimeException ignored) {
+            // 统计或输出 Trace 失败不能影响本轮决策。
+        }
         emit(state, step, Type.MODEL_STARTED, null, null, null, null, null);
         long started = System.nanoTime();
         AgentModel.Decision decision;
-        ContextEnvelope context;
         try {
-            context = contextBuilder.build(state);
-            try {
-                tracer.record(AgentTraceEvent.contextBuilt(state.traceId(), state.runId(), step, context));
-            } catch (RuntimeException ignored) {
-                // 统计或输出 Trace 失败不能影响本轮决策。
-            }
             decision = model.decide(context);
+            if (decision instanceof AgentModel.ToolCall
+                    && context.outputContract().mode() == ContextEnvelope.Mode.FINAL_ONLY
+                    && context.runtimeState().remainingToolCalls() > 0) {
+                throw new IllegalStateException("模型返回了无效的 Agent 决策");
+            }
         } catch (RuntimeException failure) {
             emit(state, step, Type.MODEL_FAILED, elapsed(started), null, null, null, failure);
             throw failure;

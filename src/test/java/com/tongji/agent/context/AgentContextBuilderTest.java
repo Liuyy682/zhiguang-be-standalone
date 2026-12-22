@@ -11,9 +11,12 @@ import com.tongji.agent.tool.ToolRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
+import static com.tongji.agent.context.ContextEnvelope.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -74,6 +77,14 @@ class AgentContextBuilderTest {
 
         snapshot.toolCall().arguments().put("postId", 33);
         snapshot.observation().data().put("body", "快照修改");
+        var current = (CurrentContext) context.parts().get(2).payload();
+        var exposed = (AgentModel.ToolExchange) current.history().getFirst();
+        exposed.toolCall().arguments().removeAll();
+        exposed.observation().data().removeAll();
+        var before = context.history();
+        new ContextProjector(mapper).project(context);
+        com.tongji.agent.trace.AgentTraceEvent.contextBuilt(UUID.randomUUID(), UUID.randomUUID(), 2, context);
+        assertEquals(before, context.history());
         AgentModel.ToolExchange source = (AgentModel.ToolExchange) state.history().get(0);
         assertEquals(99, source.toolCall().arguments().path("postId").asInt());
         assertEquals("源状态修改", source.observation().data().path("body").asText());
@@ -122,7 +133,99 @@ class AgentContextBuilderTest {
         assertTrue(context.parts().stream().noneMatch(part -> part.slot() == ContextEnvelope.Slot.TOOL_CATALOG));
     }
 
-    private static AgentRunState state(List<AgentModel.HistoryEntry> history, int decisions) {
+    @Test
+    void guidelinesFollowExposedCapabilities() {
+        String report = "用户要求生成本人帖子的反馈报告时，优先直接调用 `generate_feedback_report`";
+        String lookup = report + "；未知帖子 ID 可先用 `list_my_posts` 查找，再调用报告工具。";
+        String pictures = "需要结合图文时先查正文再取图片；只问图片时可以直接取图片。";
+        assertEquals(List.of(report + "。"), guidelines("generate_feedback_report"));
+        assertEquals(List.of(lookup), guidelines("generate_feedback_report", "list_my_posts"));
+        assertEquals(List.of(), guidelines("list_my_posts", "get_post_images"));
+        assertEquals(List.of(), guidelines("read_post"));
+        assertEquals(List.of(pictures), guidelines("get_post_images", "read_post"));
+        assertEquals(List.of(pictures), guidelines("get_post_images", "search_post_context"));
+        assertEquals(List.of(lookup, pictures), guidelines("generate_feedback_report", "list_my_posts",
+                "get_post_images", "read_post", "search_post_context", "get_post_metrics", "search_posts",
+                "list_post_comments"));
+    }
+
+    private List<String> guidelines(String... names) {
+        var registry = mock(ToolRegistry.class);
+        when(registry.definitions()).thenReturn(Arrays.stream(names)
+                .map(name -> new ToolDefinition(name, "工具", List.of())).toList());
+        var context = new AgentContextBuilder(registry).build(state(List.of(), 0));
+        var catalog = (ToolCatalog) context.parts().get(1).payload();
+        var request = (ContextProjector.TextRequest) new ContextProjector(mapper).project(context);
+        String system = request.messages().getFirst().getText();
+        for (String guideline : catalog.guidelines()) assertTrue(system.contains(guideline));
+        return catalog.guidelines();
+    }
+
+    @Test
+    void validatesStateAndDefinitionsEvenWhenCatalogWouldBeOmitted() {
+        assertThrows(IllegalArgumentException.class, () -> builder.build(null));
+        var invalid = mock(AgentRunState.class);
+        when(invalid.decisionCount()).thenReturn(-1);
+        assertThrows(IllegalArgumentException.class, () -> builder.build(invalid));
+        var registry = mock(ToolRegistry.class);
+        var broken = new AgentContextBuilder(registry);
+        for (int count : List.of(0, 3)) {
+            var state = state(List.of(), count);
+            when(registry.definitions()).thenReturn(null);
+            assertThrows(IllegalArgumentException.class, () -> broken.build(state));
+            when(registry.definitions()).thenReturn(Arrays.asList(tool, null));
+            assertThrows(IllegalArgumentException.class, () -> broken.build(state));
+        }
+    }
+
+    @Test
+    void rejectsInvalidFieldsBeforeCopyingCollections() {
+        for (String invalid : Arrays.asList(null, "", "  ")) {
+            assertThrows(IllegalArgumentException.class, () -> new SystemPrompt(invalid));
+            assertThrows(IllegalArgumentException.class, () -> new CurrentContext(invalid, List.of()));
+            assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(List.of(tool), Collections.singletonList(invalid)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> new CurrentContext("问题", null));
+        assertThrows(IllegalArgumentException.class, () -> new CurrentContext("问题", Collections.singletonList(null)));
+        assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(null));
+        assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(Arrays.asList(tool, null)));
+        assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(List.of(tool), null));
+        assertThrows(IllegalArgumentException.class, () -> new OutputContract(null));
+        assertEquals(List.of(), new ToolCatalog(List.of(tool)).guidelines());
+        var lines = new ArrayList<>(List.of("指引"));
+        var catalog = new ToolCatalog(List.of(tool), lines);
+        lines.clear();
+        assertEquals(List.of("指引"), catalog.guidelines());
+        assertThrows(UnsupportedOperationException.class, () -> catalog.guidelines().clear());
+    }
+
+    @Test
+    void validatesBudgetsAndModeAgainstCatalog() {
+        var status = AgentRunState.Status.RUNNING;
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(0, 1, 0, status));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 0, 0, status));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, -1, status));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 2, status));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 1, null));
+        var prompt = new SystemPrompt("系统");
+        var current = new CurrentContext("问题", List.of());
+        var catalog = new ToolCatalog(List.of(tool));
+        var runtime = new RuntimeState(1, 4, 1, status);
+        var exhausted = new RuntimeState(4, 1, 0, status);
+        var action = new OutputContract(Mode.ACTION_OR_FINAL);
+        var answer = new OutputContract(Mode.FINAL_ONLY);
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(null, catalog, current, runtime, action));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, null, runtime, action));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, null, action));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, runtime, null));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, null, current, runtime, action));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, new ToolCatalog(List.of()), current, runtime, action));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, exhausted, action));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, runtime, answer));
+        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, new ToolCatalog(List.of()), current, exhausted, answer));
+    }
+
+    static AgentRunState state(List<AgentModel.HistoryEntry> history, int decisions) {
         return AgentRunState.restore(UUID.randomUUID(), 7, "问题", AgentRunState.Status.RUNNING, decisions,
                 null, 0, new AgentCheckpoint(UUID.randomUUID(), history, null), AgentRunState.Mode.SYNC);
     }

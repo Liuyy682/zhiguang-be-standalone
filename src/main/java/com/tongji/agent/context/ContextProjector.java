@@ -33,14 +33,36 @@ public class ContextProjector {
 
     public ProjectedRequest project(ContextEnvelope context) {
         List<TurnMessage> messages = new ArrayList<>();
-        messages.add(new TurnMessage(new SystemMessage(systemPrompt(context)), List.of()));
+        StringBuilder prompt = new StringBuilder();
+        for (var part : context.parts()) {
+            switch (part.payload()) {
+                case ContextEnvelope.SystemPrompt system -> prompt.append(system.text()).append('\n');
+                case ContextEnvelope.ToolCatalog catalog -> {
+                    catalog.guidelines().forEach(line -> prompt.append(line).append('\n'));
+                    prompt.append(toolCatalog(catalog.tools()));
+                }
+                case ContextEnvelope.CurrentContext current -> appendConversation(messages, current);
+                case ContextEnvelope.RuntimeState runtime ->
+                        prompt.append("runtime_state：").append(objectMapper.valueToTree(runtime).toString()).append('\n');
+                case ContextEnvelope.OutputContract contract -> appendContract(prompt, contract);
+            }
+        }
+        messages.addFirst(new TurnMessage(new SystemMessage(prompt.toString()), List.of()));
+        if (messages.stream().anyMatch(message -> !message.images().isEmpty())) {
+            return new VisionRequest(messages.stream()
+                    .map(turn -> AgentCompletionClient.toVisionMessage(turn.message(), turn.images()))
+                    .toList());
+        }
+        return new TextRequest(messages.stream().map(TurnMessage::message).toList());
+    }
+
+    private void appendConversation(List<TurnMessage> messages, ContextEnvelope.CurrentContext context) {
         messages.add(new TurnMessage(jsonMessage("user_request", ContextEnvelope.Trust.CONVERSATION,
                 context.question()), List.of()));
-        for (HistoryEntry entry : context.history()) {
+        for (HistoryEntry entry : context.historyView()) {
             switch (entry) {
                 case ToolExchange exchange -> {
-                    messages.add(new TurnMessage(new AssistantMessage(renderEnvelope("assistant_tool_call",
-                            ContextEnvelope.Trust.CONVERSATION, actionNode(exchange.toolCall()))), List.of()));
+                    messages.add(new TurnMessage(new AssistantMessage(actionNode(exchange.toolCall()).toString()), List.of()));
                     ToolRegistry.Observation observation = exchange.observation();
                     messages.add(new TurnMessage(jsonMessage("tool_observation", ContextEnvelope.Trust.REFERENCE,
                             observation.data()),
@@ -51,13 +73,6 @@ public class ContextProjector {
                                 guidance.message()), List.of()));
             }
         }
-
-        if (messages.stream().anyMatch(message -> !message.images().isEmpty())) {
-            return new VisionRequest(messages.stream()
-                    .map(turn -> AgentCompletionClient.toVisionMessage(turn.message(), turn.images()))
-                    .toList());
-        }
-        return new TextRequest(messages.stream().map(TurnMessage::message).toList());
     }
 
     private UserMessage jsonMessage(String type, ContextEnvelope.Trust trust, String content) {
@@ -84,22 +99,13 @@ public class ContextProjector {
         return action;
     }
 
-    private String systemPrompt(ContextEnvelope context) {
-        StringBuilder prompt = new StringBuilder(context.systemPrompt()).append('\n');
-        if (!context.toolDefinitions().isEmpty()) {
-            prompt.append("""
-                    用户要求生成本人帖子的反馈报告时，优先直接调用 `generate_feedback_report`；未知帖子 ID 可先用 `list_my_posts` 查找，再调用报告工具。
-                    需要结合图文时先查正文再取图片；只问图片时可以直接取图片。
-                    """);
-            prompt.append(toolCatalog(context.toolDefinitions()));
-        }
-        prompt.append("runtime_state：").append(objectMapper.valueToTree(context.runtimeState()).toString()).append('\n');
-        prompt.append("output_contract：").append(objectMapper.valueToTree(context.outputContract()).toString()).append('\n');
-        switch (context.outputContract().mode()) {
+    private void appendContract(StringBuilder prompt, ContextEnvelope.OutputContract contract) {
+        prompt.append("output_contract：").append(objectMapper.valueToTree(contract).toString()).append('\n');
+        switch (contract.mode()) {
             case ACTION_OR_FINAL -> prompt.append("可输出 action 或 final。action 使用平铺 JSON，type 为 action，tool 为工具名，参数字段与它们位于同一层，不能添加未定义字段。\n");
             case FINAL_ONLY -> prompt.append("本轮只能输出 final，不得调用工具。\n");
         }
-        return prompt.append("final 格式为 {\"type\":\"final\",\"answer\":\"回答内容\"}。").toString();
+        prompt.append("final 格式为 {\"type\":\"final\",\"answer\":\"回答内容\"}。");
     }
 
     private String toolCatalog(List<ToolDefinition> definitions) {

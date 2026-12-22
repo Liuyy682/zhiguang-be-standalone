@@ -10,10 +10,12 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static com.tongji.agent.context.ContextEnvelope.*;
 
 class AgentTraceEventTest {
 
@@ -23,9 +25,9 @@ class AgentTraceEventTest {
                 new ObjectMapper().createObjectNode().put("text", "观察"),
                 List.of(new PostImagesTool.Image(2, "https://example.test/a.png"),
                         new PostImagesTool.Image(1, "https://example.test/b.png")));
-        var history = List.<AgentModel.HistoryEntry>of(new AgentModel.ToolExchange(
+        var history = List.<AgentModel.HistoryEntry>of(new AgentModel.UserGuidance("补充"), new AgentModel.ToolExchange(
                 new AgentModel.ToolCall("read_post", new ObjectMapper().createObjectNode()), observation));
-        var envelope = new ContextEnvelope("系统", List.of(), "问题", history, 1, AgentRunState.Status.RUNNING);
+        var envelope = envelope(history);
 
         var event = AgentTraceEvent.contextBuilt(UUID.randomUUID(), UUID.randomUUID(), 2, envelope);
 
@@ -33,15 +35,49 @@ class AgentTraceEventTest {
         assertEquals(List.of("system_prompt", "current_context", "runtime_state", "output_contract"),
                 event.payloadSizes().stream().map(AgentTraceEvent.PayloadSize::name).toList());
         var mapper = new ObjectMapper();
+        var expected = List.of(
+                Map.of("text", "系统"),
+                Map.of("question", "问题", "history", List.of(Map.of("message", "补充"),
+                        Map.of("toolCall", Map.of("name", "read_post", "arguments", Map.of()),
+                                "observation", Map.of("data", Map.of("text", "观察"), "images", List.of(
+                                        Map.of("index", 2, "url", "https://example.test/a.png"),
+                                        Map.of("index", 1, "url", "https://example.test/b.png")))))),
+                Map.of("step", 2, "remainingDecisions", 3, "remainingToolCalls", 2, "status", "RUNNING"),
+                Map.of("mode", "FINAL_ONLY"));
         int expectedTotal = 0;
         for (int i = 0; i < envelope.parts().size(); i++) {
-            var part = envelope.parts().get(i);
-            int expectedBytes = mapper.writeValueAsString(part.payload()).getBytes(StandardCharsets.UTF_8).length;
+            int expectedBytes = mapper.writeValueAsString(expected.get(i)).getBytes(StandardCharsets.UTF_8).length;
             assertEquals(expectedBytes, event.payloadSizes().get(i).bytes());
             expectedTotal += expectedBytes;
         }
         assertEquals(expectedTotal, event.totalPayloadBytes());
         assertEquals(2, event.imageCount());
         assertTrue(event.payloadSizes().stream().noneMatch(size -> size.name().contains("观察")));
+    }
+
+    @Test
+    void onlyModelVisibleChangesAffectConversationSize() {
+        int baseline = size("正文", "1", List.of(), null, false);
+        assertEquals(baseline, size("正文", "1", List.of(), "内部答案", false));
+        assertEquals(baseline, size("正文", "1", List.of(), null, true));
+        assertEquals(baseline + 3, size("正文长", "1", List.of(), null, false));
+        assertEquals(baseline + 2, size("正文", "123", List.of(), null, false));
+        assertTrue(size("正文", "1", List.of(new PostImagesTool.Image(1, "https://example.test/a")), null, false)
+                > baseline);
+    }
+
+    private int size(String body, String id, List<PostImagesTool.Image> images, String answer, boolean rejected) {
+        var mapper = new ObjectMapper();
+        var call = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", id));
+        var observation = new ToolRegistry.Observation(mapper.createObjectNode().put("body", body), images, answer, rejected);
+        var context = envelope(List.of(new AgentModel.ToolExchange(call, observation)));
+        var event = AgentTraceEvent.contextBuilt(UUID.randomUUID(), UUID.randomUUID(), 2, context);
+        assertEquals(images.size(), event.imageCount());
+        return event.payloadSizes().get(1).bytes();
+    }
+
+    private ContextEnvelope envelope(List<AgentModel.HistoryEntry> history) {
+        return new ContextEnvelope(new SystemPrompt("系统"), null, new CurrentContext("问题", history),
+                new RuntimeState(2, 3, 2, AgentRunState.Status.RUNNING), new OutputContract(Mode.FINAL_ONLY));
     }
 }

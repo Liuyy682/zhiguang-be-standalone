@@ -1,12 +1,10 @@
 package com.tongji.agent.trace;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tongji.agent.AgentModel;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.tongji.agent.context.ContextEnvelope;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -32,27 +30,14 @@ public record AgentTraceEvent(
                 errorType, List.of(), null, null);
     }
 
-    private static final ObjectMapper CONTEXT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper CONTEXT_MAPPER = JsonMapper.builder().findAndAddModules().build();
 
     public static AgentTraceEvent contextBuilt(UUID traceId, UUID runId, int step, ContextEnvelope envelope) {
-        List<PayloadSize> sizes = new ArrayList<>();
-        int totalBytes = 0;
-        for (ContextEnvelope.Part part : envelope.parts()) {
-            try {
-                int bytes = CONTEXT_MAPPER.writeValueAsBytes(part.payload()).length;
-                sizes.add(new PayloadSize(part.slot().key(), bytes));
-                totalBytes += bytes;
-            } catch (JsonProcessingException exception) {
-                throw new IllegalStateException("Agent 上下文载荷无法序列化", exception);
-            }
-        }
-        int images = (int) envelope.history().stream()
-                .filter(AgentModel.ToolExchange.class::isInstance)
-                .map(AgentModel.ToolExchange.class::cast)
-                .mapToLong(exchange -> exchange.observation().images().size())
-                .sum();
+        var sizes = envelope.measurePayloadSizes(CONTEXT_MAPPER).stream()
+                .map(size -> new PayloadSize(size.slotKey(), size.bytes())).toList();
+        int totalBytes = sizes.stream().mapToInt(PayloadSize::bytes).sum();
         return new AgentTraceEvent(traceId, runId, step, Type.CONTEXT_BUILT, Instant.now(), null, null, null,
-                null, null, sizes, totalBytes, images);
+                null, null, sizes, totalBytes, envelope.imageCount());
     }
 
     public AgentTraceEvent {

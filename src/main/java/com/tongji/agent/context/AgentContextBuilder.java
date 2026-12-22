@@ -1,8 +1,13 @@
 package com.tongji.agent.context;
 
 import com.tongji.agent.AgentRunState;
+import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolRegistry;
 import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
 
 @Component
 public class AgentContextBuilder {
@@ -21,7 +26,34 @@ public class AgentContextBuilder {
     }
 
     public ContextEnvelope build(AgentRunState state) {
-        return new ContextEnvelope(SYSTEM_PROMPT, registry.definitions(), state.message(), state.history(),
-                state.decisionCount(), state.status());
+        if (state == null || state.decisionCount() < 0 || state.decisionCount() >= AgentRunState.MAX_DECISIONS) {
+            throw new IllegalArgumentException("Agent 决策次数无效");
+        }
+        var tools = registry.definitions();
+        ContextEnvelope.requireElements(tools, "工具列表");
+        int count = state.decisionCount();
+        int remaining = AgentRunState.MAX_DECISIONS - count;
+        // 最后一次决策必须留给回答。
+        var runtime = new ContextEnvelope.RuntimeState(count + 1, remaining, remaining - 1, state.status());
+        boolean allowTools = runtime.remainingToolCalls() > 0 && !tools.isEmpty();
+        var catalog = allowTools ? new ContextEnvelope.ToolCatalog(tools, guidelines(tools)) : null;
+        var mode = allowTools ? ContextEnvelope.Mode.ACTION_OR_FINAL : ContextEnvelope.Mode.FINAL_ONLY;
+        return new ContextEnvelope(new ContextEnvelope.SystemPrompt(SYSTEM_PROMPT), catalog,
+                new ContextEnvelope.CurrentContext(state.message(), state.history()), runtime,
+                new ContextEnvelope.OutputContract(mode));
+    }
+
+    private static List<String> guidelines(List<ToolDefinition> tools) {
+        var names = tools.stream().map(ToolDefinition::name).collect(Collectors.toSet());
+        var guidelines = new ArrayList<String>();
+        if (names.contains("generate_feedback_report")) {
+            String report = "用户要求生成本人帖子的反馈报告时，优先直接调用 `generate_feedback_report`";
+            guidelines.add(report + (names.contains("list_my_posts")
+                    ? "；未知帖子 ID 可先用 `list_my_posts` 查找，再调用报告工具。" : "。"));
+        }
+        if (names.contains("get_post_images") && (names.contains("read_post") || names.contains("search_post_context"))) {
+            guidelines.add("需要结合图文时先查正文再取图片；只问图片时可以直接取图片。");
+        }
+        return guidelines;
     }
 }

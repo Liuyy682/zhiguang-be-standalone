@@ -1,5 +1,8 @@
 package com.tongji.agent.context;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.tongji.agent.AgentModel;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.tool.ToolDefinition;
@@ -8,6 +11,7 @@ import com.tongji.agent.tool.ToolRegistry;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 /** 单次模型决策的逻辑输入。槽位顺序与供应商的消息布局相互独立。 */
@@ -38,15 +42,52 @@ public final class ContextEnvelope {
     public enum Mode { ACTION_OR_FINAL, FINAL_ONLY }
 
     public sealed interface Payload {}
-    public record SystemPrompt(String text) implements Payload {}
-    public record ToolCatalog(List<ToolDefinition> tools) implements Payload {
-        public ToolCatalog { tools = List.copyOf(tools); }
+    public record SystemPrompt(String text) implements Payload {
+        public SystemPrompt {
+            if (text == null || text.isBlank()) throw new IllegalArgumentException("系统提示不能为空");
+        }
     }
+
+    static void requireElements(List<?> values, String field) {
+        if (values == null || values.stream().anyMatch(Objects::isNull)) {
+            throw new IllegalArgumentException(field + "及其元素不能为 null");
+        }
+    }
+
+    public record ToolCatalog(List<ToolDefinition> tools, List<String> guidelines) implements Payload {
+        public ToolCatalog(List<ToolDefinition> tools) {
+            this(tools, List.of());
+        }
+
+        public ToolCatalog {
+            requireElements(tools, "工具列表");
+            requireElements(guidelines, "工具指引");
+            if (guidelines.stream().anyMatch(String::isBlank)) throw new IllegalArgumentException("工具指引不能为空白");
+            tools = List.copyOf(tools);
+            guidelines = List.copyOf(guidelines);
+        }
+    }
+
     public record RuntimeState(int step, int remainingDecisions, int remainingToolCalls,
-                               AgentRunState.Status status) implements Payload {}
-    public record OutputContract(Mode mode) implements Payload {}
+                               AgentRunState.Status status) implements Payload {
+        public RuntimeState {
+            if (step < 1 || remainingDecisions < 1 || remainingToolCalls < 0
+                    || remainingToolCalls >= remainingDecisions || status == null) {
+                throw new IllegalArgumentException("Agent 运行状态或决策预算无效");
+            }
+        }
+    }
+
+    public record OutputContract(Mode mode) implements Payload {
+        public OutputContract {
+            if (mode == null) throw new IllegalArgumentException("输出模式不能为空");
+        }
+    }
+
     public record CurrentContext(String question, List<AgentModel.HistoryEntry> history) implements Payload {
         public CurrentContext {
+            if (question == null || question.isBlank()) throw new IllegalArgumentException("用户问题不能为空");
+            requireElements(history, "历史记录");
             history = copyHistory(history);
         }
 
@@ -54,12 +95,16 @@ public final class ContextEnvelope {
         @Override
         public List<AgentModel.HistoryEntry> history() { return copyHistory(history); }
 
+        // 仅供包内投影只读遍历，不得修改或向外传递节点。
+        List<AgentModel.HistoryEntry> historyView() { return history; }
+
         private static List<AgentModel.HistoryEntry> copyHistory(List<AgentModel.HistoryEntry> history) {
             return history.stream().<AgentModel.HistoryEntry>map(entry -> switch (entry) {
                 case AgentModel.UserGuidance guidance -> guidance;
                 case AgentModel.ToolExchange exchange -> {
                     var call = exchange.toolCall();
                     var observation = exchange.observation();
+                    requireElements(observation.images(), "观察图片");
                     yield new AgentModel.ToolExchange(
                             new AgentModel.ToolCall(call.name(), call.arguments().deepCopy()),
                             new ToolRegistry.Observation(observation.data().deepCopy(), List.copyOf(observation.images()),
@@ -70,6 +115,10 @@ public final class ContextEnvelope {
     }
 
     public record Part(Slot slot, Payload payload) {
+        public Part {
+            if (slot == null || payload == null) throw new IllegalArgumentException("上下文槽位和载荷不能为空");
+        }
+
         public Trust trust() { return slot.trust(); }
     }
 
@@ -80,20 +129,21 @@ public final class ContextEnvelope {
     private final RuntimeState runtime;
     private final OutputContract contract;
 
-    public ContextEnvelope(String systemPrompt, List<ToolDefinition> tools, String question,
-                           List<AgentModel.HistoryEntry> history, int decisionCount, AgentRunState.Status status) {
-        if (systemPrompt.isBlank() || question.isBlank() || decisionCount < 0
-                || decisionCount >= AgentRunState.MAX_DECISIONS) {
-            throw new IllegalArgumentException("Agent 决策上下文无效");
+    public ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, CurrentContext current,
+                           RuntimeState runtime, OutputContract contract) {
+        if (prompt == null || current == null || runtime == null || contract == null) {
+            throw new IllegalArgumentException("缺少必要的 Agent 上下文");
         }
-        prompt = new SystemPrompt(systemPrompt);
-        current = new CurrentContext(question, history);
-        // 每次非终止决策只允许一个 action，最后一次必须留给回答。
-        int remaining = AgentRunState.MAX_DECISIONS - decisionCount;
-        runtime = new RuntimeState(decisionCount + 1, remaining, remaining - 1, Objects.requireNonNull(status));
-        boolean allowTools = runtime.remainingToolCalls() > 0 && !tools.isEmpty();
-        contract = new OutputContract(allowTools ? Mode.ACTION_OR_FINAL : Mode.FINAL_ONLY);
-        catalog = allowTools ? new ToolCatalog(tools) : null;
+        boolean valid = switch (contract.mode()) {
+            case ACTION_OR_FINAL -> catalog != null && !catalog.tools().isEmpty() && runtime.remainingToolCalls() > 0;
+            case FINAL_ONLY -> catalog == null;
+        };
+        if (!valid) throw new IllegalArgumentException("工具目录或预算与输出模式不匹配");
+        this.prompt = prompt;
+        this.catalog = catalog;
+        this.current = current;
+        this.runtime = runtime;
+        this.contract = contract;
 
         var slots = new EnumMap<Slot, Payload>(Slot.class);
         slots.put(Slot.SYSTEM_PROMPT, prompt);
@@ -112,4 +162,40 @@ public final class ContextEnvelope {
     public List<AgentModel.HistoryEntry> history() { return current.history(); }
     public RuntimeState runtimeState() { return runtime; }
     public OutputContract outputContract() { return contract; }
+
+    public int imageCount() {
+        return current.historyView().stream()
+                .filter(AgentModel.ToolExchange.class::isInstance)
+                .map(AgentModel.ToolExchange.class::cast)
+                .mapToInt(exchange -> exchange.observation().images().size()).sum();
+    }
+
+    public record PayloadSize(String slotKey, int bytes) {}
+
+    /**
+     * 按紧凑 UTF-8 JSON 统计模型可见逻辑载荷，不含内部执行字段（terminalAnswer、
+     * authorizationRejected）、供应商消息封装与图片像素内容。
+     */
+    public List<PayloadSize> measurePayloadSizes(ObjectMapper mapper) {
+        if (mapper == null) throw new IllegalArgumentException("序列化器不能为空");
+        var writer = mapper.writer().without(SerializationFeature.INDENT_OUTPUT);
+        return parts.stream().map(part -> {
+            Object visible = part.payload() instanceof CurrentContext conversation
+                    ? visibleConversation(conversation) : part.payload();
+            try {
+                return new PayloadSize(part.slot().key(), writer.writeValueAsBytes(visible).length);
+            } catch (JsonProcessingException exception) {
+                throw new IllegalStateException("Agent 上下文载荷无法序列化", exception);
+            }
+        }).toList();
+    }
+
+    private static Map<String, Object> visibleConversation(CurrentContext conversation) {
+        var history = conversation.historyView().stream().map(entry -> switch (entry) {
+            case AgentModel.UserGuidance guidance -> Map.of("message", guidance.message());
+            case AgentModel.ToolExchange exchange -> Map.of("toolCall", exchange.toolCall(),
+                    "observation", Map.of("data", exchange.observation().data(), "images", exchange.observation().images()));
+        }).toList();
+        return Map.of("question", conversation.question(), "history", history);
+    }
 }
