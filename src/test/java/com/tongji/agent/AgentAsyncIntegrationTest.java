@@ -1,7 +1,7 @@
 package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tongji.agent.context.AgentContext;
+import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.tool.GenerateFeedbackReportTool;
 import com.tongji.agent.tool.GetPostMetricsTool;
@@ -123,11 +123,13 @@ class AgentAsyncIntegrationTest {
 
         var call = new AgentModel.ToolCall("generate_feedback_report", mapper.createObjectNode().put("postId", "17"));
         var model = mock(AgentModel.class);
-        when(model.decide(any(AgentContext.class))).thenAnswer(invocation -> {
-            AgentContext context = invocation.getArgument(0);
+        var budgets = new java.util.concurrent.CopyOnWriteArrayList<ContextEnvelope.RuntimeState>();
+        when(model.decide(any(ContextEnvelope.class))).thenAnswer(invocation -> {
+            ContextEnvelope context = invocation.getArgument(0);
             String message = context.question();
             List<AgentModel.HistoryEntry> history = context.history();
             if ("普通请求".equals(message)) return new AgentModel.FinalAnswer("普通请求完成");
+            budgets.add(context.runtimeState());
             if (history.isEmpty()) return call;
             if (history.getLast() instanceof AgentModel.UserGuidance) {
                 return new AgentModel.ToolCall(call.name(), call.arguments().deepCopy().put("focus", "改进建议"));
@@ -206,6 +208,10 @@ class AgentAsyncIntegrationTest {
         var resumed = repository.load(USER_ID, reportRunId).orElseThrow();
         assertThat(resumed.traceId()).isEqualTo(suspended.traceId());
         assertThat(resumed.decisionCount()).isEqualTo(3);
+        assertThat(budgets).containsExactly(
+                new ContextEnvelope.RuntimeState(1, 4, 3, AgentRunState.Status.RUNNING),
+                new ContextEnvelope.RuntimeState(2, 3, 2, AgentRunState.Status.RUNNING),
+                new ContextEnvelope.RuntimeState(3, 2, 1, AgentRunState.Status.RUNNING));
         assertThat(resumed.history()).hasSize(3);
         assertThat(resumed.history().get(1)).isEqualTo(new AgentModel.UserGuidance("优先分析评论中的建议"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_task WHERE user_id = ? AND run_id = ?",
@@ -424,6 +430,7 @@ class AgentAsyncIntegrationTest {
         runIds.add(id);
         repository.create(AgentRunState.queued("查询帖子", USER_ID, id));
         var tools = mock(ToolRegistry.class);
+        when(tools.definitions()).thenReturn(List.of(new ToolDefinition("read_post", "读取正文", List.of())));
         var model = mock(AgentModel.class);
         when(model.decide(matchingContext("查询帖子", List.of()))).thenAnswer(invocation -> {
             expireRunLease(id);
@@ -437,7 +444,7 @@ class AgentAsyncIntegrationTest {
         scheduler.pollRuns();
         await(() -> "completed".equals(snapshot(id).status()));
         assertThat(snapshot(id).answer()).isEqualTo("已恢复");
-        verify(tools).definitions();
+        verify(tools, org.mockito.Mockito.times(2)).definitions();
         org.mockito.Mockito.verifyNoMoreInteractions(tools);
     }
 
@@ -462,6 +469,7 @@ class AgentAsyncIntegrationTest {
                 .thenThrow(new IllegalStateException("模拟保存新进度后中断"))
                 .thenReturn(new AgentModel.FinalAnswer("继续完成"));
         var tools = mock(ToolRegistry.class);
+        when(tools.definitions()).thenReturn(List.of(new ToolDefinition("read_post", "读取正文", List.of())));
         when(tools.invoke(eq(call.name()), any(), any(), anyList())).thenReturn(Optional.of(
                 new ToolResult.Completed(new ToolRegistry.Observation(
                         mapper.createObjectNode().put("title", "正文"), List.of()))));

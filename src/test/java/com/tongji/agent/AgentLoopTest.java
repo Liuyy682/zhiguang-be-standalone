@@ -1,9 +1,10 @@
 package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.tongji.agent.context.AgentContext;
+import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.tool.ToolInvocationContext;
+import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.tool.ToolResult;
 import com.tongji.agent.trace.AgentTraceEvent;
@@ -63,7 +64,7 @@ class AgentLoopTest {
 
     @BeforeEach
     void allowToolExecution() {
-        verify(tools).definitions();
+        when(tools.definitions()).thenReturn(List.of(new ToolDefinition("search", "搜索", List.of())));
         when(tools.invoke(action.name(), action.arguments(), allowed))
                 .thenReturn(Optional.of(new ToolResult.Completed(observation)));
     }
@@ -77,7 +78,7 @@ class AgentLoopTest {
         AgentRunState state = new AgentRunState(REQUEST, USER_ID, run);
         List<List<AgentModel.HistoryEntry>> histories = new ArrayList<>();
         when(model.decide(matchingContext(REQUEST))).thenAnswer(invocation -> {
-            AgentContext context = invocation.getArgument(0);
+            ContextEnvelope context = invocation.getArgument(0);
             List<AgentModel.HistoryEntry> history = context.history();
             histories.add(List.copyOf(history));
             return histories.size() == 4 ? new AgentModel.FinalAnswer("完成") : action;
@@ -103,10 +104,10 @@ class AgentLoopTest {
         assertThat(result).isEqualTo(new AgentLoop.Result("completed", "完成"));
         assertThat(state.status()).isEqualTo(AgentRunState.Status.COMPLETED);
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
-                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
                 Type.MODEL_COMPLETED, Type.TOOL_STARTED,
                 Type.TOOL_COMPLETED, Type.GUIDANCE_APPLIED,
-                Type.MODEL_STARTED, Type.MODEL_COMPLETED,
+                Type.MODEL_STARTED, Type.CONTEXT_BUILT, Type.MODEL_COMPLETED,
                 Type.RUN_COMPLETED);
         assertThat(events.stream().filter(event -> event.type() == Type.RUN_STARTED)).hasSize(1);
         assertThat(events).extracting(AgentTraceEvent::traceId).doesNotContainNull().containsOnly(events.getFirst().traceId());
@@ -119,20 +120,24 @@ class AgentLoopTest {
                 .allSatisfy(event -> assertThat(event.durationMs()).isNotNull().isGreaterThanOrEqualTo(0L));
         assertThat(events.stream().filter(event -> event.type() == Type.GUIDANCE_APPLIED)
                 .map(AgentTraceEvent::guidanceCount).toList()).containsExactly(2);
+        assertThat(events.stream().filter(event -> event.type() == Type.CONTEXT_BUILT)).hasSize(4);
         assertThat(events.stream().filter(event -> event.type() == Type.RUN_COMPLETED)).hasSize(1);
         loop.step(state);
         assertThat(loop.run(state)).isEqualTo(result);
         assertThat(histories).hasSize(4);
         verify(tools, times(3)).invoke(action.name(), action.arguments(), allowed);
+        verify(tools, times(4)).definitions();
         verifyNoMoreInteractions(tools);
     }
 
     @Test
     void resumingDoesNotResetDecisionLimit() {
         AgentRunState state = new AgentRunState(REQUEST, USER_ID, null);
-        when(model.decide(matchingContext(REQUEST))).thenReturn(action);
-        ToolInvocationContext denied = new ToolInvocationContext(USER_ID, false);
-        when(tools.invoke(action.name(), action.arguments(), denied)).thenReturn(Optional.empty());
+        List<ContextEnvelope> contexts = new ArrayList<>();
+        when(model.decide(matchingContext(REQUEST))).thenAnswer(invocation -> {
+            contexts.add(invocation.getArgument(0));
+            return action;
+        });
 
         loop.step(state);
         loop.step(state);
@@ -144,17 +149,24 @@ class AgentLoopTest {
         assertThat(loop.run(state)).isEqualTo(result);
         assertThat(state.decisionCount()).isEqualTo(4);
         assertThat(state.history()).containsExactly(exchange, exchange, exchange);
+        assertThat(contexts).hasSize(4);
+        for (int index = 0; index < contexts.size(); index++) {
+            var runtime = contexts.get(index).runtimeState();
+            assertThat(runtime.step()).isEqualTo(index + 1);
+            assertThat(runtime.remainingDecisions()).isEqualTo(4 - index);
+            assertThat(runtime.remainingToolCalls()).isEqualTo(3 - index);
+        }
         assertThat(events).extracting(AgentTraceEvent::type)
                 .contains(Type.RUN_STEP_LIMIT)
                 .doesNotContain(Type.RUN_COMPLETED, Type.RUN_FAILED);
         assertThat(events.stream().filter(event -> event.type() == Type.RUN_STEP_LIMIT)).hasSize(1);
         assertThat(events).filteredOn(event -> event.type() == Type.TOOL_COMPLETED)
                 .extracting(AgentTraceEvent::outcome)
-                .containsExactly(Outcome.EXECUTED, Outcome.EXECUTED,
-                        Outcome.EXECUTED, Outcome.STEP_LIMIT);
+                .containsExactly(Outcome.EXECUTED, Outcome.EXECUTED, Outcome.EXECUTED);
         verify(model, times(4)).decide(matchingContext(REQUEST));
         verify(tools, times(3)).invoke(action.name(), action.arguments(), allowed);
-        verify(tools).invoke(action.name(), action.arguments(), denied);
+        verify(tools, times(4)).definitions();
+        assertThat(events).filteredOn(event -> event.type() == Type.TOOL_STARTED).hasSize(3);
         verifyNoMoreInteractions(tools);
     }
 
@@ -167,9 +179,9 @@ class AgentLoopTest {
         loop.step(state);
 
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
-                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
                 Type.MODEL_COMPLETED, Type.RUN_COMPLETED);
-        assertThat(events.get(2).outcome()).isEqualTo(Outcome.FINAL_ANSWER);
+        assertThat(events.get(3).outcome()).isEqualTo(Outcome.FINAL_ANSWER);
     }
 
     @Test
@@ -177,7 +189,11 @@ class AgentLoopTest {
         AgentRunState rejected = new AgentRunState(REQUEST, USER_ID, null);
         ToolRegistry.Observation rejection = new ToolRegistry.Observation(
                 JsonNodeFactory.instance.objectNode(), List.of(), null, true);
-        when(model.decide(matchingContext(REQUEST))).thenReturn(action, new AgentModel.FinalAnswer("已拒绝"));
+        when(model.decide(matchingContext(REQUEST))).thenReturn(action).thenAnswer(invocation -> {
+            ContextEnvelope next = invocation.getArgument(0);
+            assertThat(next.runtimeState().remainingToolCalls()).isEqualTo(2);
+            return new AgentModel.FinalAnswer("已拒绝");
+        });
         when(tools.invoke(action.name(), action.arguments(), allowed))
                 .thenReturn(Optional.of(new ToolResult.Completed(rejection)));
 
@@ -213,9 +229,9 @@ class AgentLoopTest {
         assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
                 .isSameAs(modelFailure);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
-                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
                 Type.MODEL_FAILED, Type.RUN_FAILED);
-        assertThat(events.get(2).errorType()).isEqualTo("IllegalArgumentException");
+        assertThat(events.get(3).errorType()).isEqualTo("IllegalArgumentException");
     }
 
     @Test
@@ -226,10 +242,10 @@ class AgentLoopTest {
         assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
                 .isSameAs(toolFailure);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
-                Type.RUN_STARTED, Type.MODEL_STARTED,
+                Type.RUN_STARTED, Type.MODEL_STARTED, Type.CONTEXT_BUILT,
                 Type.MODEL_COMPLETED, Type.TOOL_STARTED,
                 Type.TOOL_FAILED, Type.RUN_FAILED);
-        assertThat(events.get(4).errorType()).isEqualTo("IllegalStateException");
+        assertThat(events.get(5).errorType()).isEqualTo("IllegalStateException");
     }
 
     @Test
@@ -322,6 +338,7 @@ class AgentLoopTest {
         verify(runs, atLeastOnce()).requireRunLease(state.lease());
         verify(runs).complete(state);
         verify(runs).pendingGuidance(USER_ID, state.runId());
+        verify(tools).definitions();
         verifyNoMoreInteractions(runs, tools);
     }
 

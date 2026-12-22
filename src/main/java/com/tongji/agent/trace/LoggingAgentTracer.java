@@ -26,6 +26,11 @@ public class LoggingAgentTracer implements AgentTracer {
         append(line, "outcome", event.outcome());
         append(line, "guidanceCount", event.guidanceCount());
         append(line, "errorType", event.errorType());
+        if (event.type() == AgentTraceEvent.Type.CONTEXT_BUILT) {
+            append(line, "payloadBytes", payloadSizes(event.payloadSizes()));
+            append(line, "totalPayloadBytes", event.totalPayloadBytes());
+            append(line, "imageCount", event.imageCount());
+        }
 
         if (event.type().name().endsWith("_FAILED")) {
             log.warn("{}", line);
@@ -39,6 +44,16 @@ public class LoggingAgentTracer implements AgentTracer {
             return null;
         }
         return SAFE_TOOL_NAME.matcher(toolName).matches() ? toolName : REDACTED_TOOL_NAME;
+    }
+
+    private static String payloadSizes(java.util.List<AgentTraceEvent.PayloadSize> sizes) {
+        return sizes.stream()
+                .map(size -> safePayloadName(size.name()) + ":" + size.bytes())
+                .collect(java.util.stream.Collectors.joining(",", "[", "]"));
+    }
+
+    private static String safePayloadName(String name) {
+        return name != null && SAFE_TOOL_NAME.matcher(name).matches() ? name : "[REDACTED]";
     }
 
     private static void append(StringBuilder line, String key, Object value) {

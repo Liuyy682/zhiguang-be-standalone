@@ -39,13 +39,13 @@ class AgentContextBuilderTest {
                 new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", 12)),
                 new ToolRegistry.Observation(mapper.createObjectNode().put("body", "正文"), List.of()))), 1);
 
-        AgentContext context = builder.build(state);
+        ContextEnvelope context = builder.build(state);
 
         assertEquals("问题", context.question());
-        assertEquals(1, context.decisionCount());
-        assertEquals(AgentRunState.MAX_DECISIONS - 1, context.remainingDecisions());
+        assertEquals(2, context.runtimeState().step());
+        assertEquals(AgentRunState.MAX_DECISIONS - 1, context.runtimeState().remainingDecisions());
         assertEquals(List.of(tool), context.toolDefinitions());
-        assertTrue(context.systemPrompt().endsWith("- `read_post`：读取正文\n  参数：无。\n"));
+        assertTrue(!context.systemPrompt().contains("read_post"));
         assertEquals(List.of(AgentModel.UserGuidance.class, AgentModel.ToolExchange.class),
                 context.history().stream().map(Object::getClass).toList());
         assertEquals("补充指示", ((AgentModel.UserGuidance) context.history().get(0)).message());
@@ -61,7 +61,7 @@ class AgentContextBuilderTest {
         var state = state(List.of(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post", arguments),
                 new ToolRegistry.Observation(data, images, "报告", false))), 1);
 
-        AgentContext context = builder.build(state);
+        ContextEnvelope context = builder.build(state);
         images.clear();
         arguments.put("postId", 99);
         data.put("body", "源状态修改");
@@ -77,20 +77,49 @@ class AgentContextBuilderTest {
         AgentModel.ToolExchange source = (AgentModel.ToolExchange) state.history().get(0);
         assertEquals(99, source.toolCall().arguments().path("postId").asInt());
         assertEquals("源状态修改", source.observation().data().path("body").asText());
+        var reread = (AgentModel.ToolExchange) context.history().get(0);
+        assertEquals(12, reread.toolCall().arguments().path("postId").asInt());
+        assertEquals("原文", reread.observation().data().path("body").asText());
         assertNotSame(source.observation().data(), snapshot.observation().data());
         assertThrows(UnsupportedOperationException.class, () -> context.history().clear());
         assertThrows(UnsupportedOperationException.class, () -> context.toolDefinitions().clear());
     }
 
     @Test
-    void reportsFirstAndLastDecisionBudgets() {
-        AgentContext first = builder.build(state(List.of(), 0));
-        AgentContext last = builder.build(state(List.of(), 3));
+    void matchesProtocolOrderAndTrust() {
+        assertEquals(List.of("system_prompt:POLICY", "tool_catalog:CAPABILITY", "skill_catalog:CAPABILITY",
+                        "agent_catalog:CAPABILITY", "execution_context:HOST_STATE", "focus:HOST_STATE",
+                        "memory_context:REFERENCE", "environment_context:REFERENCE", "reference_context:REFERENCE",
+                        "current_context:CONVERSATION", "runtime_state:HOST_STATE", "output_contract:POLICY"),
+                java.util.Arrays.stream(ContextEnvelope.Slot.values())
+                        .map(slot -> slot.key() + ":" + slot.trust()).toList());
+    }
 
-        assertEquals(0, first.decisionCount());
-        assertEquals(AgentRunState.MAX_DECISIONS, first.remainingDecisions());
-        assertEquals(3, last.decisionCount());
-        assertEquals(1, last.remainingDecisions());
+    @Test
+    void rebuildsOnlyAvailableSlotsForEachDecision() {
+        for (int count = 0; count < 4; count++) {
+            var context = builder.build(state(List.of(), count));
+            assertEquals("1.0", context.schemaVersion());
+            assertEquals(new ContextEnvelope.RuntimeState(count + 1, 4 - count, 3 - count,
+                    AgentRunState.Status.RUNNING), context.runtimeState());
+            boolean last = count == 3;
+            assertEquals(last ? ContextEnvelope.Mode.FINAL_ONLY : ContextEnvelope.Mode.ACTION_OR_FINAL,
+                    context.outputContract().mode());
+            assertEquals(last ? List.of() : List.of(tool), context.toolDefinitions());
+            assertEquals(last
+                            ? List.of("system_prompt", "current_context", "runtime_state", "output_contract")
+                            : List.of("system_prompt", "tool_catalog", "current_context", "runtime_state", "output_contract"),
+                    context.parts().stream().map(part -> part.slot().key()).toList());
+            assertThrows(UnsupportedOperationException.class, () -> context.parts().clear());
+        }
+        assertThrows(IllegalArgumentException.class, () -> builder.build(state(List.of(), 4)));
+    }
+
+    @Test
+    void emptyRegistryOmitsCatalogAndDisallowsActions() {
+        var context = new AgentContextBuilder(mock(ToolRegistry.class)).build(state(List.of(), 0));
+        assertEquals(ContextEnvelope.Mode.FINAL_ONLY, context.outputContract().mode());
+        assertTrue(context.parts().stream().noneMatch(part -> part.slot() == ContextEnvelope.Slot.TOOL_CATALOG));
     }
 
     private static AgentRunState state(List<AgentModel.HistoryEntry> history, int decisions) {

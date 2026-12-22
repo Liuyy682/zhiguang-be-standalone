@@ -1,6 +1,7 @@
 package com.tongji.agent;
 
 import com.tongji.agent.context.AgentContextBuilder;
+import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.tool.ToolResult;
@@ -161,8 +162,14 @@ public class AgentLoop {
         emit(state, step, Type.MODEL_STARTED, null, null, null, null, null);
         long started = System.nanoTime();
         AgentModel.Decision decision;
+        ContextEnvelope context;
         try {
-            var context = contextBuilder.build(state);
+            context = contextBuilder.build(state);
+            try {
+                tracer.record(AgentTraceEvent.contextBuilt(state.traceId(), state.runId(), step, context));
+            } catch (RuntimeException ignored) {
+                // 统计或输出 Trace 失败不能影响本轮决策。
+            }
             decision = model.decide(context);
         } catch (RuntimeException failure) {
             emit(state, step, Type.MODEL_FAILED, elapsed(started), null, null, null, failure);
@@ -176,6 +183,10 @@ public class AgentLoop {
         }
 
         emit(state, step, Type.MODEL_COMPLETED, elapsed(started), null, Outcome.TOOL_CALL, null, null);
+        if (context.outputContract().mode() == ContextEnvelope.Mode.FINAL_ONLY) {
+            state.markStepLimit();
+            return;
+        }
         invokeTool(state, step, (AgentModel.ToolCall) decision);
     }
 

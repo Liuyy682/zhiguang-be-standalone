@@ -8,7 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.context.AgentContext;
+import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.context.ContextProjector;
 import com.tongji.agent.tool.ToolRegistry;
 import org.springframework.stereotype.Component;
@@ -31,7 +31,7 @@ public class AgentModel {
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     }
 
-    public Decision decide(AgentContext context) {
+    public Decision decide(ContextEnvelope context) {
         var request = projector.project(context);
         final String content;
         try {

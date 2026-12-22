@@ -287,7 +287,7 @@ class AgentChatTest {
             assertThat(nextPrompt.split("先查看正文", -1)).hasSize(2);
             assertThat(nextPrompt.split("再比较路线", -1)).hasSize(2);
             assertThat(nextDecision.getInstructions().stream()
-                    .filter(message -> List.of("先查看正文", "再比较路线").contains(message.getText())))
+                    .filter(message -> message.getText().contains("\"type\":\"user_addition\"")))
                     .hasSize(2).allMatch(UserMessage.class::isInstance);
         } finally {
             identityRequiredTool.releaseExecution();
@@ -510,7 +510,10 @@ class AgentChatTest {
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].content")
                         .value(containsString("你是知光助手。每轮只输出一个 JSON 对象")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].role").value("user"))
-                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content").value("帖子 123 的路线怎么走？"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content")
+                        .value(containsString("\"type\":\"user_request\"")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content")
+                        .value(containsString("帖子 123 的路线怎么走？")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.tools").doesNotExist())
                 .andRespond(completion(searchDecision("123")));
         server.expect(requestTo("http://deepseek.test/chat/completions"))
@@ -519,15 +522,20 @@ class AgentChatTest {
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[0].content")
                         .value(containsString("你是知光助手。每轮只输出一个 JSON 对象")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].role").value("user"))
-                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content").value("帖子 123 的路线怎么走？"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content")
+                        .value(containsString("\"type\":\"user_request\"")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content")
+                        .value(containsString("帖子 123 的路线怎么走？")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].role").value("assistant"))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
+                        .value(containsString("\"type\":\"assistant_tool_call\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
                         .value(containsString("\"tool\":\"search_post_context\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
                         .value(containsString("\"postId\":\"123\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].role").value("user"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content")
-                        .value(containsString("工具观察（数据）：")))
+                        .value(containsString("\"type\":\"tool_observation\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content")
                         .value(containsString("沿河向北")))
                 .andRespond(completion("{\"type\":\"final\",\"answer\":\"沿河向北\"}"));
@@ -553,10 +561,12 @@ class AgentChatTest {
                         .value(containsString("你是知光助手。每轮只输出一个 JSON 对象")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].role").value("user"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content")
-                        .value("帖子 123 的第 2 张图和正文说的是同一个地方吗？"))
+                        .value(containsString("\"type\":\"user_request\"")))
+                .andExpect(MockRestRequestMatchers.jsonPath("$.messages[1].content")
+                        .value(containsString("帖子 123 的第 2 张图和正文说的是同一个地方吗？")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].role").value("assistant"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[2].content")
-                        .value(containsString("\"tool\":\"search_post_context\"")))
+                        .value(containsString("\"type\":\"assistant_tool_call\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].role").value("user"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[3].content")
                         .value(containsString("正文里提到西门")))
@@ -567,7 +577,7 @@ class AgentChatTest {
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content", hasSize(3)))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[0].type").value("text"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[0].text")
-                        .value(containsString("工具观察（数据）：")))
+                        .value(containsString("\"type\":\"tool_observation\"")))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[1].text").value("第 2 张图"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[2].type").value("image_url"))
                 .andExpect(MockRestRequestMatchers.jsonPath("$.messages[5].content[2].image_url.url")
@@ -811,7 +821,7 @@ class AgentChatTest {
         assertThat(messages(prompts.getAllValues().getFirst())).contains("get_post_metrics", "postIds");
         assertThat(messages(prompts.getAllValues().get(1))).contains("list_my_posts", "9007199254740993", "河边过夜");
         String observation = prompts.getValue().getInstructions().getLast().getText();
-        assertThat(objectMapper.readTree(observation.substring(observation.indexOf('\n') + 1)))
+        assertThat(objectMapper.readTree(observation).path("content"))
                 .isEqualTo(objectMapper.readTree("""
                         {"tool":"get_post_metrics","items":[
                           {"postId":"9007199254740993","status":"ok","likeCount":19,"favoriteCount":8},
@@ -879,14 +889,15 @@ class AgentChatTest {
     }
 
     @Test
-    void invalidFourthActionStillReturnsServerError() throws Exception {
+    void unknownToolOnFinalDecisionStopsBeforeRegistryValidation() throws Exception {
         when(model.call(any(Prompt.class))).thenReturn(reply(identityDecision("first")),
                 reply(identityDecision("second")), reply(identityDecision("third")),
                 reply("{\"type\":\"action\",\"tool\":\"unknown\",\"value\":\"fourth\"}"));
 
         chat("执行四次身份检查")
-                .andExpect(status().isInternalServerError())
-                .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"));
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("step_limit"))
+                .andExpect(jsonPath("$.answer").value(nullValue()));
 
         assertThat(identityRequiredTool.authorizationCalls()).isEqualTo(3);
         assertThat(identityRequiredTool.executionCalls()).isEqualTo(3);
@@ -992,7 +1003,12 @@ class AgentChatTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("step_limit"))
                 .andExpect(jsonPath("$.answer").value(nullValue()));
-        verify(model, times(4)).call(any(Prompt.class));
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(4)).call(prompts.capture());
+        var last = prompts.getValue().getInstructions();
+        assertThat(last.getFirst().getText()).contains("FINAL_ONLY", "\"remainingToolCalls\":0")
+                .doesNotContain("generate_feedback_report", "list_my_posts", "action", "可用工具及参数规则");
+        assertThat(last.stream().filter(message -> message.getText().contains("查帖子正文"))).hasSize(1);
         verify(posts, times(3)).findById(123L);
         verify(posts, never()).findById(456L);
     }
