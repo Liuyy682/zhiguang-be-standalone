@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import static com.tongji.agent.DecisionFixtures.outcome;
+
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -62,7 +64,7 @@ class AgentBudgetFailureTest {
         when(model.decide(any())).thenAnswer(call -> {
             ContextEnvelope envelope = call.getArgument(0);
             assertThat(envelope.toolDefinitions()).extracting(ToolDefinition::name).containsExactly("read_result");
-            return new AgentModel.ToolCall("get_post_images", mapper.createObjectNode());
+            return outcome(new AgentModel.ToolCall("get_post_images", mapper.createObjectNode()));
         });
         assertThatThrownBy(() -> loop.step(state)).hasMessage("模型返回了无效的 Agent 决策");
         assertThat(state.decisionCount()).isZero();

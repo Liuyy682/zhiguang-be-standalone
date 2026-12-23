@@ -32,6 +32,11 @@ public class LoggingAgentTracer implements AgentTracer {
         append(line, "outcome", event.outcome());
         append(line, "guidanceCount", event.guidanceCount());
         append(line, "errorType", safeToolName(event.errorType()));
+        if (event.type() == AgentTraceEvent.Type.MODEL_COMPLETED) {
+            append(line, "promptTokens", event.promptTokens());
+            append(line, "completionTokens", event.completionTokens());
+            append(line, "cachedPromptTokens", event.cachedPromptTokens());
+        }
         if (event.type() == AgentTraceEvent.Type.CONTEXT_BUILT
                 || event.type() == AgentTraceEvent.Type.CONTEXT_BUDGET_EXCEEDED) {
             append(line, "payloadBytes", payloadSizes(event.payloadSizes()));

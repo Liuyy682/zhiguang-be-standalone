@@ -1,10 +1,10 @@
 package com.tongji.agent;
 
 import com.tongji.agent.tool.PostImagesTool;
-import org.springframework.ai.chat.client.ChatClient;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.tongji.agent.context.ContextProjector.ProjectedRequest;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.UserMessage;
-import org.springframework.ai.deepseek.DeepSeekChatOptions;
 import org.springframework.ai.deepseek.api.DeepSeekApi.ChatCompletionMessage;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClientException;
@@ -17,30 +17,16 @@ import java.util.Map;
 @Component
 public class AgentCompletionClient {
 
-    private final ChatClient chatClient;
-    private final AgentVisionClient visionClient;
+    private final AgentVisionClient nativeClient;
     private final AgentReportClient reportClient;
 
-    public AgentCompletionClient(ChatClient chatClient, AgentVisionClient visionClient, AgentReportClient reportClient) {
-        this.chatClient = chatClient;
-        this.visionClient = visionClient;
+    public AgentCompletionClient(AgentVisionClient nativeClient, AgentReportClient reportClient) {
+        this.nativeClient = nativeClient;
         this.reportClient = reportClient;
     }
 
-    public String completeText(List<Message> messages) {
-        return chatClient.prompt()
-                .messages(messages)
-                .options(DeepSeekChatOptions.builder()
-                        .model("deepseek-flash")
-                        .maxTokens(4096)
-                        .internalToolExecutionEnabled(false)
-                        .build())
-                .call()
-                .content();
-    }
-
-    public String completeVision(List<ChatCompletionMessage> messages) {
-        return visionClient.complete(messages);
+    JsonNode complete(ProjectedRequest request) {
+        return nativeClient.call(request);
     }
 
     /** 视觉请求失败时仅回退一次，文本请求沿用同一任务的剩余时间。 */

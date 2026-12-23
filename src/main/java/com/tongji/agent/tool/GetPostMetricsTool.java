@@ -31,7 +31,7 @@ public class GetPostMetricsTool implements AgentTool<GetPostMetricsTool.Argument
                     "postIds",
                     "array",
                     "必填，1 到 20 个十进制正整数帖子 ID 字符串；不得传 JSON 数字。",
-                    true)));
+                    true, "string")));
 
     private final KnowPostMapper knowPostMapper;
     private final CounterService counterService;

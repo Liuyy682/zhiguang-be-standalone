@@ -109,7 +109,8 @@ public class ContextBudgetManager {
             var next = (ToolExchange) history.get(j);
             var a = first.observation();
             var b = next.observation();
-            if (first.toolCall().equals(next.toolCall()) && a.data().equals(b.data())
+            if (first.toolCall().name().equals(next.toolCall().name())
+                    && first.toolCall().arguments().equals(next.toolCall().arguments()) && a.data().equals(b.data())
                     && a.images().equals(b.images()) && a.authorizationRejected() == b.authorizationRejected()) return j;
         }
         return -1;

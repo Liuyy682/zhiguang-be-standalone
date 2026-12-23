@@ -18,6 +18,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -190,8 +191,11 @@ public class AgentLoop {
         emit(state, step, Type.MODEL_STARTED, null, null, null, null, null);
         long started = System.nanoTime();
         AgentModel.Decision decision;
+        AgentModel.UsageMetrics usage;
         try {
-            decision = model.decide(context);
+            var outcome = model.decide(context);
+            decision = outcome.decision();
+            usage = outcome.usage();
             if (decision instanceof AgentModel.ToolCall call
                     && context.outputContract().mode() == ContextEnvelope.Mode.ACTION_OR_FINAL
                     && context.toolDefinitions().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
@@ -208,12 +212,12 @@ public class AgentLoop {
         }
         if (decision instanceof AgentModel.FinalAnswer finalAnswer) {
             state.incrementDecisionCount();
-            emit(state, step, Type.MODEL_COMPLETED, elapsed(started), null, Outcome.FINAL_ANSWER, null, null);
+            modelCompleted(state, step, elapsed(started), Outcome.FINAL_ANSWER, usage);
             state.complete(finalAnswer.answer());
             return;
         }
 
-        emit(state, step, Type.MODEL_COMPLETED, elapsed(started), null, Outcome.TOOL_CALL, null, null);
+        modelCompleted(state, step, elapsed(started), Outcome.TOOL_CALL, usage);
         if (context.outputContract().mode() == ContextEnvelope.Mode.FINAL_ONLY) {
             state.markStepLimit();
             return;
@@ -288,10 +292,21 @@ public class AgentLoop {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
     }
 
+    private void modelCompleted(AgentRunState state, int step, long duration, Outcome outcome,
+                                AgentModel.UsageMetrics usage) {
+        recordEvent(new AgentTraceEvent(state.traceId(), state.runId(), step, Type.MODEL_COMPLETED, Instant.now(),
+                duration, null, outcome, null, null, List.of(), null, null, null,
+                usage.promptTokens(), usage.completionTokens(), usage.cachedPromptTokens()));
+    }
+
     private void emit(AgentRunState state, int step, Type type, Long durationMs, String toolName,
                       Outcome outcome, Integer guidanceCount, RuntimeException failure) {
         var event = new AgentTraceEvent(state.traceId(), state.runId(), step, type, Instant.now(),
                 durationMs, toolName, outcome, guidanceCount, failure == null ? null : failure.getClass().getSimpleName());
+        recordEvent(event);
+    }
+
+    private void recordEvent(AgentTraceEvent event) {
         try {
             tracer.record(event);
         } catch (RuntimeException ignored) {

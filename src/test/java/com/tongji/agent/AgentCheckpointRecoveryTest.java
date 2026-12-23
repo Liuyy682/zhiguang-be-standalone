@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import static com.tongji.agent.DecisionFixtures.outcome;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.tongji.agent.tool.PostImagesTool;
@@ -76,7 +78,7 @@ class AgentCheckpointRecoveryTest {
         when(tools.invoke(eq(comments.name()), eq(comments.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(replies)));
         var model = mock(AgentModel.class);
-        when(model.decide(matchingContext(state.message()))).thenReturn(post, comments)
+        when(model.decide(matchingContext(state.message()))).thenReturn(outcome(post), outcome(comments))
                 .thenThrow(new IllegalStateException("模型不可用"));
         var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
         assertThatThrownBy(() -> loop.run(state)).hasMessage("模型不可用");
@@ -91,7 +93,7 @@ class AgentCheckpointRecoveryTest {
         List<AgentModel.HistoryEntry> history = List.of(new AgentModel.ToolExchange(post, body),
                 new AgentModel.ToolExchange(comments, replies));
         var next = mock(AgentModel.class);
-        when(next.decide(matchingContext("分析帖子", history))).thenReturn(new AgentModel.FinalAnswer("分析完成"));
+        when(next.decide(matchingContext("分析帖子", history))).thenReturn(outcome(new AgentModel.FinalAnswer("分析完成")));
         var resumed = new AgentLoop(next, tools, event -> { }, fresh, new AgentContextBuilder(tools));
         var result = resumed.run(restored);
         var completed = fresh.load(USER_ID, runId).orElseThrow();
@@ -152,7 +154,7 @@ class AgentCheckpointRecoveryTest {
         var state = create("权限");
         AgentModel.ToolCall call = new AgentModel.ToolCall("probe", JsonNodeFactory.instance.objectNode());
         AgentModel model = mock(AgentModel.class);
-        when(model.decide(matchingContext("权限"))).thenReturn(call);
+        when(model.decide(matchingContext("权限"))).thenReturn(outcome(call));
         ToolRegistry tools = mock(ToolRegistry.class);
         when(tools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("probe", "探测", List.of())));
         when(tools.invoke(eq(call.name()), eq(call.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC)))
@@ -183,7 +185,7 @@ class AgentCheckpointRecoveryTest {
         AgentModel model = mock(AgentModel.class);
         ToolRegistry checkpointTools = mock(ToolRegistry.class);
         when(checkpointTools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("read_post", "读取", List.of())));
-        when(model.decide(matchingContext("终态"))).thenReturn(new AgentModel.FinalAnswer("结束"));
+        when(model.decide(matchingContext("终态"))).thenReturn(outcome(new AgentModel.FinalAnswer("结束")));
         new AgentLoop(model, checkpointTools, event -> { }, repository, new AgentContextBuilder(checkpointTools)).step(state);
         AgentRunState completed = repository.load(USER_ID, runId).orElseThrow();
         assertThat(completed.status()).isEqualTo(AgentRunState.Status.COMPLETED);

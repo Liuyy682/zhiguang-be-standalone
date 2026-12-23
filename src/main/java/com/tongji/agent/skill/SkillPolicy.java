@@ -39,16 +39,17 @@ public record SkillPolicy(List<ToolDefinition> tools, Map<String, List<String>> 
                 guides.put(skill.name(), new ActivatedGuide(skill.name(), skill.instructions()));
             }
         }
-        boolean canLoad = !budget.finalOnly() && budget.loads() > 0 && names.contains(ReadSkillTool.NAME)
-                && registry.publicTools().contains(ReadSkillTool.NAME) && access.size() > guides.size();
+        boolean loaderAllowed = names.contains(ReadSkillTool.NAME) && registry.publicTools().contains(ReadSkillTool.NAME);
+        boolean canLoad = loaderAllowed && !budget.finalOnly() && budget.loads() > 0 && access.size() > guides.size();
         if (!canLoad) visible.remove(ReadSkillTool.NAME);
         List<ToolDefinition> tools = budget.finalOnly() ? List.of()
                 : candidates.stream().filter(t -> visible.contains(t.name())).toList();
         var entries = registry.skills().stream()
-                .filter(s -> !tools.isEmpty() && access.containsKey(s.name()) && (canLoad || active.contains(s.name())))
-                .map(s -> new SkillEntry(s.name(), s.description(), active.contains(s.name()))).toList();
+                .filter(s -> access.containsKey(s.name()) && (loaderAllowed || active.contains(s.name())))
+                .map(s -> new SkillEntry(s.name(), s.description())).toList();
         var instructions = active.stream().filter(guides::containsKey).map(guides::get).toList();
-        var catalog = entries.isEmpty() && instructions.isEmpty() ? null : new SkillCatalog(entries, instructions);
+        var catalog = entries.isEmpty() && instructions.isEmpty() ? null : new SkillCatalog(entries,
+                instructions.stream().map(ActivatedGuide::name).toList(), instructions);
         return new SkillPolicy(tools, canLoad ? Map.copyOf(access) : Map.of(), catalog, canLoad ? budget.loads() : 0);
     }
 }

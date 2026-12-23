@@ -23,13 +23,16 @@ public record AgentTraceEvent(
         List<PayloadSize> payloadSizes,
         Long totalPayloadBytes,
         Integer imageCount,
-        ContextEnvelope.BudgetSummary budgetSummary) {
+        ContextEnvelope.BudgetSummary budgetSummary,
+        Integer promptTokens,
+        Integer completionTokens,
+        Integer cachedPromptTokens) {
 
     public AgentTraceEvent(UUID traceId, UUID runId, int step, Type type, Instant timestamp,
                            Long durationMs, String toolName, Outcome outcome, Integer guidanceCount,
                            String errorType, List<PayloadSize> sizes, Integer total, Integer images) {
         this(traceId, runId, step, type, timestamp, durationMs, toolName, outcome, guidanceCount,
-                errorType, sizes, total == null ? null : total.longValue(), images, null);
+                errorType, sizes, total == null ? null : total.longValue(), images, null, null, null, null);
     }
 
     public AgentTraceEvent(UUID traceId, UUID runId, int step, Type type, Instant timestamp,
@@ -49,7 +52,7 @@ public record AgentTraceEvent(
                 .map(size -> new PayloadSize(size.slotKey(), size.bytes())).toList();
         long totalBytes = sizes.stream().mapToLong(PayloadSize::bytes).reduce(0L, Math::addExact);
         return new AgentTraceEvent(traceId, runId, step, Type.CONTEXT_BUILT, Instant.now(), null, null, null,
-                null, null, sizes, totalBytes, envelope.imageCount(), null);
+                null, null, sizes, totalBytes, envelope.imageCount(), null, null, null, null);
     }
 
     public static AgentTraceEvent contextBudgetExceeded(UUID traceId, UUID runId, int step,
@@ -61,7 +64,7 @@ public record AgentTraceEvent(
                                                ContextEnvelope.BudgetSummary summary) {
         var sizes = summary.slotPayloadSizes().stream().map(s -> new PayloadSize(s.slotKey(), s.bytes())).toList();
         return new AgentTraceEvent(traceId, runId, step, type, Instant.now(), null, null, null, null, null,
-                sizes, summary.finalPayloadBytes(), summary.finalImageCount(), summary);
+                sizes, summary.finalPayloadBytes(), summary.finalImageCount(), summary, null, null, null);
     }
 
     public AgentTraceEvent {

@@ -1,123 +1,66 @@
 package com.tongji.agent;
 
-import org.springframework.ai.deepseek.api.DeepSeekApi;
-import org.springframework.ai.model.SimpleApiKey;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.tongji.agent.context.ContextProjector.ProjectedRequest;
 import org.springframework.ai.model.deepseek.autoconfigure.DeepSeekChatProperties;
 import org.springframework.ai.model.deepseek.autoconfigure.DeepSeekConnectionProperties;
 import org.springframework.ai.retry.NonTransientAiException;
 import org.springframework.ai.retry.TransientAiException;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.http.ResponseEntity;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.util.function.SingletonSupplier;
 import org.springframework.web.client.ResponseErrorHandler;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
-import org.springframework.web.reactive.function.client.WebClient;
 
-import java.util.List;
-import java.util.Objects;
+import java.nio.charset.StandardCharsets;
 import java.util.function.Supplier;
 
+/** 主循环文本和图文共用同一原生传输。 */
 @Component
 public class AgentVisionClient {
-
     static final String MODEL = "deepseek-flash";
     static final int MAX_TOKENS = 4096;
 
-    private final Supplier<DeepSeekApi> deepSeekApi;
+    private final Supplier<RestClient> client;
+    private final String path;
 
     @Autowired
-    public AgentVisionClient(
-            DeepSeekChatProperties chatProperties,
-            DeepSeekConnectionProperties connectionProperties,
-            ObjectProvider<RestClient.Builder> restClientBuilder,
-            ObjectProvider<WebClient.Builder> webClientBuilder,
-            ResponseErrorHandler responseErrorHandler) {
-        this.deepSeekApi = SingletonSupplier.of(() -> createDeepSeekApi(
-                Objects.requireNonNull(chatProperties),
-                Objects.requireNonNull(connectionProperties),
-                restClientBuilder.getIfAvailable(RestClient::builder),
-                webClientBuilder.getIfAvailable(WebClient::builder),
-                Objects.requireNonNull(responseErrorHandler)));
+    public AgentVisionClient(DeepSeekChatProperties chat, DeepSeekConnectionProperties connection,
+                             ObjectProvider<RestClient.Builder> builders, ResponseErrorHandler errors) {
+        path = chat.getCompletionsPath();
+        client = SingletonSupplier.of(() -> {
+            String url = StringUtils.hasText(chat.getBaseUrl()) ? chat.getBaseUrl() : connection.getBaseUrl();
+            String key = StringUtils.hasText(chat.getApiKey()) ? chat.getApiKey() : connection.getApiKey();
+            if (!StringUtils.hasText(path)) throw new IllegalStateException("DeepSeek 请求路径未配置");
+            if (!StringUtils.hasText(url) || !StringUtils.hasText(key)) {
+                throw new IllegalStateException("DeepSeek 服务地址或密钥未配置");
+            }
+            return builders.getIfAvailable(RestClient::builder).baseUrl(url)
+                    .defaultHeaders(headers -> headers.setBearerAuth(key)).defaultStatusHandler(errors).build();
+        });
     }
 
-    AgentVisionClient(DeepSeekApi deepSeekApi) {
-        DeepSeekApi api = Objects.requireNonNull(deepSeekApi);
-        this.deepSeekApi = SingletonSupplier.of(() -> api);
+    AgentVisionClient(RestClient client, String path) {
+        this.client = () -> client;
+        this.path = path;
     }
 
-    String complete(List<DeepSeekApi.ChatCompletionMessage> messages) {
-        Objects.requireNonNull(messages, "messages");
-        DeepSeekApi.ChatCompletionRequest request = new DeepSeekApi.ChatCompletionRequest(
-                List.copyOf(messages), MODEL, null, MAX_TOKENS, null, null, null,
-                false, null, null, null, null, null, null);
-
-        final ResponseEntity<DeepSeekApi.ChatCompletion> response;
+    JsonNode call(ProjectedRequest request) {
+        var body = request.input().objectNode().put("model", MODEL).put("max_tokens", MAX_TOKENS).put("stream", false);
+        body.putObject("thinking").put("type", "disabled");
+        body.setAll(request.input());
         try {
-            response = deepSeekApi.get().chatCompletionEntity(request);
-        } catch (RestClientException exception) {
-            throw new VisionRequestException("DeepSeek vision request failed", exception);
-        } catch (NonTransientAiException | TransientAiException exception) {
-            throw new VisionRequestException("DeepSeek vision request failed", exception);
-        }
-
-        DeepSeekApi.ChatCompletion completion = response == null ? null : response.getBody();
-        if (completion == null || completion.choices() == null || completion.choices().isEmpty()) {
-            throw new VisionRequestException("DeepSeek vision response contained no choices");
-        }
-
-        DeepSeekApi.ChatCompletion.Choice choice = completion.choices().get(0);
-        if (choice == null || choice.finishReason() == DeepSeekApi.ChatCompletionFinishReason.CONTENT_FILTER) {
-            throw new VisionRequestException("DeepSeek declined the vision request");
-        }
-        DeepSeekApi.ChatCompletionMessage message = choice.message();
-        if (message == null || !StringUtils.hasText(message.content())) {
-            throw new VisionRequestException("DeepSeek vision response contained no answer");
-        }
-        return message.content();
-    }
-
-    private static DeepSeekApi createDeepSeekApi(
-            DeepSeekChatProperties chatProperties,
-            DeepSeekConnectionProperties connectionProperties,
-            RestClient.Builder restClientBuilder,
-            WebClient.Builder webClientBuilder,
-            ResponseErrorHandler responseErrorHandler) {
-        String baseUrl = StringUtils.hasText(chatProperties.getBaseUrl())
-                ? chatProperties.getBaseUrl()
-                : connectionProperties.getBaseUrl();
-        String apiKey = StringUtils.hasText(chatProperties.getApiKey())
-                ? chatProperties.getApiKey()
-                : connectionProperties.getApiKey();
-        if (!StringUtils.hasText(baseUrl)) {
-            throw new IllegalStateException("DeepSeek base URL must be set");
-        }
-        if (!StringUtils.hasText(apiKey)) {
-            throw new IllegalStateException("DeepSeek API key must be set");
-        }
-
-        return DeepSeekApi.builder()
-                .baseUrl(baseUrl)
-                .apiKey(new SimpleApiKey(apiKey))
-                .completionsPath(chatProperties.getCompletionsPath())
-                .betaPrefixPath(chatProperties.getBetaPrefixPath())
-                .restClientBuilder(restClientBuilder)
-                .webClientBuilder(webClientBuilder)
-                .responseErrorHandler(responseErrorHandler)
-                .build();
-    }
-
-    public static class VisionRequestException extends RuntimeException {
-
-        public VisionRequestException(String message) {
-            super(message);
-        }
-
-        public VisionRequestException(String message, Throwable cause) {
-            super(message, cause);
+            return client.get().post().uri(path).contentType(MediaType.APPLICATION_JSON)
+                    .body(body.toString().getBytes(StandardCharsets.UTF_8)).retrieve().body(JsonNode.class);
+        } catch (RestClientException | NonTransientAiException | TransientAiException failure) {
+            if (request.hasImages()) throw new VisionRequestException();
+            throw new IllegalStateException("DeepSeek 请求失败");
         }
     }
+
+    static class VisionRequestException extends RuntimeException {}
 }

@@ -68,11 +68,13 @@ public final class ContextEnvelope {
         }
     }
 
-    public record SkillEntry(String name, String description, boolean activated) {}
+    public record SkillEntry(String name, String description) {}
     public record ActivatedGuide(String name, String instructions) {}
-    public record SkillCatalog(List<SkillEntry> skills, List<ActivatedGuide> activeGuides) implements Payload {
+    public record SkillCatalog(List<SkillEntry> catalog, List<String> activatedSkills,
+                               List<ActivatedGuide> activeGuides) implements Payload {
         public SkillCatalog {
-            skills = List.copyOf(skills);
+            catalog = List.copyOf(catalog);
+            activatedSkills = List.copyOf(activatedSkills);
             activeGuides = List.copyOf(activeGuides);
         }
     }
@@ -121,7 +123,7 @@ public final class ContextEnvelope {
                     var observation = exchange.observation();
                     requireElements(observation.images(), "观察图片");
                     yield new AgentModel.ToolExchange(
-                            new AgentModel.ToolCall(call.name(), call.arguments().deepCopy()),
+                            new AgentModel.ToolCall(call.callId(), call.name(), call.arguments().deepCopy()),
                             new ToolRegistry.Observation(observation.data().deepCopy(), List.copyOf(observation.images()),
                                     observation.terminalAnswer(), observation.authorizationRejected()));
                 }

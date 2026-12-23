@@ -2,6 +2,7 @@ package com.tongji.agent;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -31,45 +32,63 @@ public class AgentModel {
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     }
 
-    public Decision decide(ContextEnvelope context) {
-        var request = projector.project(context);
-        final String content;
-        try {
-            content = switch (request) {
-                case ContextProjector.TextRequest text -> completionClient.completeText(text.messages());
-                case ContextProjector.VisionRequest vision -> completionClient.completeVision(vision.messages());
-            };
-        } catch (AgentVisionClient.VisionRequestException exception) {
-            return new FinalAnswer(VISION_FAILURE_ANSWER);
+    public record UsageMetrics(Integer promptTokens, Integer completionTokens, Integer cachedPromptTokens) {
+        static UsageMetrics from(JsonNode usage) {
+            Integer hit = tokens(usage.path("prompt_cache_hit_tokens"));
+            return new UsageMetrics(tokens(usage.path("prompt_tokens")), tokens(usage.path("completion_tokens")),
+                    hit != null ? hit : tokens(usage.path("prompt_tokens_details").path("cached_tokens")));
         }
 
-        ObjectNode decision = readDecision(content);
-        String type = requireText(decision, "type");
-        if ("final".equals(type) && decision.size() == 2) {
-            return new FinalAnswer(requireText(decision, "answer"));
+        private static Integer tokens(JsonNode node) {
+            return node.isIntegralNumber() && node.canConvertToInt() && node.intValue() >= 0 ? node.intValue() : null;
         }
-        if (!"action".equals(type)) {
-            throw invalidDecision();
-        }
-
-        String toolName = requireText(decision, "tool");
-        decision.remove("type");
-        decision.remove("tool");
-        return new ToolCall(toolName, decision);
     }
 
-    private ObjectNode readDecision(String content) {
-        if (content == null || content.isBlank()) {
-            throw invalidDecision();
-        }
+    public record DecisionOutcome(Decision decision, UsageMetrics usage) {}
+
+    public DecisionOutcome decide(ContextEnvelope context) {
+        var request = projector.project(context);
+        UsageMetrics usage = new UsageMetrics(null, null, null);
         try {
-            JsonNode decision = decisionReader.readTree(content);
-            if (!(decision instanceof ObjectNode object)) {
+            var response = completionClient.complete(request);
+            if (response != null) usage = UsageMetrics.from(response.path("usage"));
+            var choices = response == null ? null : response.path("choices");
+            if (choices == null || !choices.isArray() || choices.isEmpty()
+                    || "content_filter".equals(choices.path(0).path("finish_reason").textValue())) {
+                if (request.hasImages()) throw new AgentVisionClient.VisionRequestException();
                 throw invalidDecision();
             }
-            return object;
-        } catch (JsonProcessingException exception) {
-            // Jackson 的异常可能包含模型输出，避免写入全局异常日志。
+            return new DecisionOutcome(parse(choices.get(0)), usage);
+        } catch (AgentVisionClient.VisionRequestException failure) {
+            return new DecisionOutcome(new FinalAnswer(VISION_FAILURE_ANSWER), usage);
+        }
+    }
+
+    private Decision parse(JsonNode choice) {
+        String reason = requireText(choice, "finish_reason");
+        if ("length".equals(reason)) throw new IllegalStateException("模型输出被截断");
+        var message = choice.path("message");
+        var calls = message.path("tool_calls");
+        if (!calls.isMissingNode() && !calls.isNull() && !calls.isArray()) throw invalidDecision();
+        if (calls.isEmpty()) {
+            if (!"stop".equals(reason)) throw invalidDecision();
+            return new FinalAnswer(requireText(message, "content"));
+        }
+        if (!"tool_calls".equals(reason) || calls.size() != 1) throw invalidDecision();
+        var call = calls.get(0);
+        String id = requireText(call, "id");
+        if (id.length() > 128 || call.has("type") && !"function".equals(call.path("type").textValue())) {
+            throw invalidDecision();
+        }
+        var function = call.path("function");
+        String name = requireText(function, "name");
+        String arguments = requireText(function, "arguments");
+        try {
+            JsonNode parsed = decisionReader.readTree(arguments);
+            if (!(parsed instanceof ObjectNode object)) throw invalidDecision();
+            return new ToolCall(id, name, object);
+        } catch (JsonProcessingException failure) {
+            // 解析异常可能包含原始模型输出。
             throw invalidDecision();
         }
     }
@@ -92,9 +111,15 @@ public class AgentModel {
     public record FinalAnswer(String answer) implements Decision {
     }
 
-    public record ToolCall(String name, ObjectNode arguments) implements Decision {
+    public record ToolCall(@JsonInclude(JsonInclude.Include.NON_NULL) String callId,
+                           String name, ObjectNode arguments) implements Decision {
+        public ToolCall(String name, ObjectNode arguments) {
+            this(null, name, arguments);
+        }
+
         public ToolCall {
-            if (name == null || name.isBlank() || arguments == null) {
+            if (name == null || name.isBlank() || arguments == null
+                    || callId != null && (callId.isBlank() || callId.length() > 128)) {
                 throw new IllegalArgumentException("Agent 工具调用数据无效");
             }
         }

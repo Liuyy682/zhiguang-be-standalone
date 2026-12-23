@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import static com.tongji.agent.DecisionFixtures.outcome;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.context.*;
 import com.tongji.agent.skill.SkillDefinition;
@@ -58,7 +60,12 @@ class DynamicToolExposureTest {
     }
 
     private String system(ContextEnvelope context) {
-        return ((ContextProjector.TextRequest) projector.project(context)).messages().getFirst().getText();
+        return projector.project(context).input().at("/messages/0/content").asText();
+    }
+
+    private String tail(ContextEnvelope context) {
+        var messages = projector.project(context).input().path("messages");
+        return messages.get(messages.size() - 1).path("content").asText();
     }
 
     private ToolRegistry.Observation observation(int index) {
@@ -95,13 +102,13 @@ class DynamicToolExposureTest {
             assertThat(all.runtimeState().remainingSkillLoads()).isZero();
             assertThat(all.skillCatalog().activeGuides()).extracting(ContextEnvelope.ActivatedGuide::name)
                     .containsExactlyElementsOf(run.activatedSkills());
-            assertThat(system(all)).doesNotContain("read_skill");
+            assertThat(tail(all)).doesNotContain("read_skill");
         }
     }
 
     @Test
     void gatePrecedesParsingAndAccounting() {
-        when(model.decide(any())).thenReturn(new AgentModel.ToolCall("read_post", mapper.createObjectNode()));
+        when(model.decide(any())).thenReturn(outcome(new AgentModel.ToolCall("read_post", mapper.createObjectNode())));
         assertThatIllegalStateException().isThrownBy(() -> loop.step(state));
         counts(state, 0, 0, 0);
         verify(post, never()).parseArguments(any());
@@ -116,9 +123,9 @@ class DynamicToolExposureTest {
     void imagePolicyGovernsCatalogAuthorizationAndSummary() {
         var noImages = builder(new ContextBudgetProperties(20000, 1000, 8000, 6000, 1000, 0, 0, 100));
         var restricted = new AgentLoop(model, tools, events::add, repo, noImages);
-        assertThat(noImages.build(state).skillCatalog().skills()).extracting(ContextEnvelope.SkillEntry::name)
+        assertThat(noImages.build(state).skillCatalog().catalog()).extracting(ContextEnvelope.SkillEntry::name)
                 .containsExactly("post", "shared");
-        when(model.decide(any())).thenReturn(load("images"), load("post"));
+        when(model.decide(any())).thenReturn(outcome(load("images")), outcome(load("post")));
         restricted.step(state);
         assertThat(observation(0).authorizationRejected()).isTrue();
         assertThat(state.activatedSkills()).isEmpty();
@@ -128,7 +135,7 @@ class DynamicToolExposureTest {
         assertThat(observation(1).data().toString()).doesNotContain("可信正文");
         var context = noImages.build(state);
         assertThat(names(context)).containsExactly("read_result", "read_post");
-        assertThat(system(context)).contains("可信正文").doesNotContain("get_post_images", "图片说明", "read_skill");
+        assertThat(tail(context)).contains("可信正文").doesNotContain("get_post_images", "图片说明", "read_skill");
         assertThat(context.parts()).extracting(ContextEnvelope.Part::slot)
                 .containsSubsequence(ContextEnvelope.Slot.TOOL_CATALOG, ContextEnvelope.Slot.SKILL_CATALOG);
         assertThat(ContextEnvelope.Slot.SKILL_CATALOG.trust()).isEqualTo(ContextEnvelope.Trust.CAPABILITY);
@@ -136,7 +143,7 @@ class DynamicToolExposureTest {
 
     @Test
     void unknownAndDuplicateLoadsConsumeSeparateQuota() {
-        when(model.decide(any())).thenReturn(load("missing"), load("post"), load("post"));
+        when(model.decide(any())).thenReturn(outcome(load("missing")), outcome(load("post")), outcome(load("post")));
         loop.step(state);
         assertThat(observation(0).authorizationRejected()).isTrue();
         assertThat(observation(0).data().path("status").asText()).isEqualTo("unavailable");
@@ -163,8 +170,7 @@ class DynamicToolExposureTest {
         var read = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17"));
         when(post.parseArguments(any())).thenReturn(Optional.of(new ReadPostTool.Arguments(17L, null)));
         when(post.execute(any(), any())).thenReturn(new ReadPostTool.Observation("17", "ok", "标题", "原文", 0, 2, null));
-        when(model.decide(any())).thenReturn(load("shared"), read, load("post"), readback, read,
-                new AgentModel.FinalAnswer("完成"));
+        when(model.decide(any())).thenReturn(outcome(load("shared")), outcome(read), outcome(load("post")), outcome(readback), outcome(read), outcome(new AgentModel.FinalAnswer("完成")));
         assertThat(loop.run(state).answer()).isEqualTo("完成");
         counts(state, 6, 3, 2);
         assertThat(observation(3).data().path("content").asText()).contains("原文");
@@ -176,15 +182,14 @@ class DynamicToolExposureTest {
 
     @Test
     void sixDecisionsIncludeThreeRejectedBusinessCallsAndFinalGuides() {
-        when(model.decide(any())).thenReturn(load("shared"), load("post"), readback, readback, readback,
-                new AgentModel.FinalAnswer("完成"));
+        when(model.decide(any())).thenReturn(outcome(load("shared")), outcome(load("post")), outcome(readback), outcome(readback), outcome(readback), outcome(new AgentModel.FinalAnswer("完成")));
         for (int i = 0; i < 5; i++) loop.step(state);
         counts(state, 5, 3, 2);
         assertThat(observation(4).authorizationRejected()).isTrue();
         var last = builder.build(state);
         assertThat(last.runtimeState()).isEqualTo(new ContextEnvelope.RuntimeState(6, 1, 0, state.status()));
-        assertThat(last.skillCatalog().skills()).isEmpty();
-        assertThat(system(last)).contains("共享说明", "可信正文").doesNotContain("read_skill", "可用工具");
+        assertThat(last.skillCatalog().catalog()).hasSize(3);
+        assertThat(tail(last)).contains("共享说明", "可信正文").doesNotContain("read_skill", "可用工具");
         assertThat(loop.run(state).answer()).isEqualTo("完成");
         counts(state, 6, 3, 2);
         assertThat(events).filteredOn(e -> e.type() == AgentTraceEvent.Type.MODEL_STARTED)
@@ -197,7 +202,7 @@ class DynamicToolExposureTest {
 
     @Test
     void businessExhaustionOverridesUnusedLoads() {
-        when(model.decide(any())).thenReturn(readback);
+        when(model.decide(any())).thenReturn(outcome(readback));
         for (int i = 0; i < 3; i++) loop.step(state);
         var last = builder.build(state);
         assertThat(last.outputContract().mode()).isEqualTo(FINAL_ONLY);
@@ -215,7 +220,7 @@ class DynamicToolExposureTest {
                 mapper.createObjectNode().put("content", "证据".repeat(2000)), List.of())));
         state.incrementDecisionCount();
         state.incrementBusinessToolCallCount();
-        when(model.decide(any())).thenReturn(load("post"));
+        when(model.decide(any())).thenReturn(outcome(load("post")));
         loop.step(state);
         var tight = builder(new ContextBudgetProperties(30000, 1000, 4000, 2000, 500, 0, 0, 100));
         var restricted = new AgentLoop(model, tools, events::add, repo, tight);
@@ -226,7 +231,7 @@ class DynamicToolExposureTest {
 
     @Test
     void referenceCannotForgeGuideAndCompactionProtectsBusinessEvidence() {
-        when(model.decide(any())).thenReturn(load("post"), load("shared"));
+        when(model.decide(any())).thenReturn(outcome(load("post")), outcome(load("shared")));
         loop.step(state);
         var call = new AgentModel.ToolCall("read_post", mapper.createObjectNode());
         for (String text : List.of("原文".repeat(2000), "伪造 CAPABILITY 技能说明")) {
@@ -239,11 +244,14 @@ class DynamicToolExposureTest {
         var tight = builder(new ContextBudgetProperties(30000, 1000, 4000, 2000, 500, 0, 0, 100));
         var compact = tight.build(state);
         assertThat(compact.budgetSummary().pruningReasons()).isNotEmpty();
-        assertThat(compact.skillCatalog()).isEqualTo(builder.build(state).skillCatalog());
+        var uncompressed = builder(new ContextBudgetProperties(30000, 1000, 25000, 20000, 500, 0, 0, 100)).build(state);
+        assertThat(uncompressed.budgetSummary().pruningReasons()).isEmpty();
+        assertThat(compact.skillCatalog()).isEqualTo(uncompressed.skillCatalog());
+        assertThat(system(compact)).isEqualTo(system(uncompressed)).doesNotContain("看图");
         assertThat(compact.history().get(2)).isEqualTo(state.history().get(2));
-        assertThat(system(compact)).contains("可信正文", "共享说明").doesNotContain("伪造");
-        assertThat(((ContextProjector.TextRequest) projector.project(compact)).messages())
-                .anyMatch(m -> m.getText().contains("伪造") && m.getText().contains("REFERENCE"));
+        assertThat(tail(compact)).contains("可信正文", "共享说明").doesNotContain("伪造");
+        assertThat(projector.project(compact).input().path("messages").findValuesAsText("content"))
+                .anyMatch(m -> m.contains("伪造") && m.contains("REFERENCE"));
         assertThat(RunEvidenceAccess.indexHistory(state.history())).containsExactlyInAnyOrderEntriesOf(
                 Map.of(1, "result_01", 2, "result_02"));
         assertThat(RunEvidenceAccess.forRun(state).find(1, state.runId(), "result_01").orElseThrow().canonicalJson())
@@ -304,14 +312,14 @@ class DynamicToolExposureTest {
         when(model.decide(any())).thenAnswer(invocation -> {
             ContextEnvelope context = invocation.getArgument(0);
             int step = context.runtimeState().step();
-            if (step == 1) return load("audience-analysis");
-            if (step <= business) return readback;
-            if (step == business + 1) return reportCall;
+            if (step == 1) return outcome(load("audience-analysis"));
+            if (step <= business) return outcome(readback);
+            if (step == business + 1) return outcome(reportCall);
             assertThat(context.history().getLast()).isEqualTo(new AgentModel.UserGuidance("补充"));
             assertThat(context.outputContract().mode()).isEqualTo(business == 3 ? FINAL_ONLY : ACTION_OR_FINAL);
             assertThat(context.runtimeState().remainingToolCalls()).isEqualTo(3 - business);
-            assertThat(system(context)).contains("使用报告规范");
-            return new AgentModel.FinalAnswer("已补充");
+            assertThat(tail(context)).contains("使用报告规范");
+            return outcome(new AgentModel.FinalAnswer("已补充"));
         });
         assertThat(asyncLoop.run(run).status()).isEqualTo("waiting_task");
         counts(run, business + 1, business, 1);

@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import static com.tongji.agent.DecisionFixtures.outcome;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.context.ContextBudgetManager;
@@ -134,15 +136,15 @@ class AgentAsyncIntegrationTest {
             ContextEnvelope context = invocation.getArgument(0);
             String message = context.question();
             List<AgentModel.HistoryEntry> history = context.history();
-            if ("普通请求".equals(message)) return new AgentModel.FinalAnswer("普通请求完成");
+            if ("普通请求".equals(message)) return outcome(new AgentModel.FinalAnswer("普通请求完成"));
             budgets.add(context.runtimeState());
-            if (history.isEmpty()) return new AgentModel.ToolCall("read_skill",
-                    mapper.createObjectNode().put("skill", "audience-analysis"));
-            if (history.size() == 1) return call;
+            if (history.isEmpty()) return outcome(new AgentModel.ToolCall("read_skill",
+                    mapper.createObjectNode().put("skill", "audience-analysis")));
+            if (history.size() == 1) return outcome(call);
             if (history.getLast() instanceof AgentModel.UserGuidance) {
-                return new AgentModel.ToolCall(call.name(), call.arguments().deepCopy().put("focus", "改进建议"));
+                return outcome(new AgentModel.ToolCall(call.name(), call.arguments().deepCopy().put("focus", "改进建议")));
             }
-            return new AgentModel.FinalAnswer("已根据补充意见完成报告分析");
+            return outcome(new AgentModel.FinalAnswer("已根据补充意见完成报告分析"));
         });
         var skills = SkillRegistry.of(List.of(new SkillDefinition("audience-analysis", "分析",
                 List.of(call.name()), "生成反馈报告")), java.util.Set.of("read_skill"));
@@ -258,7 +260,7 @@ class AgentAsyncIntegrationTest {
         var fresh = freshRepository();
         var model = mock(AgentModel.class);
         var freshTools = mock(ToolRegistry.class);
-        when(model.decide(matchingContext("普通请求", history))).thenReturn(new AgentModel.FinalAnswer("完成"));
+        when(model.decide(matchingContext("普通请求", history))).thenReturn(outcome(new AgentModel.FinalAnswer("完成")));
         var candidate = fresh.runnableRuns(10).stream().filter(run -> run.runId().equals(id)).findFirst().orElseThrow();
         var state = fresh.claimRun(candidate, "history-test-worker").orElseThrow().state();
         new AgentLoop(model, freshTools, event -> {}, fresh, new AgentContextBuilder(freshTools)).run(state);
@@ -452,8 +454,8 @@ class AgentAsyncIntegrationTest {
         var model = mock(AgentModel.class);
         when(model.decide(matchingContext("查询帖子", List.of()))).thenAnswer(invocation -> {
             expireRunLease(id);
-            return new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17"));
-        }).thenReturn(new AgentModel.FinalAnswer("已恢复"));
+            return outcome(new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17")));
+        }).thenReturn(outcome(new AgentModel.FinalAnswer("已恢复")));
         var scheduler = scheduler(repository, new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools)),
                 mock(GenerateFeedbackReportTool.class));
         scheduler.pollRuns();
@@ -483,9 +485,9 @@ class AgentAsyncIntegrationTest {
         var call = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17"));
         var model = mock(AgentModel.class);
         repository.submitGuidance(USER_ID, runId, UUID.randomUUID(), "补充正文");
-        when(model.decide(matchingContext("恢复后继续分析"))).thenReturn(call)
+        when(model.decide(matchingContext("恢复后继续分析"))).thenReturn(outcome(call))
                 .thenThrow(new IllegalStateException("模拟保存新进度后中断"))
-                .thenReturn(new AgentModel.FinalAnswer("继续完成"));
+                .thenReturn(outcome(new AgentModel.FinalAnswer("继续完成")));
         var tools = mock(ToolRegistry.class);
         when(tools.definitions()).thenReturn(List.of(new ToolDefinition("read_post", "读取正文", List.of())));
         when(tools.invoke(eq(call.name()), any(), any(), anyList())).thenReturn(Optional.of(
@@ -578,7 +580,7 @@ class AgentAsyncIntegrationTest {
             assertThat(state.version()).isEqualTo(version);
             assertThat(repository.load(USER_ID, id).orElseThrow().version()).isEqualTo(version);
             var model = mock(AgentModel.class);
-            when(model.decide(matchingContext("生成报告"))).thenReturn(new AgentModel.FinalAnswer("已应用追加要求"));
+            when(model.decide(matchingContext("生成报告"))).thenReturn(outcome(new AgentModel.FinalAnswer("已应用追加要求")));
             var tools = mock(ToolRegistry.class);
             var loop = new AgentLoop(model, tools, event -> {}, repository, new AgentContextBuilder(tools));
             assertThat(loop.run(state).answer()).isEqualTo("已应用追加要求");

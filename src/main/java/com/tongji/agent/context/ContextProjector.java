@@ -1,177 +1,140 @@
 package com.tongji.agent.context;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.AgentCompletionClient;
-import com.tongji.agent.AgentModel.HistoryEntry;
-import com.tongji.agent.AgentModel.ToolCall;
 import com.tongji.agent.AgentModel.ToolExchange;
 import com.tongji.agent.AgentModel.UserGuidance;
-import com.tongji.agent.tool.PostImagesTool;
 import com.tongji.agent.tool.ToolDefinition;
-import com.tongji.agent.tool.ToolParameter;
-import com.tongji.agent.tool.ToolRegistry;
-import org.springframework.ai.chat.messages.AssistantMessage;
-import org.springframework.ai.chat.messages.Message;
-import org.springframework.ai.chat.messages.SystemMessage;
-import org.springframework.ai.chat.messages.UserMessage;
-import org.springframework.ai.deepseek.api.DeepSeekApi.ChatCompletionMessage;
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Locale;
 
 @Component
 public class ContextProjector {
+    private final ObjectMapper mapper;
 
-    private final ObjectMapper objectMapper;
-
-    public ContextProjector(ObjectMapper objectMapper) {
-        this.objectMapper = objectMapper;
+    public ContextProjector(ObjectMapper mapper) {
+        this.mapper = mapper;
     }
 
-    ObjectMapper mapper() { return objectMapper; }
+    ObjectMapper mapper() { return mapper; }
 
+    // 与 HTTP 共用紧凑 JSON，计入消息、附件 URL 和完整工具声明，像素另计。
     public long measureProjectedTextBytes(ContextEnvelope context) {
-        return switch (project(context)) {
-            case TextRequest text -> text.messages().stream().mapToLong(m -> bytes(m.getText()))
-                    .reduce(0L, Math::addExact);
-            case VisionRequest vision -> vision.messages().stream().mapToLong(m -> contentBytes(m.rawContent()))
-                    .reduce(0L, Math::addExact);
-        };
+        return project(context).input().toString().getBytes(StandardCharsets.UTF_8).length;
     }
 
-    private static long contentBytes(Object content) {
-        if (content instanceof String text) return bytes(text);
-        long total = 0;
-        for (Object block : (List<?>) content) {
-            var fields = (java.util.Map<?, ?>) block;
-            if ("text".equals(fields.get("type"))) total = Math.addExact(total, bytes((String) fields.get("text")));
-        }
-        return total;
-    }
-
-    private static long bytes(String text) {
-        return text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-    }
+    public record ProjectedRequest(ObjectNode input, boolean hasImages) {}
 
     public ProjectedRequest project(ContextEnvelope context) {
-        List<TurnMessage> messages = new ArrayList<>();
-        StringBuilder prompt = new StringBuilder();
-        for (var part : context.parts()) {
-            switch (part.payload()) {
-                case ContextEnvelope.SystemPrompt system -> prompt.append(system.text()).append('\n');
-                case ContextEnvelope.ToolCatalog catalog -> {
-                    catalog.guidelines().forEach(line -> prompt.append(line).append('\n'));
-                    prompt.append(toolCatalog(catalog.tools()));
-                }
-                case ContextEnvelope.SkillCatalog catalog -> {
-                    if (!catalog.skills().isEmpty()) {
-                        prompt.append("可用技能目录（CAPABILITY）\n");
-                        for (var skill : catalog.skills()) {
-                            prompt.append(skill.name()).append(skill.activated() ? " 已激活 " : " 未激活 ")
-                                    .append(skill.description()).append('\n');
-                        }
-                    }
-                    if (!catalog.activeGuides().isEmpty()) {
-                        prompt.append("已激活技能操作说明（CAPABILITY）\n");
-                        for (var guide : catalog.activeGuides()) {
-                            prompt.append(guide.name()).append('\n').append(guide.instructions()).append('\n');
-                        }
-                    }
-                }
-                case ContextEnvelope.CurrentContext current -> appendConversation(messages, current);
-                case ContextEnvelope.RuntimeState runtime ->
-                        prompt.append("runtime_state：").append(objectMapper.valueToTree(runtime).toString()).append('\n');
-                case ContextEnvelope.OutputContract contract -> appendContract(prompt, contract);
+        var input = mapper.createObjectNode();
+        var messages = input.putArray("messages");
+        var tail = envelope("runtime_context", "HOST_STATE");
+        tail.set("runtime_state", mapper.valueToTree(context.runtimeState()));
+        var mode = context.outputContract().mode();
+        tail.putObject("output_contract").put("mode", mode.name()).put("instructions",
+                mode == ContextEnvelope.Mode.FINAL_ONLY ? "本轮禁止调用工具，请直接给出最终回答。" : "调用一个工具或直接给出最终回答。");
+
+        var prompt = new StringBuilder(context.systemPrompt());
+        var skills = context.skillCatalog();
+        if (skills != null && !skills.catalog().isEmpty()) {
+            prompt.append("\n可用技能目录（CAPABILITY）\n须通过原生工具 read_skill 激活后方可使用对应业务工具。\n");
+            for (var skill : skills.catalog()) {
+                prompt.append(skill.name()).append(" ").append(skill.description()).append('\n');
             }
         }
-        messages.addFirst(new TurnMessage(new SystemMessage(prompt.toString()), List.of()));
-        if (messages.stream().anyMatch(message -> !message.images().isEmpty())) {
-            return new VisionRequest(messages.stream()
-                    .map(turn -> AgentCompletionClient.toVisionMessage(turn.message(), turn.images()))
-                    .toList());
-        }
-        return new TextRequest(messages.stream().map(TurnMessage::message).toList());
-    }
-
-    private void appendConversation(List<TurnMessage> messages, ContextEnvelope.CurrentContext context) {
-        messages.add(new TurnMessage(jsonMessage("user_request", ContextEnvelope.Trust.CONVERSATION,
-                context.question()), List.of()));
-        for (HistoryEntry entry : context.historyView()) {
-            switch (entry) {
-                case ToolExchange exchange -> {
-                    messages.add(new TurnMessage(new AssistantMessage(actionNode(exchange.toolCall()).toString()), List.of()));
-                    ToolRegistry.Observation observation = exchange.observation();
-                    messages.add(new TurnMessage(jsonMessage("tool_observation", ContextEnvelope.Trust.REFERENCE,
-                            observation.data()),
-                            observation.images()));
-                }
-                case UserGuidance guidance ->
-                        messages.add(new TurnMessage(jsonMessage("user_addition", ContextEnvelope.Trust.CONVERSATION,
-                                guidance.message()), List.of()));
+        if (skills != null && !skills.activatedSkills().isEmpty()) {
+            tail.set("activated_skills", mapper.valueToTree(skills.activatedSkills()));
+            var guides = tail.putArray("active_skill_guides");
+            for (var guide : skills.activeGuides()) {
+                guides.addObject().put("trust", "CAPABILITY").put("name", guide.name())
+                        .put("instructions", guide.instructions());
             }
         }
-    }
-
-    private UserMessage jsonMessage(String type, ContextEnvelope.Trust trust, String content) {
-        return new UserMessage(renderEnvelope(type, trust, objectMapper.getNodeFactory().textNode(content)));
-    }
-
-    private UserMessage jsonMessage(String type, ContextEnvelope.Trust trust, JsonNode content) {
-        return new UserMessage(renderEnvelope(type, trust, content));
-    }
-
-    private String renderEnvelope(String type, ContextEnvelope.Trust trust, JsonNode content) {
-        ObjectNode envelope = objectMapper.createObjectNode();
-        envelope.put("type", type);
-        envelope.put("trust", trust.name());
-        envelope.set("content", content);
-        return envelope.toString();
-    }
-
-    private ObjectNode actionNode(ToolCall toolCall) {
-        ObjectNode action = objectMapper.createObjectNode();
-        action.put("type", "action");
-        action.put("tool", toolCall.name());
-        action.setAll(toolCall.arguments());
-        return action;
-    }
-
-    private void appendContract(StringBuilder prompt, ContextEnvelope.OutputContract contract) {
-        prompt.append("output_contract：").append(objectMapper.valueToTree(contract).toString()).append('\n');
-        switch (contract.mode()) {
-            case ACTION_OR_FINAL -> prompt.append("可输出 action 或 final。action 使用平铺 JSON，type 为 action，tool 为工具名，参数字段与它们位于同一层，不能添加未定义字段。\n");
-            case FINAL_ONLY -> prompt.append("本轮只能输出 final，不得调用工具。\n");
+        if (context.catalog() != null) {
+            var tools = input.putArray("tools");
+            context.toolDefinitions().forEach(tool -> appendSchema(tools, tool));
+            input.put("tool_choice", "auto");
+            if (!context.catalog().guidelines().isEmpty()) {
+                tail.set("guidelines", mapper.valueToTree(context.catalog().guidelines()));
+            }
         }
-        prompt.append("final 格式为 {\"type\":\"final\",\"answer\":\"回答内容\"}。");
+        messages.addObject().put("role", "system").put("content", prompt.toString());
+        user(messages, envelope("user_request", "CONVERSATION").put("content", context.question()));
+        appendHistory(messages, context.current());
+        user(messages, tail);
+        return new ProjectedRequest(input, context.imageCount() > 0);
     }
 
-    private String toolCatalog(List<ToolDefinition> definitions) {
-        StringBuilder catalog = new StringBuilder("可用工具及参数规则：\n");
-        for (ToolDefinition definition : definitions) {
-            catalog.append("- `").append(definition.name()).append("`：")
-                    .append(definition.description()).append('\n');
-            if (definition.parameters().isEmpty()) {
-                catalog.append("  参数：无。\n");
+    private static void appendSchema(ArrayNode tools, ToolDefinition tool) {
+        var function = tools.addObject().put("type", "function").putObject("function")
+                .put("name", tool.name()).put("description", tool.description());
+        var schema = function.putObject("parameters").put("type", "object");
+        var properties = schema.putObject("properties");
+        var required = schema.putArray("required");
+        for (var parameter : tool.parameters()) {
+            var property = properties.putObject(parameter.name()).put("type", parameter.type());
+            if (parameter.itemType() != null) property.putObject("items").put("type", parameter.itemType());
+            property.put("description", parameter.description());
+            if (parameter.required()) required.add(parameter.name());
+        }
+        schema.put("additionalProperties", false);
+    }
+
+    private ObjectNode envelope(String type, String trust) {
+        return mapper.createObjectNode().put("type", type).put("trust", trust);
+    }
+
+    private static void user(ArrayNode messages, ObjectNode content) {
+        messages.addObject().put("role", "user").put("content", content.toString());
+    }
+
+    private void appendHistory(ArrayNode messages, ContextEnvelope.CurrentContext current) {
+        var ids = new HashSet<String>();
+        for (var entry : current.historyView()) {
+            if (entry instanceof ToolExchange exchange) {
+                String id = exchange.toolCall().callId();
+                if (id != null && !ids.add(id)) throw new IllegalArgumentException("历史工具调用 ID 重复");
+            }
+        }
+        int ordinal = 0;
+        for (var entry : current.historyView()) {
+            if (entry instanceof UserGuidance guidance) {
+                user(messages, envelope("user_addition", "CONVERSATION").put("content", guidance.message()));
                 continue;
             }
-            catalog.append("  参数：\n");
-            for (ToolParameter parameter : definition.parameters()) {
-                catalog.append("  - `").append(parameter.name()).append("`（")
-                        .append(parameter.type()).append(parameter.required() ? "，必需" : "，可选")
-                        .append("）：").append(parameter.description()).append('\n');
+            var exchange = (ToolExchange) entry;
+            ordinal++;
+            String id = exchange.toolCall().callId();
+            if (id == null) {
+                String base = String.format(Locale.ROOT, "legacy_call_%02d", ordinal);
+                id = base;
+                for (int suffix = 1; !ids.add(id); suffix++) id = base + "_" + suffix;
             }
+            appendExchange(messages, exchange, id);
         }
-        return catalog.toString();
     }
 
-    private record TurnMessage(Message message, List<PostImagesTool.Image> images) {}
-
-    public sealed interface ProjectedRequest permits TextRequest, VisionRequest {}
-
-    public record TextRequest(List<Message> messages) implements ProjectedRequest {}
-
-    public record VisionRequest(List<ChatCompletionMessage> messages) implements ProjectedRequest {}
+    private void appendExchange(ArrayNode messages, ToolExchange exchange, String id) {
+        var call = exchange.toolCall();
+        messages.addObject().put("role", "assistant").putNull("content").putArray("tool_calls")
+                .addObject().put("id", id).put("type", "function").putObject("function")
+                .put("name", call.name()).put("arguments", call.arguments().toString());
+        var observation = exchange.observation();
+        var content = envelope("tool_observation", "REFERENCE");
+        content.set("content", observation.data());
+        messages.addObject().put("role", "tool").put("tool_call_id", id).put("name", call.name())
+                .put("content", content.toString());
+        if (observation.images().isEmpty()) return;
+        var blocks = messages.addObject().put("role", "user").putArray("content");
+        var header = envelope("tool_image_attachments", "REFERENCE").put("toolCallId", id).put("tool", call.name());
+        blocks.addObject().put("type", "text").put("text", header.toString());
+        for (var image : observation.images()) {
+            blocks.addObject().put("type", "text").put("text", "第 " + image.index() + " 张图");
+            blocks.addObject().put("type", "image_url").putObject("image_url").put("url", image.url());
+        }
+    }
 }

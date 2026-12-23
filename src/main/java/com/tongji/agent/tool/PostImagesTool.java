@@ -37,7 +37,7 @@ public class PostImagesTool implements AgentTool<PostImagesTool.Arguments, PostI
                             true),
                     new ToolParameter("imageIndexes", "array",
                             "可选的 1-based 图片序号数组，序号必须唯一且为 1 到 20 的整数；省略时读取全部图片。",
-                            false)));
+                            false, "integer")));
 
     private final KnowPostMapper knowPostMapper;
     private final ObjectMapper objectMapper;

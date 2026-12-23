@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.deepseek.api.DeepSeekApi;
 import org.springframework.ai.model.deepseek.autoconfigure.DeepSeekChatProperties;
 import org.springframework.ai.model.deepseek.autoconfigure.DeepSeekConnectionProperties;
@@ -62,7 +61,7 @@ class AgentReportClientTest {
                 Thread.currentThread().interrupt();
             }
         });
-        var completion = new AgentCompletionClient(mock(ChatClient.class), mock(AgentVisionClient.class),
+        var completion = new AgentCompletionClient(mock(AgentVisionClient.class),
                 client(Duration.ofSeconds(10)));
         try {
             var deadline = ReportDeadline.fromDatabase(System.nanoTime(), 800_000);
@@ -117,7 +116,7 @@ class AgentReportClientTest {
         });
         AgentReportClient reportClient = client(Duration.ofSeconds(3));
         AgentCompletionClient completionClient = new AgentCompletionClient(
-                mock(ChatClient.class), mock(AgentVisionClient.class), reportClient);
+                mock(AgentVisionClient.class), reportClient);
 
         AgentCompletionClient.FeedbackCompletion completion = completionClient.completeFeedbackReport(
                 "生成反馈报告", List.of(new com.tongji.agent.tool.PostImagesTool.Image(1, "https://image.test/a.jpg")),

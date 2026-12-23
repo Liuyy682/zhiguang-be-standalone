@@ -155,8 +155,8 @@ class AgentContextBuilderTest {
                 .map(name -> new ToolDefinition(name, "工具", List.of())).toList());
         var context = new AgentContextBuilder(registry).build(state(List.of(), 0));
         var catalog = (ToolCatalog) context.parts().get(1).payload();
-        var request = (ContextProjector.TextRequest) new ContextProjector(mapper).project(context);
-        String system = request.messages().getFirst().getText();
+        var request = new ContextProjector(mapper).project(context);
+        String system = request.input().path("messages").required(2).path("content").asText();
         for (String guideline : catalog.guidelines()) assertTrue(system.contains(guideline));
         return catalog.guidelines();
     }

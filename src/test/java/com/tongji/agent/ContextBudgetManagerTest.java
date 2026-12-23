@@ -50,12 +50,10 @@ class ContextBudgetManagerTest {
         long results = metrics.toolResultsBytes();
         assertThat(results).isEqualTo(200L + mapper.writeValueAsBytes(java.util.Map.of(
                 "data", latest.observation().data(), "images", latest.observation().images())).length);
-        var messages = ((ContextProjector.VisionRequest) projector.project(context)).messages();
-        long plain = messages.subList(0, 3).stream().mapToLong(m -> m.rawContent().toString()
-                .getBytes(java.nio.charset.StandardCharsets.UTF_8).length).sum();
-        var blocks = (List<?>) messages.getLast().rawContent();
-        String text = ((java.util.Map<?, ?>) blocks.getFirst()).get("text") + "第 7 张图第 8 张图";
-        assertThat(input).isEqualTo(plain + text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 200);
+        var wire = projector.project(context).input();
+        assertThat(wire.has("tools")).isTrue();
+        assertThat(wire.path("tool_choice").asText()).isEqualTo("auto");
+        assertThat(input).isEqualTo(mapper.writeValueAsBytes(wire).length + 200);
         assertThat(build(input, history, results, 2, 1).budgetSummary().pruningReasons()).isEmpty();
         assertThat(metrics.finalPayloadBytes()).isLessThan(input - 1);
         for (String dimension : List.of("TOTAL_INPUT", "HISTORY", "TOOL_RESULTS", "IMAGES")) {
@@ -128,8 +126,8 @@ class ContextBudgetManagerTest {
         state.addHistoryEntry(exchange("read_post", "a".repeat(1500)));
         state.addHistoryEntry(exchange("search_posts", "b"));
         var compact = fit(500);
-        var projected = (ContextProjector.TextRequest) projector.project(compact);
-        assertThat(projected.messages().getFirst().getText()).contains("压缩观察");
+        var projected = projector.project(compact);
+        assertThat(projected.input().path("messages").findValuesAsText("content").getLast()).contains("压缩观察");
         long input = compact.budgetSummary().effectiveInputBytes();
         var tighter = build(input - 1, 900, 500, 20, 500);
         assertThat(tighter.budgetSummary().pruningReasons())
@@ -138,7 +136,7 @@ class ContextBudgetManagerTest {
         for (int i = 0; i < 3; i++) state.incrementDecisionCount();
         var last = fit(500);
         assertThat(last.outputContract().mode()).isEqualTo(ContextEnvelope.Mode.FINAL_ONLY);
-        assertThat(((ContextProjector.TextRequest) projector.project(last)).messages().getFirst().getText())
+        assertThat(projector.project(last).input().path("messages").findValuesAsText("content").getLast())
                 .doesNotContain("read_result", "压缩观察");
     }
 
