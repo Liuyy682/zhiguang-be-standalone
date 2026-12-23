@@ -5,6 +5,7 @@ import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.RunEvidenceAccess;
+import com.tongji.agent.tool.ReadSkillTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.tongji.agent.tool.ToolRegistry;
@@ -19,8 +20,6 @@ import org.springframework.stereotype.Service;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-
-import static com.tongji.agent.AgentRunState.MAX_DECISIONS;
 
 @Service
 public class AgentLoop {
@@ -90,7 +89,7 @@ public class AgentLoop {
         }
         repository.requireRunLease(state.lease());
         state.startIfNeeded();
-        int step = Math.min(state.decisionCount(), MAX_DECISIONS);
+        int step = state.decisionCount();
         emit(state, step, Type.RUN_RESUMED, null, null, null, null, null);
         emit(state, step, Type.TOOL_COMPLETED, null, exchange.toolCall().name(),
                 toolOutcome(exchange.observation()), null, null);
@@ -118,9 +117,9 @@ public class AgentLoop {
         if (state.startIfNeeded()) {
             emit(state, 0, Type.RUN_STARTED, null, null, null, null, null);
         }
-        int step = Math.min(state.decisionCount() + 1, MAX_DECISIONS);
+        int step = state.decisionCount() + 1;
         try {
-            if (state.decisionCount() >= MAX_DECISIONS) {
+            if (contextBuilder.budget(state).total() <= 0) {
                 state.markStepLimit();
             } else {
                 advance(state, step);
@@ -164,9 +163,9 @@ public class AgentLoop {
         }
 
         if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
-        ContextEnvelope context;
+        AgentContextBuilder.Turn turn;
         try {
-            context = contextBuilder.build(state);
+            turn = contextBuilder.buildTurn(state);
         } catch (ContextBudgetExceededException exceeded) {
             try {
                 tracer.record(AgentTraceEvent.contextBudgetExceeded(state.traceId(), state.runId(), step, exceeded));
@@ -182,6 +181,7 @@ public class AgentLoop {
             }
             throw exceeded;
         }
+        var context = turn.context();
         try {
             tracer.record(AgentTraceEvent.contextBuilt(state.traceId(), state.runId(), step, context));
         } catch (RuntimeException ignored) {
@@ -199,15 +199,15 @@ public class AgentLoop {
             }
             if (decision instanceof AgentModel.ToolCall
                     && context.outputContract().mode() == ContextEnvelope.Mode.FINAL_ONLY
-                    && context.runtimeState().remainingToolCalls() > 0) {
+                    && !contextBuilder.budget(state).finalOnly()) {
                 throw new IllegalStateException("模型返回了无效的 Agent 决策");
             }
         } catch (RuntimeException failure) {
             emit(state, step, Type.MODEL_FAILED, elapsed(started), null, null, null, failure);
             throw failure;
         }
-        state.incrementDecisionCount();
         if (decision instanceof AgentModel.FinalAnswer finalAnswer) {
+            state.incrementDecisionCount();
             emit(state, step, Type.MODEL_COMPLETED, elapsed(started), null, Outcome.FINAL_ANSWER, null, null);
             state.complete(finalAnswer.answer());
             return;
@@ -218,18 +218,23 @@ public class AgentLoop {
             state.markStepLimit();
             return;
         }
-        invokeTool(state, step, (AgentModel.ToolCall) decision);
+        state.incrementDecisionCount();
+        invokeTool(state, step, (AgentModel.ToolCall) decision, turn);
     }
 
-    private void invokeTool(AgentRunState state, int step, AgentModel.ToolCall call) {
+    private void invokeTool(AgentRunState state, int step, AgentModel.ToolCall call, AgentContextBuilder.Turn turn) {
         if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
+        boolean loading = ReadSkillTool.NAME.equals(call.name());
+        if (loading) state.incrementSkillLoadCount();
+        else state.incrementBusinessToolCallCount();
         emit(state, step, Type.TOOL_STARTED, null, call.name(), null, null, null);
         long started = System.nanoTime();
         Optional<ToolResult> result;
         try {
             ToolInvocationContext context = new ToolInvocationContext(
-                    state.userId(), step < MAX_DECISIONS, state.mode(), ReportDeadline.unlimited(),
-                    state.runId(), RunEvidenceAccess.forRun(state));
+                    state.userId(), turn.context().outputContract().mode() == ContextEnvelope.Mode.ACTION_OR_FINAL,
+                    state.mode(), ReportDeadline.unlimited(),
+                    state.runId(), RunEvidenceAccess.forRun(state), turn.policy().access());
             if (state.mode() == AgentRunState.Mode.ASYNC) {
                 result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context, state.history());
             } else {
@@ -253,6 +258,9 @@ public class AgentLoop {
             case ToolResult.Completed completed -> {
                 var observation = completed.observation();
                 emit(state, step, Type.TOOL_COMPLETED, elapsed(started), call.name(), toolOutcome(observation), null, null);
+                if (loading && !observation.authorizationRejected() && "ok".equals(observation.data().path("status").textValue())) {
+                    state.activateSkill(call.arguments().path("skill").textValue());
+                }
                 if (observation.terminalAnswer() != null) {
                     state.complete(observation.terminalAnswer());
                 } else {

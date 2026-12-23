@@ -1,0 +1,7 @@
+{
+  "name": "creator-insights",
+  "description": "比较本人已发布帖子的互动指标",
+  "tools": [
+    "get_post_metrics"
+  ]
+}

@@ -66,6 +66,21 @@ public class ContextProjector {
                     catalog.guidelines().forEach(line -> prompt.append(line).append('\n'));
                     prompt.append(toolCatalog(catalog.tools()));
                 }
+                case ContextEnvelope.SkillCatalog catalog -> {
+                    if (!catalog.skills().isEmpty()) {
+                        prompt.append("可用技能目录（CAPABILITY）\n");
+                        for (var skill : catalog.skills()) {
+                            prompt.append(skill.name()).append(skill.activated() ? " 已激活 " : " 未激活 ")
+                                    .append(skill.description()).append('\n');
+                        }
+                    }
+                    if (!catalog.activeGuides().isEmpty()) {
+                        prompt.append("已激活技能操作说明（CAPABILITY）\n");
+                        for (var guide : catalog.activeGuides()) {
+                            prompt.append(guide.name()).append('\n').append(guide.instructions()).append('\n');
+                        }
+                    }
+                }
                 case ContextEnvelope.CurrentContext current -> appendConversation(messages, current);
                 case ContextEnvelope.RuntimeState runtime ->
                         prompt.append("runtime_state：").append(objectMapper.valueToTree(runtime).toString()).append('\n');

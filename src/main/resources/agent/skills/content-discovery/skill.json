@@ -1,0 +1,8 @@
+{
+  "name": "content-discovery",
+  "description": "按主题搜索公开帖子或查找本人的帖子",
+  "tools": [
+    "search_posts",
+    "list_my_posts"
+  ]
+}

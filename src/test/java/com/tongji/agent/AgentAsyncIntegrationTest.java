@@ -2,6 +2,12 @@ package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.context.ContextEnvelope;
+import com.tongji.agent.context.ContextBudgetManager;
+import com.tongji.agent.context.ContextBudgetProperties;
+import com.tongji.agent.context.ContextProjector;
+import com.tongji.agent.skill.SkillDefinition;
+import com.tongji.agent.skill.SkillRegistry;
+import com.tongji.agent.tool.ReadSkillTool;
 import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.tool.GenerateFeedbackReportTool;
 import com.tongji.agent.tool.GetPostMetricsTool;
@@ -130,14 +136,19 @@ class AgentAsyncIntegrationTest {
             List<AgentModel.HistoryEntry> history = context.history();
             if ("普通请求".equals(message)) return new AgentModel.FinalAnswer("普通请求完成");
             budgets.add(context.runtimeState());
-            if (history.isEmpty()) return call;
+            if (history.isEmpty()) return new AgentModel.ToolCall("read_skill",
+                    mapper.createObjectNode().put("skill", "audience-analysis"));
+            if (history.size() == 1) return call;
             if (history.getLast() instanceof AgentModel.UserGuidance) {
                 return new AgentModel.ToolCall(call.name(), call.arguments().deepCopy().put("focus", "改进建议"));
             }
             return new AgentModel.FinalAnswer("已根据补充意见完成报告分析");
         });
-        var tools = new ToolRegistry(List.of(report), mapper);
-        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
+        var skills = SkillRegistry.of(List.of(new SkillDefinition("audience-analysis", "分析",
+                List.of(call.name()), "生成反馈报告")), java.util.Set.of("read_skill"));
+        var tools = new ToolRegistry(List.of(report, new ReadSkillTool(skills)), mapper);
+        var manager = new ContextBudgetManager(ContextBudgetProperties.defaults(), new ContextProjector(mapper));
+        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools, manager, skills));
         var scheduler = scheduler(repository, loop, report);
         var resumeScheduler = new AgentResumeScheduler(repository, tools);
 
@@ -152,6 +163,9 @@ class AgentAsyncIntegrationTest {
         assertThat(suspended.mode()).isEqualTo(AgentRunState.Mode.ASYNC);
         assertThat(suspended.status()).isEqualTo(AgentRunState.Status.WAITING_TASK);
         assertThat(suspended.checkpoint().pendingToolCall().call()).isEqualTo(call);
+        assertThat(suspended.activatedSkills()).containsExactly("audience-analysis");
+        assertThat(suspended.skillLoadCount()).isOne();
+        assertThat(suspended.businessToolCallCount()).isOne();
 
         UUID guidanceId = UUID.randomUUID();
         var conflictingChat = registry.open(USER_ID, reportRunId).orElseThrow();
@@ -207,13 +221,17 @@ class AgentAsyncIntegrationTest {
         assertThat(snapshot(reportRunId).unappliedGuidanceIds()).isEmpty();
         var resumed = repository.load(USER_ID, reportRunId).orElseThrow();
         assertThat(resumed.traceId()).isEqualTo(suspended.traceId());
-        assertThat(resumed.decisionCount()).isEqualTo(3);
+        assertThat(resumed.decisionCount()).isEqualTo(4);
+        assertThat(resumed.businessToolCallCount()).isEqualTo(2);
+        assertThat(resumed.skillLoadCount()).isOne();
+        assertThat(resumed.activatedSkills()).containsExactly("audience-analysis");
         assertThat(budgets).containsExactly(
-                new ContextEnvelope.RuntimeState(1, 4, 3, AgentRunState.Status.RUNNING),
-                new ContextEnvelope.RuntimeState(2, 3, 2, AgentRunState.Status.RUNNING),
-                new ContextEnvelope.RuntimeState(3, 2, 1, AgentRunState.Status.RUNNING));
-        assertThat(resumed.history()).hasSize(3);
-        assertThat(resumed.history().get(1)).isEqualTo(new AgentModel.UserGuidance("优先分析评论中的建议"));
+                new ContextEnvelope.RuntimeState(1, 6, 3, 2, AgentRunState.Status.RUNNING),
+                new ContextEnvelope.RuntimeState(2, 4, 3, AgentRunState.Status.RUNNING),
+                new ContextEnvelope.RuntimeState(3, 3, 2, AgentRunState.Status.RUNNING),
+                new ContextEnvelope.RuntimeState(4, 2, 1, AgentRunState.Status.RUNNING));
+        assertThat(resumed.history()).hasSize(4);
+        assertThat(resumed.history().get(2)).isEqualTo(new AgentModel.UserGuidance("优先分析评论中的建议"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_task WHERE user_id = ? AND run_id = ?",
                 Integer.class, USER_ID, reportRunId.toString())).isEqualTo(1);
         verify(completion).completeFeedbackReport(any(), any(), any());

@@ -68,10 +68,25 @@ public final class ContextEnvelope {
         }
     }
 
+    public record SkillEntry(String name, String description, boolean activated) {}
+    public record ActivatedGuide(String name, String instructions) {}
+    public record SkillCatalog(List<SkillEntry> skills, List<ActivatedGuide> activeGuides) implements Payload {
+        public SkillCatalog {
+            skills = List.copyOf(skills);
+            activeGuides = List.copyOf(activeGuides);
+        }
+    }
+
     public record RuntimeState(int step, int remainingDecisions, int remainingToolCalls,
-                               AgentRunState.Status status) implements Payload {
+                               int remainingSkillLoads, AgentRunState.Status status) implements Payload {
+        public RuntimeState(int step, int remainingDecisions, int remainingToolCalls, AgentRunState.Status status) {
+            this(step, remainingDecisions, remainingToolCalls, 0, status);
+        }
+
         public RuntimeState {
             if (step < 1 || remainingDecisions < 1 || remainingToolCalls < 0
+                    || remainingSkillLoads < 0 || remainingSkillLoads >= remainingDecisions
+                    || remainingToolCalls == 0 && (remainingSkillLoads != 0 || remainingDecisions != 1)
                     || remainingToolCalls >= remainingDecisions || status == null) {
                 throw new IllegalArgumentException("Agent 运行状态或决策预算无效");
             }
@@ -141,22 +156,29 @@ public final class ContextEnvelope {
     CurrentContext current() { return current; }
 
     ContextEnvelope withSummary(BudgetSummary summary) {
-        return new ContextEnvelope(prompt, catalog, current, runtime, contract, summary);
+        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, summary);
     }
 
     private final List<Part> parts;
     private final SystemPrompt prompt;
     private final ToolCatalog catalog;
+    private final SkillCatalog skillCatalog;
+    public SkillCatalog skillCatalog() { return skillCatalog; }
     private final CurrentContext current;
     private final RuntimeState runtime;
     private final OutputContract contract;
 
     public ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, CurrentContext current,
                            RuntimeState runtime, OutputContract contract) {
-        this(prompt, catalog, current, runtime, contract, null);
+        this(prompt, catalog, null, current, runtime, contract);
     }
 
-    private ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, CurrentContext current,
+    public ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog,
+                           CurrentContext current, RuntimeState runtime, OutputContract contract) {
+        this(prompt, catalog, skillCatalog, current, runtime, contract, null);
+    }
+
+    private ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
                             RuntimeState runtime, OutputContract contract, BudgetSummary summary) {
         this.budgetSummary = summary;
         if (prompt == null || current == null || runtime == null || contract == null) {
@@ -169,6 +191,7 @@ public final class ContextEnvelope {
         if (!valid) throw new IllegalArgumentException("工具目录或预算与输出模式不匹配");
         this.prompt = prompt;
         this.catalog = catalog;
+        this.skillCatalog = skillCatalog;
         this.current = current;
         this.runtime = runtime;
         this.contract = contract;
@@ -176,6 +199,7 @@ public final class ContextEnvelope {
         var slots = new EnumMap<Slot, Payload>(Slot.class);
         slots.put(Slot.SYSTEM_PROMPT, prompt);
         if (catalog != null) slots.put(Slot.TOOL_CATALOG, catalog);
+        if (skillCatalog != null) slots.put(Slot.SKILL_CATALOG, skillCatalog);
         slots.put(Slot.CURRENT_CONTEXT, current);
         slots.put(Slot.RUNTIME_STATE, runtime);
         slots.put(Slot.OUTPUT_CONTRACT, contract);

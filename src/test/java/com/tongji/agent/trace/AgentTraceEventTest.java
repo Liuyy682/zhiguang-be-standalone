@@ -42,7 +42,7 @@ class AgentTraceEventTest {
                                 "observation", Map.of("data", Map.of("text", "观察"), "images", List.of(
                                         Map.of("index", 2, "url", "https://example.test/a.png"),
                                         Map.of("index", 1, "url", "https://example.test/b.png")))))),
-                Map.of("step", 2, "remainingDecisions", 3, "remainingToolCalls", 2, "status", "RUNNING"),
+                Map.of("step", 2, "remainingDecisions", 3, "remainingToolCalls", 2, "remainingSkillLoads", 0, "status", "RUNNING"),
                 Map.of("mode", "FINAL_ONLY"));
         int expectedTotal = 0;
         for (int i = 0; i < envelope.parts().size(); i++) {

@@ -1,0 +1,9 @@
+{
+  "name": "post-understanding",
+  "description": "阅读帖子正文、检索段落或理解配图",
+  "tools": [
+    "read_post",
+    "get_post_images",
+    "search_post_context"
+  ]
+}

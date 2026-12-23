@@ -46,7 +46,7 @@ class AgentContextBuilderTest {
 
         assertEquals("问题", context.question());
         assertEquals(2, context.runtimeState().step());
-        assertEquals(AgentRunState.MAX_DECISIONS - 1, context.runtimeState().remainingDecisions());
+        assertEquals(3, context.runtimeState().remainingDecisions());
         assertEquals(List.of(tool), context.toolDefinitions());
         assertTrue(!context.systemPrompt().contains("read_post"));
         assertEquals(List.of(AgentModel.UserGuidance.class, AgentModel.ToolExchange.class),
@@ -207,6 +207,10 @@ class AgentContextBuilderTest {
         assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, -1, status));
         assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 2, status));
         assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 1, null));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 1, -1, status));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 1, 2, status));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 0, 1, status));
+        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 0, 0, status));
         var prompt = new SystemPrompt("系统");
         var current = new CurrentContext("问题", List.of());
         var catalog = new ToolCatalog(List.of(tool));

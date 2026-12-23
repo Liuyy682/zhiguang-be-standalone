@@ -146,7 +146,8 @@ class AgentLoopTest {
         assertThat(state.status()).isEqualTo(AgentRunState.Status.STEP_LIMIT);
         loop.step(state);
         assertThat(loop.run(state)).isEqualTo(result);
-        assertThat(state.decisionCount()).isEqualTo(4);
+        assertThat(state.decisionCount()).isEqualTo(3);
+        assertThat(state.businessToolCallCount()).isEqualTo(3);
         assertThat(state.history()).containsExactly(exchange, exchange, exchange);
         assertThat(contexts).hasSize(4);
         assertThat(events).filteredOn(event -> event.step() == 4 && event.type() == Type.MODEL_COMPLETED)
@@ -212,7 +213,8 @@ class AgentLoopTest {
         var builder = mock(AgentContextBuilder.class);
         var state = new AgentRunState(REQUEST, USER_ID, null);
         var context = mock(ContextEnvelope.class);
-        when(builder.build(state)).thenReturn(context);
+        when(builder.budget(state)).thenReturn(AgentRunState.ExecutionBudget.remaining(state, false));
+        when(builder.buildTurn(state)).thenReturn(new AgentContextBuilder.Turn(context, null));
         when(context.measurePayloadSizes(org.mockito.ArgumentMatchers.any())).thenThrow(new IllegalStateException());
         when(model.decide(context)).thenReturn(new AgentModel.FinalAnswer("完成"));
         var resilient = new AgentLoop(model, tools, events::add, runs, builder);

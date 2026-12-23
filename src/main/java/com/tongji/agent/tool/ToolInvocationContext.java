@@ -3,9 +3,17 @@ package com.tongji.agent.tool;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.ReportDeadline;
 import java.util.UUID;
+import java.util.List;
+import java.util.Map;
 
 public record ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode,
-                                    ReportDeadline deadline, UUID runId, RunEvidenceAccess evidenceAccess) {
+                                    ReportDeadline deadline, UUID runId, RunEvidenceAccess evidenceAccess,
+                                    Map<String, List<String>> skillAccess) {
+    public ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode,
+                                 ReportDeadline deadline, UUID runId, RunEvidenceAccess evidenceAccess) {
+        this(userId, executionAllowed, mode, deadline, runId, evidenceAccess, null);
+    }
+
     public ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode, ReportDeadline deadline) {
         this(userId, executionAllowed, mode, deadline, null, null);
     }

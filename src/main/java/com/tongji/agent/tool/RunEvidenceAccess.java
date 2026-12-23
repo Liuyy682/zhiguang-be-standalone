@@ -40,6 +40,7 @@ public final class RunEvidenceAccess {
         Map<Integer, String> ids = new HashMap<>();
         for (int i = 0; i < history.size(); i++) {
             if (history.get(i) instanceof ToolExchange exchange && !exchange.observation().authorizationRejected()
+                    && !ReadSkillTool.NAME.equals(exchange.toolCall().name())
                     && !ReadResultTool.NAME.equals(exchange.toolCall().name())) {
                 ids.put(i, String.format(Locale.ROOT, "result_%02d", ids.size() + 1));
             }

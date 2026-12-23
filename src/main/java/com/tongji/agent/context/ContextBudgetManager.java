@@ -8,6 +8,7 @@ import com.tongji.agent.AgentModel.HistoryEntry;
 import com.tongji.agent.AgentModel.ToolExchange;
 import com.tongji.agent.AgentModel.UserGuidance;
 import com.tongji.agent.tool.ReadResultTool;
+import com.tongji.agent.tool.ReadSkillTool;
 import com.tongji.agent.tool.ToolRegistry;
 import org.springframework.stereotype.Component;
 
@@ -43,14 +44,15 @@ public class ContextBudgetManager {
         var original = measure(initial);
         var current = original;
         int latest = history.size() - 1;
-        while (latest >= 0 && !(history.get(latest) instanceof ToolExchange)) latest--;
+        while (latest >= 0 && (!(history.get(latest) instanceof ToolExchange exchange)
+                || ReadSkillTool.NAME.equals(exchange.toolCall().name()))) latest--;
 
         // 只替换快照中的观察，保留调用、用户指令和最新证据。
         outer:
         for (Stage stage : Stage.values()) {
-            for (int i = 0; i < latest; i++) {
+            for (int i = 0; i < history.size(); i++) {
                 if (current.exceeded().isEmpty()) break outer;
-                if (!(history.get(i) instanceof ToolExchange exchange)) continue;
+                if (i == latest || !(history.get(i) instanceof ToolExchange exchange)) continue;
                 var observation = exchange.observation();
                 boolean images = !observation.images().isEmpty();
                 long before = effectiveBytes(exchange);
@@ -76,7 +78,7 @@ public class ContextBudgetManager {
                 compacted.set(i);
                 reasons.add(stage.name());
                 if (images) reasons.add("PRUNE_HISTORICAL_IMAGES");
-                candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), withGuidance(initial),
+                candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), withGuidance(initial), initial.skillCatalog(),
                         new CurrentContext(initial.question(), history), initial.runtimeState(), initial.outputContract());
                 current = measure(candidate);
             }

@@ -109,6 +109,27 @@ class AgentCheckpointRecoveryTest {
     }
 
     @Test
+    void restoresLegacyBusinessQuotaAndPersistsSkillPolicy() {
+        var state = create("技能恢复");
+        jdbc.update("""
+                UPDATE agent_run SET decision_count = 2,
+                  checkpoint_json = JSON_OBJECT('traceId', ?, 'history', JSON_ARRAY(), 'pendingToolCall', NULL)
+                WHERE user_id = ? AND run_id = ?
+                """, state.traceId().toString(), USER_ID, runId.toString());
+        var legacy = repository.load(USER_ID, runId).orElseThrow();
+        assertThat(legacy.businessToolCallCount()).isEqualTo(2);
+        assertThat(AgentRunState.ExecutionBudget.remaining(legacy, true).business()).isOne();
+        legacy.incrementDecisionCount();
+        legacy.incrementSkillLoadCount();
+        legacy.activateSkill("audience-analysis");
+        repository.saveCheckpoint(legacy);
+        var restored = repository.load(USER_ID, runId).orElseThrow();
+        assertThat(restored.activatedSkills()).containsExactly("audience-analysis");
+        assertThat(restored.businessToolCallCount()).isEqualTo(2);
+        assertThat(restored.skillLoadCount()).isOne();
+    }
+
+    @Test
     void isolatesOwnersAndRejectsStaleWriters() {
         var state = create("查看图片");
         assertThat(repository.load(USER_ID + 1, runId)).isEmpty();

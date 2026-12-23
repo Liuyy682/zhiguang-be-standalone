@@ -1,0 +1,8 @@
+{
+  "name": "audience-analysis",
+  "description": "查看评论或生成本人帖子的反馈报告",
+  "tools": [
+    "list_post_comments",
+    "generate_feedback_report"
+  ]
+}

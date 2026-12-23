@@ -2,13 +2,35 @@ package com.tongji.agent;
 
 import com.tongji.agent.tool.ToolRegistry;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
+import java.util.Set;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 
 /** 单次运行的内存状态。由同一执行方在完整步骤之间暂停和恢复。 */
 public final class AgentRunState {
 
-    public static final int MAX_DECISIONS = 4;
+    public record ExecutionBudget(int business, int loads, int total) {
+        private static final int MAX_BUSINESS_TOOL_CALLS = 3;
+        private static final int MAX_SKILL_LOADS = 2;
+        private static final int MAX_TOTAL_DECISIONS = MAX_BUSINESS_TOOL_CALLS + MAX_SKILL_LOADS + 1;
+
+        public static ExecutionBudget remaining(AgentRunState state, boolean enabled) {
+            int limit = enabled ? MAX_TOTAL_DECISIONS : MAX_BUSINESS_TOOL_CALLS + 1;
+            return new ExecutionBudget(Math.max(0, MAX_BUSINESS_TOOL_CALLS - state.businessToolCallCount()),
+                    enabled ? Math.max(0, MAX_SKILL_LOADS - state.skillLoadCount()) : 0,
+                    limit - state.decisionCount());
+        }
+
+        public boolean finalOnly() { return total <= 1 || business == 0; }
+    }
+
+    private int businessToolCallCount;
+    private int skillLoadCount;
+    private final Set<String> activatedSkills = new LinkedHashSet<>();
+    private final Set<String> allowedTools;
 
     private final UUID runId;
     private final UUID traceId;
@@ -28,10 +50,19 @@ public final class AgentRunState {
     private AgentCheckpoint.PendingToolCall pendingToolCall;
 
     public AgentRunState(String message, long userId, AgentRunRegistry.Run run) {
-        this(message, userId, run, run == null ? UUID.randomUUID() : run.runId(), Mode.SYNC, Status.RUNNING);
+        this(message, userId, run, null);
     }
 
-    private AgentRunState(String message, long userId, AgentRunRegistry.Run run, UUID runId, Mode mode, Status status) {
+    public AgentRunState(String message, long userId, AgentRunRegistry.Run run, Set<String> allowedTools) {
+        this(message, userId, run, allowedTools, run == null ? UUID.randomUUID() : run.runId(), Mode.SYNC, Status.RUNNING);
+    }
+
+    private AgentRunState(String message, long userId, AgentRunRegistry.Run run, Set<String> allowedTools,
+                          UUID runId, Mode mode, Status status) {
+        if (allowedTools != null && allowedTools.stream().anyMatch(t -> t == null || t.isBlank())) {
+            throw new IllegalArgumentException("允许的工具名称无效");
+        }
+        this.allowedTools = immutableSet(allowedTools);
         if (message == null || runId == null || mode == null || status == null) {
             throw new IllegalArgumentException("Agent 运行数据无效");
         }
@@ -45,7 +76,11 @@ public final class AgentRunState {
     }
 
     public static AgentRunState queued(String message, long userId, UUID runId) {
-        return new AgentRunState(message, userId, null, runId, Mode.ASYNC, Status.QUEUED);
+        return queued(message, userId, runId, null);
+    }
+
+    public static AgentRunState queued(String message, long userId, UUID runId, Set<String> allowedTools) {
+        return new AgentRunState(message, userId, null, allowedTools, runId, Mode.ASYNC, Status.QUEUED);
     }
 
     private AgentRunState(UUID runId, long userId, String message, Status status, int decisionCount,
@@ -55,6 +90,22 @@ public final class AgentRunState {
         this.message = message;
         this.status = status;
         this.decisionCount = decisionCount;
+        this.allowedTools = immutableSet(checkpoint.allowedTools());
+        activatedSkills.addAll(checkpoint.activatedSkills());
+        if (checkpoint.businessToolCallCount() == null) {
+            // 旧版非终态决策都已发起工具调用，挂起的调用尚未写入历史。
+            businessToolCallCount = switch (status) {
+                case RUNNING, WAITING_TASK, RESUME_PENDING, QUEUED -> decisionCount;
+                case COMPLETED, FAILED, STEP_LIMIT -> (int) Math.min(decisionCount,
+                        checkpoint.history().stream().filter(AgentModel.ToolExchange.class::isInstance).count());
+            };
+        } else {
+            businessToolCallCount = checkpoint.businessToolCallCount();
+            skillLoadCount = checkpoint.skillLoadCount() == null ? 0 : checkpoint.skillLoadCount();
+            if ((long) businessToolCallCount + skillLoadCount > decisionCount) {
+                throw new IllegalArgumentException("工具调用超过决策次数");
+            }
+        }
         this.answer = answer;
         this.version = version;
         this.traceId = checkpoint.traceId();
@@ -76,6 +127,19 @@ public final class AgentRunState {
         }
         return new AgentRunState(runId, userId, message, status, decisionCount, answer, version, checkpoint, mode);
     }
+
+    private static Set<String> immutableSet(Collection<String> names) {
+        return names == null ? null : Collections.unmodifiableSet(new LinkedHashSet<>(names));
+    }
+
+    public int businessToolCallCount() { return businessToolCallCount; }
+    public int skillLoadCount() { return skillLoadCount; }
+    public Set<String> activatedSkills() { return immutableSet(activatedSkills); }
+    public Set<String> allowedTools() { return allowedTools; }
+
+    void incrementBusinessToolCallCount() { requireRunning(); businessToolCallCount++; }
+    void incrementSkillLoadCount() { requireRunning(); skillLoadCount++; }
+    void activateSkill(String name) { requireRunning(); activatedSkills.add(name); }
 
     public String message() { return message; }
     public long userId() { return userId; }
@@ -117,7 +181,8 @@ public final class AgentRunState {
     void incrementVersion() { version = Math.incrementExact(version); }
 
     public AgentCheckpoint checkpoint() {
-        return new AgentCheckpoint(traceId, history, pendingToolCall);
+        return new AgentCheckpoint(traceId, history, pendingToolCall, List.copyOf(activatedSkills),
+                businessToolCallCount, skillLoadCount, allowedTools == null ? null : List.copyOf(allowedTools));
     }
 
     AgentRunRegistry.Run run() { return run; }

@@ -28,8 +28,7 @@ public class ReadResultTool implements AgentTool<ReadResultTool.Arguments, ReadR
 
     @Override
     public ToolDefinition definition() {
-        return new ToolDefinition(NAME, "按 resultId 分页回查当前运行历史工具观察的原始 JSON 文本。图片仅返回元数据与可用图号，"
-                + "不含画面，重看画面需按图号调用 get_post_images。", List.of(
+        return new ToolDefinition(NAME, "按 resultId 分页回查当前运行历史工具观察的原始 JSON 文本。图片工具结果仅回查元数据与可用图号，不含画面。", List.of(
                 new ToolParameter("resultId", "string", "历史结果编号 result_[0-9]{2,4}", true),
                 new ToolParameter("cursor", "string", "上一页的 nextCursor，首页省略", false),
                 new ToolParameter("limit", "integer", "每页 1..8000 个码点，默认 " + budget.readbackPageCodePoints(), false)));

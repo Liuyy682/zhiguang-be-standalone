@@ -1,6 +1,9 @@
 package com.tongji.agent.context;
 
 import com.tongji.agent.AgentRunState;
+import com.tongji.agent.skill.SkillPolicy;
+import com.tongji.agent.skill.SkillRegistry;
+import com.tongji.agent.tool.ReadSkillTool;
 import com.tongji.agent.tool.RunEvidenceAccess;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,42 +26,58 @@ public class AgentContextBuilder {
             """;
 
     private final ToolRegistry registry;
-
+    private final SkillRegistry skills;
     private final ContextBudgetManager manager;
 
     public AgentContextBuilder(ToolRegistry registry) {
         this(registry, new ContextBudgetManager(ContextBudgetProperties.defaults(), new ContextProjector(new ObjectMapper())));
     }
 
-    @Autowired
     public AgentContextBuilder(ToolRegistry registry, ContextBudgetManager manager) {
+        this(registry, manager, SkillRegistry.empty());
+    }
+
+    @Autowired
+    public AgentContextBuilder(ToolRegistry registry, ContextBudgetManager manager, SkillRegistry skills) {
         this.manager = manager;
         this.registry = registry;
+        this.skills = skills;
+        if (skills.enabled()) skills.validate(registry.definitions());
     }
+
+    public AgentRunState.ExecutionBudget budget(AgentRunState state) {
+        return AgentRunState.ExecutionBudget.remaining(state, skills.enabled());
+    }
+
+    public record Turn(ContextEnvelope context, SkillPolicy policy) {}
 
     public ContextEnvelope build(AgentRunState state) {
-        if (state == null || state.decisionCount() < 0 || state.decisionCount() >= AgentRunState.MAX_DECISIONS) {
-            throw new IllegalArgumentException("Agent 决策次数无效");
-        }
-        var tools = registry.definitions();
-        ContextEnvelope.requireElements(tools, "工具列表");
-        if (!manager.imagesEnabled()) {
-            tools = tools.stream().filter(tool -> !"get_post_images".equals(tool.name())).toList();
-        }
-        var ids = RunEvidenceAccess.indexHistory(state.history());
-        int count = state.decisionCount();
-        int remaining = AgentRunState.MAX_DECISIONS - count;
-        // 最后一次决策必须留给回答。
-        var runtime = new ContextEnvelope.RuntimeState(count + 1, remaining, remaining - 1, state.status());
-        boolean allowTools = runtime.remainingToolCalls() > 0 && !tools.isEmpty();
-        var catalog = allowTools ? new ContextEnvelope.ToolCatalog(tools, guidelines(tools)) : null;
-        var mode = allowTools ? ContextEnvelope.Mode.ACTION_OR_FINAL : ContextEnvelope.Mode.FINAL_ONLY;
-        return manager.fit(new ContextEnvelope(new ContextEnvelope.SystemPrompt(SYSTEM_PROMPT), catalog,
-                new ContextEnvelope.CurrentContext(state.message(), state.history()), runtime,
-                new ContextEnvelope.OutputContract(mode)), ids);
+        return buildTurn(state).context();
     }
 
-    private static List<String> guidelines(List<ToolDefinition> tools) {
+    public Turn buildTurn(AgentRunState state) {
+        if (state == null || state.decisionCount() < 0) {
+            throw new IllegalArgumentException("Agent 决策次数无效");
+        }
+        var budget = budget(state);
+        if (budget.total() <= 0) throw new IllegalArgumentException("Agent 决策次数无效");
+        var registered = registry.definitions();
+        ContextEnvelope.requireElements(registered, "工具列表");
+        var policy = SkillPolicy.resolve(skills, registered, state, manager.imagesEnabled(), budget);
+        var tools = policy.tools();
+        boolean allowTools = !tools.isEmpty();
+        int decisions = allowTools ? Math.min(budget.total(), budget.business() + policy.remainingLoads() + 1) : 1;
+        var runtime = new ContextEnvelope.RuntimeState(state.decisionCount() + 1, decisions,
+                allowTools ? budget.business() : 0, policy.remainingLoads(), state.status());
+        var catalog = allowTools ? new ContextEnvelope.ToolCatalog(tools, guidelines(tools, policy.catalog())) : null;
+        var mode = allowTools ? ContextEnvelope.Mode.ACTION_OR_FINAL : ContextEnvelope.Mode.FINAL_ONLY;
+        var context = new ContextEnvelope(new ContextEnvelope.SystemPrompt(SYSTEM_PROMPT), catalog, policy.catalog(),
+                new ContextEnvelope.CurrentContext(state.message(), state.history()), runtime,
+                new ContextEnvelope.OutputContract(mode));
+        return new Turn(manager.fit(context, RunEvidenceAccess.indexHistory(state.history())), policy);
+    }
+
+    private static List<String> guidelines(List<ToolDefinition> tools, ContextEnvelope.SkillCatalog catalog) {
         var names = tools.stream().map(ToolDefinition::name).collect(Collectors.toSet());
         var guidelines = new ArrayList<String>();
         if (names.contains("generate_feedback_report")) {
@@ -68,6 +87,9 @@ public class AgentContextBuilder {
         }
         if (names.contains("get_post_images") && (names.contains("read_post") || names.contains("search_post_context"))) {
             guidelines.add("需要结合图文时先查正文再取图片；只问图片时可以直接取图片。");
+        }
+        if (names.contains(ReadSkillTool.NAME) && catalog != null && catalog.skills().stream().anyMatch(s -> !s.activated())) {
+            guidelines.add("需要未激活的业务技能时，先调用 read_skill，参数 skill 填目录中的技能名。");
         }
         return guidelines;
     }
