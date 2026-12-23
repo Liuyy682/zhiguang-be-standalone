@@ -1,6 +1,9 @@
 package com.tongji.agent.context;
 
 import com.tongji.agent.AgentRunState;
+import com.tongji.agent.tool.RunEvidenceAccess;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolRegistry;
 import org.springframework.stereotype.Component;
@@ -21,7 +24,15 @@ public class AgentContextBuilder {
 
     private final ToolRegistry registry;
 
+    private final ContextBudgetManager manager;
+
     public AgentContextBuilder(ToolRegistry registry) {
+        this(registry, new ContextBudgetManager(ContextBudgetProperties.defaults(), new ContextProjector(new ObjectMapper())));
+    }
+
+    @Autowired
+    public AgentContextBuilder(ToolRegistry registry, ContextBudgetManager manager) {
+        this.manager = manager;
         this.registry = registry;
     }
 
@@ -31,6 +42,10 @@ public class AgentContextBuilder {
         }
         var tools = registry.definitions();
         ContextEnvelope.requireElements(tools, "工具列表");
+        if (!manager.imagesEnabled()) {
+            tools = tools.stream().filter(tool -> !"get_post_images".equals(tool.name())).toList();
+        }
+        var ids = RunEvidenceAccess.indexHistory(state.history());
         int count = state.decisionCount();
         int remaining = AgentRunState.MAX_DECISIONS - count;
         // 最后一次决策必须留给回答。
@@ -38,9 +53,9 @@ public class AgentContextBuilder {
         boolean allowTools = runtime.remainingToolCalls() > 0 && !tools.isEmpty();
         var catalog = allowTools ? new ContextEnvelope.ToolCatalog(tools, guidelines(tools)) : null;
         var mode = allowTools ? ContextEnvelope.Mode.ACTION_OR_FINAL : ContextEnvelope.Mode.FINAL_ONLY;
-        return new ContextEnvelope(new ContextEnvelope.SystemPrompt(SYSTEM_PROMPT), catalog,
+        return manager.fit(new ContextEnvelope(new ContextEnvelope.SystemPrompt(SYSTEM_PROMPT), catalog,
                 new ContextEnvelope.CurrentContext(state.message(), state.history()), runtime,
-                new ContextEnvelope.OutputContract(mode));
+                new ContextEnvelope.OutputContract(mode)), ids);
     }
 
     private static List<String> guidelines(List<ToolDefinition> tools) {

@@ -3,7 +3,7 @@ package com.tongji.agent;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.context.AgentContextBuilder;
-import com.tongji.agent.tool.ToolInvocationContext;
+import static com.tongji.agent.AgentContextMatchers.allowed;
 import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.tool.ToolResult;
@@ -44,7 +44,6 @@ class AgentLoopTest {
     private final ToolRegistry.Observation observation = new ToolRegistry.Observation(
             JsonNodeFactory.instance.objectNode().put("count", 2), List.of());
     private final AgentModel.ToolExchange exchange = new AgentModel.ToolExchange(action, observation);
-    private final ToolInvocationContext allowed = new ToolInvocationContext(USER_ID, true);
 
     @Test
     void stopsAtFailedCheckpointForUntrackedChat() {
@@ -65,7 +64,7 @@ class AgentLoopTest {
     @BeforeEach
     void allowToolExecution() {
         when(tools.definitions()).thenReturn(List.of(new ToolDefinition("search", "搜索", List.of())));
-        when(tools.invoke(action.name(), action.arguments(), allowed))
+        when(tools.invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(observation)));
     }
 
@@ -125,7 +124,7 @@ class AgentLoopTest {
         loop.step(state);
         assertThat(loop.run(state)).isEqualTo(result);
         assertThat(histories).hasSize(4);
-        verify(tools, times(3)).invoke(action.name(), action.arguments(), allowed);
+        verify(tools, times(3)).invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC));
         verify(tools, times(4)).definitions();
         verifyNoMoreInteractions(tools);
     }
@@ -166,7 +165,7 @@ class AgentLoopTest {
                 .extracting(AgentTraceEvent::outcome)
                 .containsExactly(Outcome.EXECUTED, Outcome.EXECUTED, Outcome.EXECUTED);
         verify(model, times(4)).decide(matchingContext(REQUEST));
-        verify(tools, times(3)).invoke(action.name(), action.arguments(), allowed);
+        verify(tools, times(3)).invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC));
         verify(tools, times(4)).definitions();
         assertThat(events).filteredOn(event -> event.type() == Type.TOOL_STARTED).hasSize(3);
         verifyNoMoreInteractions(tools);
@@ -246,7 +245,7 @@ class AgentLoopTest {
             assertThat(next.runtimeState().remainingToolCalls()).isEqualTo(2);
             return new AgentModel.FinalAnswer("已拒绝");
         });
-        when(tools.invoke(action.name(), action.arguments(), allowed))
+        when(tools.invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(rejection)));
 
         assertThat(loop.run(rejected)).isEqualTo(new AgentLoop.Result("completed", "已拒绝"));
@@ -264,7 +263,7 @@ class AgentLoopTest {
         AgentRunState terminal = new AgentRunState(REQUEST, USER_ID, null);
         ToolRegistry.Observation terminalObservation = new ToolRegistry.Observation(
                 JsonNodeFactory.instance.objectNode(), List.of(), "终态答案", false);
-        when(tools.invoke(action.name(), action.arguments(), allowed))
+        when(tools.invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(terminalObservation)));
         assertThat(loop.run(terminal)).isEqualTo(new AgentLoop.Result("completed", "终态答案"));
         assertThat(events).extracting(AgentTraceEvent::type).containsSubsequence(
@@ -290,7 +289,7 @@ class AgentLoopTest {
     void toolFailureIsTracedAndRethrownUnchanged() {
         when(model.decide(matchingContext(REQUEST))).thenReturn(action);
         IllegalStateException toolFailure = new IllegalStateException("tool detail");
-        when(tools.invoke(action.name(), action.arguments(), allowed)).thenThrow(toolFailure);
+        when(tools.invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC))).thenThrow(toolFailure);
         assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
                 .isSameAs(toolFailure);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
@@ -317,7 +316,7 @@ class AgentLoopTest {
         state.attachLease(new AgentRunRepository.RunLease(USER_ID, runId, "test", 1));
         when(model.decide(matchingContext(REQUEST))).thenReturn(action);
         when(tools.invoke(eq(action.name()), eq(action.arguments()),
-                eq(new ToolInvocationContext(USER_ID, true, AgentRunState.Mode.ASYNC)), anyList()))
+                allowed(USER_ID, runId, AgentRunState.Mode.ASYNC), anyList()))
                 .thenReturn(Optional.of(new ToolResult.Pending(runId)));
 
         loop.step(state);

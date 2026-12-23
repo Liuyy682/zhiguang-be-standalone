@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.context.ContextBudgetExceededException;
 import com.tongji.auth.token.JwtService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -98,6 +99,12 @@ public class AgentController {
             case CONFLICT -> error(HttpStatus.CONFLICT, "AGENT_GUIDANCE_CONFLICT", "该 messageId 已用于其他消息");
             case LIMIT_REACHED -> error(HttpStatus.TOO_MANY_REQUESTS, "AGENT_GUIDANCE_LIMIT_REACHED", "本次运行的补充消息已达上限");
         };
+    }
+
+    @ExceptionHandler(ContextBudgetExceededException.class)
+    public ResponseEntity<?> budgetExceeded() {
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, "AGENT_CONTEXT_BUDGET_EXCEEDED",
+                "当前上下文超出预算限制，请精简问题或缩小查询范围后重试");
     }
 
     @ExceptionHandler(AgentLoop.RunAlreadyExistsException.class)

@@ -159,4 +159,27 @@ class AgentTaskSchedulerTest {
         verify(repository, never()).failTask(any(), anyString());
         verify(renewal).cancel(false);
     }
+
+    @Test
+    void budgetFailureUsesClaimedRunAndDoesNotRetryAfterLeaseLoss() {
+        UUID id = UUID.randomUUID();
+        var candidate = new AgentRunRepository.RunCandidate(1, id, AgentRunState.Status.QUEUED, 0);
+        var state = AgentRunState.restore(id, 1, "查询", AgentRunState.Status.RUNNING, 0, null, 1,
+                AgentRunState.queued("查询", 1, id).checkpoint(), AgentRunState.Mode.ASYNC);
+        var lease = new AgentRunRepository.RunLease(1, id, "worker", 1);
+        state.attachLease(lease);
+        when(repository.runnableRuns(1)).thenReturn(List.of(candidate));
+        when(repository.claimRun(eq(candidate), anyString())).thenReturn(Optional.of(
+                new AgentRunRepository.ClaimedRun(state, lease, AgentRunRepository.ResumeMode.RUN)));
+        var tools = new com.tongji.agent.tool.ToolRegistry(List.of(), mapper);
+        var actual = new AgentLoop(mock(AgentModel.class), tools, event -> {}, repository,
+                AgentBudgetFailureTest.tinyBuilder(tools));
+        when(loop.run(state)).thenAnswer(invocation -> actual.run(state));
+        doThrow(new AgentRunRepository.LeaseLostException(id)).when(repository).failRun(state, "上下文超出限制");
+        scheduler.pollRuns();
+        verify(repository).requireRunLease(lease);
+        verify(repository).failRun(state, "上下文超出限制");
+        verify(repository, never()).failRun(state, "Agent 运行失败");
+        verify(repository, never()).failSyncRun(any(), anyString());
+    }
 }

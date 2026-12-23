@@ -45,6 +45,8 @@ public interface AgentRunRepository {
 
     void failRun(AgentRunState state, String error);
 
+    void failSyncRun(AgentRunState state, String error);
+
     List<UUID> claimableTasks(int limit);
 
     Optional<Task> claimTask(UUID taskId, String owner);

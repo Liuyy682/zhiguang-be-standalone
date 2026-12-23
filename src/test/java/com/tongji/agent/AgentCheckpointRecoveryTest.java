@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.tongji.agent.tool.PostImagesTool;
 import com.tongji.agent.context.AgentContextBuilder;
-import com.tongji.agent.tool.ToolInvocationContext;
+import static com.tongji.agent.AgentContextMatchers.allowed;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.tool.ToolResult;
 import org.junit.jupiter.api.AfterEach;
@@ -66,14 +66,14 @@ class AgentCheckpointRecoveryTest {
         var state = create("分析帖子");
         var post = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "1"));
         var comments = new AgentModel.ToolCall("list_post_comments", post.arguments());
-        var context = new ToolInvocationContext(USER_ID, true);
         var body = new ToolRegistry.Observation(mapper.createObjectNode().put("title", "正文"), List.of());
         var replies = new ToolRegistry.Observation(mapper.createObjectNode().put("text", "评论"), List.of());
         var tools = mock(ToolRegistry.class);
-        when(tools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("read_post", "读取", List.of())));
-        when(tools.invoke(post.name(), post.arguments(), context))
+        when(tools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("read_post", "读取", List.of()),
+                new com.tongji.agent.tool.ToolDefinition("list_post_comments", "评论", List.of())));
+        when(tools.invoke(eq(post.name()), eq(post.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(body)));
-        when(tools.invoke(comments.name(), comments.arguments(), context))
+        when(tools.invoke(eq(comments.name()), eq(comments.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(replies)));
         var model = mock(AgentModel.class);
         when(model.decide(matchingContext(state.message()))).thenReturn(post, comments)
@@ -101,8 +101,8 @@ class AgentCheckpointRecoveryTest {
         assertThat(completed.version()).isEqualTo(3);
         assertThat(resumed.run(completed)).isEqualTo(result);
         verify(next).decide(matchingContext("分析帖子", history));
-        verify(tools).invoke(post.name(), post.arguments(), context);
-        verify(tools).invoke(comments.name(), comments.arguments(), context);
+        verify(tools).invoke(eq(post.name()), eq(post.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC));
+        verify(tools).invoke(eq(comments.name()), eq(comments.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC));
         verify(tools, org.mockito.Mockito.times(4)).definitions();
         verifyNoMoreInteractions(next, tools);
         assertThatThrownBy(() -> fresh.complete(completed)).isInstanceOf(OptimisticLockingFailureException.class);
@@ -134,8 +134,7 @@ class AgentCheckpointRecoveryTest {
         when(model.decide(matchingContext("权限"))).thenReturn(call);
         ToolRegistry tools = mock(ToolRegistry.class);
         when(tools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("probe", "探测", List.of())));
-        ToolInvocationContext allowed = new ToolInvocationContext(USER_ID, true);
-        when(tools.invoke(eq(call.name()), eq(call.arguments()), eq(allowed)))
+        when(tools.invoke(eq(call.name()), eq(call.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(
                         new ToolRegistry.Observation(JsonNodeFactory.instance.objectNode(), List.of()))));
 
@@ -144,7 +143,7 @@ class AgentCheckpointRecoveryTest {
         loop.run(repository.load(USER_ID, runId).orElseThrow());
 
         org.mockito.Mockito.verify(tools, org.mockito.Mockito.times(3))
-                .invoke(eq(call.name()), eq(call.arguments()), eq(allowed));
+                .invoke(eq(call.name()), eq(call.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC));
         assertThat(repository.load(USER_ID, runId).orElseThrow().status()).isEqualTo(AgentRunState.Status.STEP_LIMIT);
     }
 
@@ -171,5 +170,52 @@ class AgentCheckpointRecoveryTest {
         jdbc.update("UPDATE agent_run SET checkpoint_json = '{}' WHERE user_id = ? AND run_id = ?",
                 USER_ID, runId.toString());
         assertThatThrownBy(() -> repository.load(USER_ID, runId)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void readbackCursorSurvivesMysqlJsonRoundTrip() {
+        var state = create("分页");
+        var data = mapper.createObjectNode().put("z", "中文🙂");
+        data.putArray("a").addObject().put("longKey", "尾").put("b", "开头");
+        state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post", mapper.createObjectNode()),
+                new ToolRegistry.Observation(data, List.of())));
+        var tool = new com.tongji.agent.tool.ReadResultTool();
+        var args = mapper.createObjectNode().put("resultId", "result_01").put("limit", 9);
+        var original = ReadResultToolTest.context(state);
+        var first = tool.execute(tool.parseArguments(args).orElseThrow(), original);
+        assertThat(first.nextCursor()).isNotNull();
+        state.incrementDecisionCount();
+        state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_result", args.deepCopy()),
+                new ToolRegistry.Observation(mapper.valueToTree(first), List.of())));
+        state.incrementDecisionCount();
+        repository.saveCheckpoint(state);
+        assertThat(repository.load(USER_ID + 1, runId)).isEmpty();
+        var restored = ReadResultToolTest.context(repository.load(USER_ID, runId).orElseThrow());
+        args.put("cursor", first.nextCursor()).put("limit", 8000);
+        var next = tool.parseArguments(args).orElseThrow();
+        var second = tool.execute(next, restored);
+        assertThat(second).isEqualTo(tool.execute(next, original));
+        assertThat(second.nextCursor()).isNull();
+        assertThat(first.content() + second.content()).isEqualTo(
+                original.evidenceAccess().find(USER_ID, runId, "result_01").orElseThrow().canonicalJson());
+        assertThat(restored.evidenceAccess().find(USER_ID + 1, runId, "result_01")).isEmpty();
+    }
+
+    @Test
+    void synchronousBudgetFailureIsPersistedWithVersionGuard() {
+        var state = create("超限");
+        var stale = repository.load(USER_ID, runId).orElseThrow();
+        var tools = new ToolRegistry(List.of(), mapper);
+        var loop = new AgentLoop(mock(AgentModel.class), tools, event -> {}, repository,
+                AgentBudgetFailureTest.tinyBuilder(tools));
+        assertThatThrownBy(() -> loop.run(state)).isInstanceOf(com.tongji.agent.context.ContextBudgetExceededException.class);
+        var saved = repository.load(USER_ID, runId).orElseThrow();
+        assertThat(saved.status()).isEqualTo(AgentRunState.Status.FAILED);
+        assertThat(saved.version()).isEqualTo(1);
+        assertThat(state.version()).isEqualTo(saved.version());
+        assertThat(state.status()).isEqualTo(saved.status());
+        assertThatThrownBy(() -> repository.failSyncRun(stale, "覆盖")).isInstanceOf(OptimisticLockingFailureException.class);
+        assertThat(jdbc.queryForObject("SELECT error_message FROM agent_run WHERE user_id=? AND run_id=?",
+                String.class, USER_ID, runId.toString())).isEqualTo("上下文超出限制");
     }
 }

@@ -163,6 +163,11 @@ public final class AgentRunState {
         status = Status.COMPLETED;
     }
 
+    void fail() {
+        requireRunning();
+        status = Status.FAILED;
+    }
+
     void markStepLimit() {
         requireRunning();
         status = Status.STEP_LIMIT;

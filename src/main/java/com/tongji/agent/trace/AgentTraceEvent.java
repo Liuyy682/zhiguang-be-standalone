@@ -3,6 +3,7 @@ package com.tongji.agent.trace;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.tongji.agent.context.ContextEnvelope;
+import com.tongji.agent.context.ContextBudgetExceededException;
 
 import java.time.Instant;
 import java.util.List;
@@ -20,8 +21,16 @@ public record AgentTraceEvent(
         Integer guidanceCount,
         String errorType,
         List<PayloadSize> payloadSizes,
-        Integer totalPayloadBytes,
-        Integer imageCount) {
+        Long totalPayloadBytes,
+        Integer imageCount,
+        ContextEnvelope.BudgetSummary budgetSummary) {
+
+    public AgentTraceEvent(UUID traceId, UUID runId, int step, Type type, Instant timestamp,
+                           Long durationMs, String toolName, Outcome outcome, Integer guidanceCount,
+                           String errorType, List<PayloadSize> sizes, Integer total, Integer images) {
+        this(traceId, runId, step, type, timestamp, durationMs, toolName, outcome, guidanceCount,
+                errorType, sizes, total == null ? null : total.longValue(), images, null);
+    }
 
     public AgentTraceEvent(UUID traceId, UUID runId, int step, Type type, Instant timestamp,
                            Long durationMs, String toolName, Outcome outcome, Integer guidanceCount,
@@ -33,11 +42,26 @@ public record AgentTraceEvent(
     private static final ObjectMapper CONTEXT_MAPPER = JsonMapper.builder().findAndAddModules().build();
 
     public static AgentTraceEvent contextBuilt(UUID traceId, UUID runId, int step, ContextEnvelope envelope) {
+        if (envelope.budgetSummary() != null) {
+            return budgetEvent(traceId, runId, step, Type.CONTEXT_BUILT, envelope.budgetSummary());
+        }
         var sizes = envelope.measurePayloadSizes(CONTEXT_MAPPER).stream()
                 .map(size -> new PayloadSize(size.slotKey(), size.bytes())).toList();
-        int totalBytes = sizes.stream().mapToInt(PayloadSize::bytes).sum();
+        long totalBytes = sizes.stream().mapToLong(PayloadSize::bytes).reduce(0L, Math::addExact);
         return new AgentTraceEvent(traceId, runId, step, Type.CONTEXT_BUILT, Instant.now(), null, null, null,
-                null, null, sizes, totalBytes, envelope.imageCount());
+                null, null, sizes, totalBytes, envelope.imageCount(), null);
+    }
+
+    public static AgentTraceEvent contextBudgetExceeded(UUID traceId, UUID runId, int step,
+                                                        ContextBudgetExceededException failure) {
+        return budgetEvent(traceId, runId, step, Type.CONTEXT_BUDGET_EXCEEDED, failure.budgetSummary());
+    }
+
+    private static AgentTraceEvent budgetEvent(UUID traceId, UUID runId, int step, Type type,
+                                               ContextEnvelope.BudgetSummary summary) {
+        var sizes = summary.slotPayloadSizes().stream().map(s -> new PayloadSize(s.slotKey(), s.bytes())).toList();
+        return new AgentTraceEvent(traceId, runId, step, type, Instant.now(), null, null, null, null, null,
+                sizes, summary.finalPayloadBytes(), summary.finalImageCount(), summary);
     }
 
     public AgentTraceEvent {
@@ -51,6 +75,7 @@ public record AgentTraceEvent(
         RUN_STARTED,
         RUN_RESUMED,
         CONTEXT_BUILT,
+        CONTEXT_BUDGET_EXCEEDED,
         GUIDANCE_APPLIED,
         MODEL_STARTED,
         MODEL_COMPLETED,

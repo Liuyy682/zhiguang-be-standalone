@@ -31,6 +31,31 @@ public class ContextProjector {
         this.objectMapper = objectMapper;
     }
 
+    ObjectMapper mapper() { return objectMapper; }
+
+    public long measureProjectedTextBytes(ContextEnvelope context) {
+        return switch (project(context)) {
+            case TextRequest text -> text.messages().stream().mapToLong(m -> bytes(m.getText()))
+                    .reduce(0L, Math::addExact);
+            case VisionRequest vision -> vision.messages().stream().mapToLong(m -> contentBytes(m.rawContent()))
+                    .reduce(0L, Math::addExact);
+        };
+    }
+
+    private static long contentBytes(Object content) {
+        if (content instanceof String text) return bytes(text);
+        long total = 0;
+        for (Object block : (List<?>) content) {
+            var fields = (java.util.Map<?, ?>) block;
+            if ("text".equals(fields.get("type"))) total = Math.addExact(total, bytes((String) fields.get("text")));
+        }
+        return total;
+    }
+
+    private static long bytes(String text) {
+        return text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+
     public ProjectedRequest project(ContextEnvelope context) {
         List<TurnMessage> messages = new ArrayList<>();
         StringBuilder prompt = new StringBuilder();

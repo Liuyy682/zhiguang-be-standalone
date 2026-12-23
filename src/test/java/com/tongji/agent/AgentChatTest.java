@@ -18,6 +18,9 @@ import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.trace.LoggingAgentTracer;
 import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.context.ContextProjector;
+import com.tongji.agent.context.ContextBudgetManager;
+import com.tongji.agent.context.ContextBudgetProperties;
+import com.tongji.agent.tool.ReadResultTool;
 import com.tongji.auth.config.AuthProperties;
 import com.tongji.auth.config.SecurityConfig;
 import com.tongji.auth.token.JwtService;
@@ -107,6 +110,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @WebMvcTest(controllers = AgentController.class, properties = "oss.public-domain=https://images.zhiguang.test")
 @Import({AgentRunService.class, AgentLoop.class, AgentModel.class, AgentCompletionClient.class, AgentRunRegistry.class, ToolRegistry.class,
         ContextProjector.class, AgentContextBuilder.class,
+        ReadResultTool.class, ContextBudgetProperties.class, ContextBudgetManager.class,
         LoggingAgentTracer.class,
         PostContextTool.class, PostImagesTool.class, GenerateFeedbackReportTool.class,
         SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, ReadPostTool.class,
@@ -1199,5 +1203,34 @@ class AgentChatTest {
 
     private static String messages(Prompt prompt) {
         return String.join("\n", prompt.getInstructions().stream().map(Message::getText).toList());
+    }
+
+    @Test
+    void oversizedLatestObservationReturns422BeforeNextModelCall() throws Exception {
+        when(model.call(any(Prompt.class))).thenReturn(reply(identityDecision("文".repeat(13000))));
+        chat("核对结果").andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("AGENT_CONTEXT_BUDGET_EXCEEDED"))
+                .andExpect(jsonPath("$.message").value("当前上下文超出预算限制，请精简问题或缩小查询范围后重试"));
+        verify(model).call(any(Prompt.class));
+        verify(runs).failSyncRun(org.mockito.ArgumentMatchers.argThat(state ->
+                        state.userId() == USER_ID && state.mode() == AgentRunState.Mode.SYNC && state.decisionCount() == 1),
+                org.mockito.ArgumentMatchers.eq("上下文超出限制"));
+    }
+
+    @Test
+    void retrievesOriginalEvidenceThroughRealRegistryAfterCompaction() throws Exception {
+        when(model.call(any(Prompt.class))).thenReturn(reply(identityDecision("证据".repeat(3600))),
+                reply(identityDecision("第二条".repeat(500))), reply("""
+                  {"type":"action","tool":"read_result","resultId":"result_01","limit":80}
+                  """), reply("""
+                  {"type":"final","answer":"核对完成"}
+                  """));
+        chat("回查").andExpect(status().isOk()).andExpect(jsonPath("$.answer").value("核对完成"));
+        var prompts = ArgumentCaptor.forClass(Prompt.class);
+        verify(model, times(4)).call(prompts.capture());
+        assertThat(messages(prompts.getAllValues().get(2))).contains("压缩观察", "result_01");
+        var last = prompts.getAllValues().getLast().getInstructions();
+        assertThat(last.getFirst().getText()).doesNotContain("read_result");
+        assertThat(last.getLast().getText()).contains("identity verified:证据", "nextCursor", "identity_echo");
     }
 }

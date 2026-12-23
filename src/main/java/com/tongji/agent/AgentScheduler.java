@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.context.ContextBudgetExceededException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.tool.GenerateFeedbackReportTool;
@@ -102,6 +103,8 @@ public class AgentScheduler {
                 }
             } catch (AgentRunRepository.LeaseLostException lost) {
                 throw lost;
+            } catch (ContextBudgetExceededException exceeded) {
+                repository.failRun(state, "上下文超出限制");
             } catch (RuntimeException failure) {
                 log.error("Agent 运行失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
                 repository.failRun(state, "Agent 运行失败");

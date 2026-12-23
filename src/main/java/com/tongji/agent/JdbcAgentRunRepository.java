@@ -436,6 +436,20 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     @Override
+    public void failSyncRun(AgentRunState state, String error) {
+        if (state.mode() != AgentRunState.Mode.SYNC || state.status() != AgentRunState.Status.RUNNING
+                || error == null || error.isBlank()) throw new IllegalArgumentException("同步运行失败参数无效");
+        int updated = jdbc.update("""
+                UPDATE agent_run SET status = 'FAILED', error_message = ?, version = version + 1,
+                    updated_at = CURRENT_TIMESTAMP(3)
+                WHERE user_id = ? AND run_id = ? AND version = ? AND status = 'RUNNING' AND execution_mode = 'SYNC'
+                """, error, state.userId(), state.runId().toString(), state.version());
+        requireOne(updated, state.runId(), "同步运行状态已变化");
+        state.fail();
+        state.incrementVersion();
+    }
+
+    @Override
     public void failRun(AgentRunState state, String error) {
         if (error == null || error.isBlank()) throw new IllegalArgumentException("Agent 运行错误信息不能为空");
         RunLease lease = state.lease();

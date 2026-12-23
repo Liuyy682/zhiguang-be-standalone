@@ -730,4 +730,19 @@ class AgentAsyncIntegrationTest {
         jdbc.update("UPDATE agent_task SET deadline_at = DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 SECOND) "
                 + "WHERE task_id = ?", taskId.toString());
     }
+
+    @Test
+    void asyncBudgetFailureUsesLeaseAndDoesNotExposeAnotherUsersRun() throws Exception {
+        UUID id = UUID.randomUUID();
+        runIds.add(id);
+        var tools = new ToolRegistry(List.of(), mapper);
+        var model = mock(AgentModel.class);
+        var loop = new AgentLoop(model, tools, event -> {}, repository, AgentBudgetFailureTest.tinyBuilder(tools));
+        repository.create(AgentRunState.queued("异步超限", USER_ID, id));
+        scheduler(repository, loop, mock(GenerateFeedbackReportTool.class)).pollRuns();
+        await(() -> "failed".equals(snapshot(id).status()));
+        assertThat(snapshot(id).errorMessage()).isEqualTo("上下文超出限制");
+        assertThat(repository.getSnapshot(USER_ID + 1, id)).isEmpty();
+        org.mockito.Mockito.verifyNoInteractions(model);
+    }
 }

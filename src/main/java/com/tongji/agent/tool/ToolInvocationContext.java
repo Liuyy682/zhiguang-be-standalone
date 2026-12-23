@@ -2,9 +2,14 @@ package com.tongji.agent.tool;
 
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.ReportDeadline;
+import java.util.UUID;
 
 public record ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode,
-                                    ReportDeadline deadline) {
+                                    ReportDeadline deadline, UUID runId, RunEvidenceAccess evidenceAccess) {
+    public ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode, ReportDeadline deadline) {
+        this(userId, executionAllowed, mode, deadline, null, null);
+    }
+
     public ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode) {
         this(userId, executionAllowed, mode, ReportDeadline.unlimited());
     }

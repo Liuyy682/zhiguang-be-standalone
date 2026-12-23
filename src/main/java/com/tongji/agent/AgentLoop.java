@@ -1,8 +1,12 @@
 package com.tongji.agent;
 
+import com.tongji.agent.context.ContextBudgetExceededException;
 import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.tool.ToolInvocationContext;
+import com.tongji.agent.tool.RunEvidenceAccess;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import com.tongji.agent.tool.ToolRegistry;
 import com.tongji.agent.tool.ToolResult;
 import com.tongji.agent.trace.AgentTraceEvent;
@@ -20,6 +24,7 @@ import static com.tongji.agent.AgentRunState.MAX_DECISIONS;
 
 @Service
 public class AgentLoop {
+    private static final Logger log = LoggerFactory.getLogger(AgentLoop.class);
 
     private final AgentContextBuilder contextBuilder;
     private final AgentModel model;
@@ -159,7 +164,24 @@ public class AgentLoop {
         }
 
         if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
-        ContextEnvelope context = contextBuilder.build(state);
+        ContextEnvelope context;
+        try {
+            context = contextBuilder.build(state);
+        } catch (ContextBudgetExceededException exceeded) {
+            try {
+                tracer.record(AgentTraceEvent.contextBudgetExceeded(state.traceId(), state.runId(), step, exceeded));
+            } catch (RuntimeException ignored) {
+                // 保留预算异常。
+            }
+            if (state.mode() == AgentRunState.Mode.SYNC) {
+                try {
+                    repository.failSyncRun(state, "上下文超出限制");
+                } catch (RuntimeException failure) {
+                    log.error("同步运行失败状态写入失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
+                }
+            }
+            throw exceeded;
+        }
         try {
             tracer.record(AgentTraceEvent.contextBuilt(state.traceId(), state.runId(), step, context));
         } catch (RuntimeException ignored) {
@@ -170,6 +192,11 @@ public class AgentLoop {
         AgentModel.Decision decision;
         try {
             decision = model.decide(context);
+            if (decision instanceof AgentModel.ToolCall call
+                    && context.outputContract().mode() == ContextEnvelope.Mode.ACTION_OR_FINAL
+                    && context.toolDefinitions().stream().noneMatch(tool -> tool.name().equals(call.name()))) {
+                throw new IllegalStateException("模型返回了无效的 Agent 决策");
+            }
             if (decision instanceof AgentModel.ToolCall
                     && context.outputContract().mode() == ContextEnvelope.Mode.FINAL_ONLY
                     && context.runtimeState().remainingToolCalls() > 0) {
@@ -201,7 +228,8 @@ public class AgentLoop {
         Optional<ToolResult> result;
         try {
             ToolInvocationContext context = new ToolInvocationContext(
-                    state.userId(), step < MAX_DECISIONS, state.mode());
+                    state.userId(), step < MAX_DECISIONS, state.mode(), ReportDeadline.unlimited(),
+                    state.runId(), RunEvidenceAccess.forRun(state));
             if (state.mode() == AgentRunState.Mode.ASYNC) {
                 result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context, state.history());
             } else {

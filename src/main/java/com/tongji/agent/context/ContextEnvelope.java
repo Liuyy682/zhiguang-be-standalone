@@ -122,6 +122,28 @@ public final class ContextEnvelope {
         public Trust trust() { return slot.trust(); }
     }
 
+    public record BudgetSummary(long originalPayloadBytes, long originalEffectiveBytes, long finalPayloadBytes,
+                                long effectiveInputBytes, long historyBytes, long toolResultsBytes,
+                                long maxInputBytes, long maxHistoryBytes, long maxToolResultsBytes,
+                                int originalImageCount, int finalImageCount, int maxImages,
+                                List<String> pruningReasons, List<String> exceededDimensions,
+                                List<PayloadSize> slotPayloadSizes) {
+        public BudgetSummary {
+            pruningReasons = pruningReasons.stream().distinct().toList();
+            exceededDimensions = List.copyOf(exceededDimensions);
+            slotPayloadSizes = List.copyOf(slotPayloadSizes);
+        }
+    }
+
+    private final BudgetSummary budgetSummary;
+    public BudgetSummary budgetSummary() { return budgetSummary; }
+    ToolCatalog catalog() { return catalog; }
+    CurrentContext current() { return current; }
+
+    ContextEnvelope withSummary(BudgetSummary summary) {
+        return new ContextEnvelope(prompt, catalog, current, runtime, contract, summary);
+    }
+
     private final List<Part> parts;
     private final SystemPrompt prompt;
     private final ToolCatalog catalog;
@@ -131,6 +153,12 @@ public final class ContextEnvelope {
 
     public ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, CurrentContext current,
                            RuntimeState runtime, OutputContract contract) {
+        this(prompt, catalog, current, runtime, contract, null);
+    }
+
+    private ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, CurrentContext current,
+                            RuntimeState runtime, OutputContract contract, BudgetSummary summary) {
+        this.budgetSummary = summary;
         if (prompt == null || current == null || runtime == null || contract == null) {
             throw new IllegalArgumentException("缺少必要的 Agent 上下文");
         }
@@ -167,7 +195,7 @@ public final class ContextEnvelope {
         return current.historyView().stream()
                 .filter(AgentModel.ToolExchange.class::isInstance)
                 .map(AgentModel.ToolExchange.class::cast)
-                .mapToInt(exchange -> exchange.observation().images().size()).sum();
+                .mapToInt(exchange -> exchange.observation().images().size()).reduce(0, Math::addExact);
     }
 
     public record PayloadSize(String slotKey, int bytes) {}
@@ -191,11 +219,18 @@ public final class ContextEnvelope {
     }
 
     private static Map<String, Object> visibleConversation(CurrentContext conversation) {
-        var history = conversation.historyView().stream().map(entry -> switch (entry) {
+        return Map.of("question", conversation.question(), "history", visibleHistory(conversation));
+    }
+
+    static List<?> visibleHistory(CurrentContext conversation) {
+        return conversation.historyView().stream().map(entry -> switch (entry) {
             case AgentModel.UserGuidance guidance -> Map.of("message", guidance.message());
             case AgentModel.ToolExchange exchange -> Map.of("toolCall", exchange.toolCall(),
-                    "observation", Map.of("data", exchange.observation().data(), "images", exchange.observation().images()));
+                    "observation", visibleObservation(exchange));
         }).toList();
-        return Map.of("question", conversation.question(), "history", history);
+    }
+
+    static Map<String, Object> visibleObservation(AgentModel.ToolExchange exchange) {
+        return Map.of("data", exchange.observation().data(), "images", exchange.observation().images());
     }
 }
