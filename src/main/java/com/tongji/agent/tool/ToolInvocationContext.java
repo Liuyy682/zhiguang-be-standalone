@@ -8,7 +8,11 @@ import java.util.Map;
 
 public record ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode,
                                     ReportDeadline deadline, UUID runId, RunEvidenceAccess evidenceAccess,
-                                    Map<String, List<String>> skillAccess) {
+                                    Map<String, List<String>> skillAccess, com.tongji.agent.ConversationHistory.Access historyAccess) {
+    public ToolInvocationContext(long userId, boolean allowed, AgentRunState.Mode mode, ReportDeadline deadline,
+                                 UUID run, RunEvidenceAccess evidence, Map<String,List<String>> skills) {
+        this(userId, allowed, mode, deadline, run, evidence, skills, null);
+    }
     public ToolInvocationContext(long userId, boolean executionAllowed, AgentRunState.Mode mode,
                                  ReportDeadline deadline, UUID runId, RunEvidenceAccess evidenceAccess) {
         this(userId, executionAllowed, mode, deadline, runId, evidenceAccess, null);

@@ -47,16 +47,31 @@ public class AgentLoop {
     }
 
     public Result run(String message, long userId, AgentRunRegistry.Run run) {
-        AgentRunState state = new AgentRunState(message, userId, run);
+        return run(message, userId, run, null, false);
+    }
+
+    public Result run(String message, long userId, AgentRunRegistry.Run run, java.util.UUID conversation, boolean shift) {
+        AgentRunState state = new AgentRunState(message, userId, run).conversation(conversation, shift);
         try {
             repository.create(state);
         } catch (DuplicateKeyException conflict) {
             throw new RunAlreadyExistsException(conflict);
         }
-        if (run != null) {
-            run.activate();
+        boolean finished = false;
+        try {
+            if (run != null) run.activate();
+            Result result = run(state);
+            finished = true;
+            return result;
+        } finally {
+            if (!finished && conversation != null && state.status() != AgentRunState.Status.FAILED) {
+                try {
+                    repository.failSyncRun(state, "同步会话运行异常");
+                } catch (RuntimeException failure) {
+                    log.error("同步运行失败状态写入失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
+                }
+            }
         }
-        return run(state);
     }
 
     static final class RunAlreadyExistsException extends RuntimeException {
@@ -95,10 +110,11 @@ public class AgentLoop {
         emit(state, step, Type.TOOL_COMPLETED, null, exchange.toolCall().name(),
                 toolOutcome(exchange.observation()), null, null);
         if (exchange.observation().terminalAnswer() != null
-                && !exchange.observation().authorizationRejected()) {
+                && !exchange.observation().authorizationRejected() && contextBuilder.allowed(state, exchange)) {
             boolean completed;
             try {
-                completed = repository.tryCompleteWithoutPendingGuidance(state, exchange.observation().terminalAnswer());
+                completed = state.tryDeliver(exchange, () ->
+                        repository.tryCompleteWithoutPendingGuidance(state, exchange.observation().terminalAnswer()));
             } catch (RuntimeException failure) {
                 traceRunFailure(state, step, failure);
                 throw failure;
@@ -238,7 +254,7 @@ public class AgentLoop {
             ToolInvocationContext context = new ToolInvocationContext(
                     state.userId(), turn.context().outputContract().mode() == ContextEnvelope.Mode.ACTION_OR_FINAL,
                     state.mode(), ReportDeadline.unlimited(),
-                    state.runId(), RunEvidenceAccess.forRun(state), turn.policy().access());
+                    state.runId(), contextBuilder.evidence(state), turn.policy().access(), contextBuilder.historyAccess(state));
             if (state.mode() == AgentRunState.Mode.ASYNC) {
                 result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context, state.history());
             } else {
@@ -265,10 +281,13 @@ public class AgentLoop {
                 if (loading && !observation.authorizationRejected() && "ok".equals(observation.data().path("status").textValue())) {
                     state.activateSkill(call.arguments().path("skill").textValue());
                 }
-                if (observation.terminalAnswer() != null) {
+                var exchange = new AgentModel.ToolExchange(call, observation);
+                if (observation.terminalAnswer() != null && !observation.authorizationRejected()
+                        && contextBuilder.allowed(state, exchange)) {
+                    state.observe(call.name(), observation);
                     state.complete(observation.terminalAnswer());
                 } else {
-                    state.addHistoryEntry(new AgentModel.ToolExchange(call, observation));
+                    state.addHistoryEntry(exchange);
                 }
             }
         }

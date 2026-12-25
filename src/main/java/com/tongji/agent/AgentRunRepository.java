@@ -80,7 +80,13 @@ public interface AgentRunRepository {
                 String leaseOwner, long fence, int attempts, ReportDeadline deadline) {}
 
     record Snapshot(UUID runId, String status, String answer, String errorMessage,
-                    TaskView task, List<UUID> unappliedGuidanceIds) {}
+                    TaskView task, List<UUID> unappliedGuidanceIds,
+                    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                    UUID conversationId) {
+        public Snapshot(UUID id, String status, String answer, String error, TaskView task, List<UUID> ids) {
+            this(id, status, answer, error, task, ids, null);
+        }
+    }
 
     record TaskView(UUID taskId, String status, ObjectNode result, String errorMessage) {}
 }

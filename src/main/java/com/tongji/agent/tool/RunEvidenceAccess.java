@@ -5,6 +5,7 @@ import com.tongji.agent.AgentModel.ToolExchange;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.context.CanonicalJson;
 
+import com.tongji.agent.*;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -18,12 +19,17 @@ public final class RunEvidenceAccess {
     private final Map<Integer, String> ids;
     private final Map<String, StoredResult> results = new HashMap<>();
 
-    private RunEvidenceAccess(long owner, UUID runId, List<HistoryEntry> history) {
+    private final Map<String, List<ReferencedResource>> refs = new HashMap<>();
+    private final PostResourceAccessPolicy policy;
+
+    private RunEvidenceAccess(long owner, UUID runId, List<HistoryEntry> history, PostResourceAccessPolicy policy) {
+        this.policy = policy;
         this.owner = owner;
         this.runId = runId;
         ids = indexHistory(history);
         ids.forEach((index, id) -> {
             var exchange = (ToolExchange) history.get(index);
+            refs.put(id, ResourceReferenceExtractor.extract(exchange));
             var observation = exchange.observation();
             String json = CanonicalJson.serialize(observation.data());
             results.put(id, new StoredResult(id, exchange.toolCall().name(), json,
@@ -33,7 +39,15 @@ public final class RunEvidenceAccess {
     }
 
     public static RunEvidenceAccess forRun(AgentRunState state) {
-        return new RunEvidenceAccess(state.userId(), state.runId(), state.history());
+        return forRun(state, null);
+    }
+
+    public static RunEvidenceAccess forRun(AgentRunState state, PostResourceAccessPolicy policy) {
+        return new RunEvidenceAccess(state.userId(), state.runId(), state.history(), policy);
+    }
+
+    List<ReferencedResource> references(String id) {
+        return refs.getOrDefault(id, List.of());
     }
 
     public static Map<Integer, String> indexHistory(List<HistoryEntry> history) {
@@ -54,6 +68,7 @@ public final class RunEvidenceAccess {
 
     public Optional<StoredResult> find(long userId, UUID requestRunId, String id) {
         if (owner != userId || requestRunId == null || !requestRunId.equals(runId)) return Optional.empty();
+        if (policy != null && !policy.check(owner).allows(references(id))) return Optional.empty();
         return Optional.ofNullable(results.get(id));
     }
 

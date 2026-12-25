@@ -71,7 +71,13 @@ public class ToolRegistry {
                 || report == null || report.isBlank()) {
             throw invalidBackgroundResult();
         }
-        var observation = new GenerateFeedbackReportTool.Observation(postId, status, report);
+        if (result.has("commentIds") && !result.get("commentIds").isArray()) throw invalidBackgroundResult();
+        var ids = new java.util.ArrayList<String>();
+        for (var id : result.path("commentIds")) {
+            if (!id.asText().matches("[1-9][0-9]{0,18}") || id.asLong() <= 0) throw invalidBackgroundResult();
+            ids.add(id.asText());
+        }
+        var observation = new GenerateFeedbackReportTool.Observation(postId, status, report, ids);
         return completed(toolName, tool, observation, status.equals("unavailable"));
     }
 
@@ -102,7 +108,16 @@ public class ToolRegistry {
         }
         R observation = tool.execute(arguments, context);
 
-        return Optional.of(completed(toolName, tool, observation, false));
+        var result = completed(toolName, tool, observation, false);
+        if (observation instanceof ReadHistoryTool.Page page) {
+            return Optional.of(new ToolResult.Completed(new Observation(result.observation().data(), List.of(),
+                    null, !"ok".equals(page.status()), page.refs())));
+        }
+        if (observation instanceof ReadResultTool.Observation page) {
+            return Optional.of(new ToolResult.Completed(new Observation(result.observation().data(), List.of(),
+                    null, "unavailable".equals(page.status()), context.evidenceAccess().references(page.resultId()))));
+        }
+        return Optional.of(result);
     }
 
     private static Optional<ToolResult.Completed> reusableReport(
@@ -145,7 +160,13 @@ public class ToolRegistry {
     }
 
     public record Observation(ObjectNode data, List<PostImagesTool.Image> images, String terminalAnswer,
-                              boolean authorizationRejected) {
+                              boolean authorizationRejected, List<com.tongji.agent.ReferencedResource> references) {
+        public Observation {
+            references = references == null ? List.of() : List.copyOf(references);
+        }
+        public Observation(ObjectNode data, List<PostImagesTool.Image> images, String answer, boolean rejected) {
+            this(data, images, answer, rejected, List.of());
+        }
         public Observation(ObjectNode data, List<PostImagesTool.Image> images) {
             this(data, images, null, false);
         }

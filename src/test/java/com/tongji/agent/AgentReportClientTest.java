@@ -38,6 +38,27 @@ class AgentReportClientTest {
     }
 
     @Test
+    void summaryUsesIndependentTimeout() throws Exception {
+        var release = new CountDownLatch(1);
+        server = server(exchange -> {
+            try (exchange) {
+                release.await(6, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        var config = new AgentConversationProperties(3,4,5000,60,3,30,1,20,24576,8192);
+        var summary = new AgentSummaryClient(client(Duration.ofSeconds(10)),config);
+        try {
+            var failure = assertThrows(RestClientException.class, () -> summary.complete("{}"));
+            assertTrue(failure.getCause() instanceof java.util.concurrent.TimeoutException
+                    || failure.getCause() instanceof java.net.http.HttpTimeoutException);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void connectionTimeoutBoundsStalledTlsHandshake() throws Exception {
         // 只监听 TCP 端口，不响应 TLS 握手。连接超时应先于 10 秒请求超时。
         try (var socket = new ServerSocket()) {

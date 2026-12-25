@@ -48,6 +48,10 @@ public class AgentReportClient {
     }
 
     String complete(List<DeepSeekApi.ChatCompletionMessage> messages, ReportDeadline deadline) {
+        return completeWithin(messages, deadline.limit(Duration.ofSeconds(properties.reportRequestTimeoutSeconds())));
+    }
+
+    String completeWithin(List<DeepSeekApi.ChatCompletionMessage> messages, Duration remaining) {
         DeepSeekApi.ChatCompletionRequest payload = new DeepSeekApi.ChatCompletionRequest(
                 List.copyOf(messages), AgentVisionClient.MODEL, null, AgentVisionClient.MAX_TOKENS, null, null, null,
                 false, null, null, null, null, null, null);
@@ -58,7 +62,6 @@ public class AgentReportClient {
             throw new RestClientException("Could not serialize DeepSeek feedback report request", exception);
         }
 
-        Duration remaining = deadline.limit(Duration.ofSeconds(properties.reportRequestTimeoutSeconds()));
         HttpRequest request = HttpRequest.newBuilder(endpoint())
                 .timeout(remaining)
                 .header("Authorization", "Bearer " + apiKey())

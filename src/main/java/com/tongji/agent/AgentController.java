@@ -28,7 +28,7 @@ import java.util.UUID;
 @RequestMapping(path = "/api/v1/agent", produces = MediaType.APPLICATION_JSON_VALUE)
 public class AgentController {
     private static final int MAX_MESSAGE_LENGTH = 2000;
-    private static final String UUID_FORMAT = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
+    static final String UUID_FORMAT = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
     private static final java.util.regex.Pattern RUN_ID_PATTERN = java.util.regex.Pattern.compile(UUID_FORMAT);
 
     private final AgentLoop agentLoop;
@@ -47,7 +47,12 @@ public class AgentController {
     @PostMapping(path = "/chat", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<?> chat(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody ChatRequest request) {
         long userId = jwtService.extractUserId(jwt);
+        UUID conversation = request.id();
         if (request.runId() == null) {
+            if (conversation != null) {
+                var result = agentLoop.run(request.message(), userId, null, conversation, request.shift());
+                return ResponseEntity.ok(new ChatResponse(result.status(), result.answer(), conversation));
+            }
             return ResponseEntity.ok(agentLoop.run(request.message(), userId));
         }
 
@@ -59,8 +64,9 @@ public class AgentController {
 
         AgentRunRegistry.Run run = activeRun.get();
         try {
-            AgentLoop.Result result = agentLoop.run(request.message(), userId, run);
-            return ResponseEntity.ok(new TrackedChatResponse(result.status(), result.answer(), runId, run.finish()));
+            AgentLoop.Result result = conversation == null ? agentLoop.run(request.message(), userId, run)
+                    : agentLoop.run(request.message(), userId, run, conversation, request.shift());
+            return ResponseEntity.ok(new TrackedChatResponse(result.status(), result.answer(), runId, run.finish(), conversation));
         } finally {
             run.finish();
         }
@@ -70,7 +76,10 @@ public class AgentController {
     public ResponseEntity<AgentRunService.Submission> submit(@AuthenticationPrincipal Jwt jwt,
                                                             @Valid @RequestBody ChatRequest request) {
         UUID id = request.runId() == null ? UUID.randomUUID() : UUID.fromString(request.runId());
-        return ResponseEntity.accepted().body(runs.submit(jwtService.extractUserId(jwt), id, request.message()));
+        long user = jwtService.extractUserId(jwt);
+        UUID conversation = request.id();
+        return ResponseEntity.accepted().body(conversation == null ? runs.submit(user, id, request.message())
+                : runs.submit(user, id, request.message(), conversation, request.shift()));
     }
 
     @GetMapping("/runs/{runId}")
@@ -122,13 +131,41 @@ public class AgentController {
     }
 
     public record ChatRequest(@NotBlank @Size(max = MAX_MESSAGE_LENGTH) String message,
-                              @Pattern(regexp = UUID_FORMAT, message = "runId 必须为 UUID") String runId) {
+                              @Pattern(regexp = UUID_FORMAT, message = "runId 必须为 UUID") String runId,
+                              @Pattern(regexp = UUID_FORMAT) String conversationId, Boolean newTopic) {
+        public ChatRequest(String message, String runId) { this(message, runId, null, false); }
+        boolean shift() { return Boolean.TRUE.equals(newTopic); }
+        UUID id() {
+            if (conversationId == null && shift()) throw new InvalidTopic();
+            return conversationId == null ? null : UUID.fromString(conversationId);
+        }
     }
+
+    private static class InvalidTopic extends RuntimeException {}
+
+    @ExceptionHandler(InvalidTopic.class)
+    public ResponseEntity<?> topicError() {
+        return error(HttpStatus.BAD_REQUEST, "BAD_REQUEST", "newTopic 仅在指定 conversationId 时有效");
+    }
+
+    @ExceptionHandler(ConversationBusyException.class)
+    public ResponseEntity<?> busy() {
+        return error(HttpStatus.CONFLICT, "AGENT_CONVERSATION_BUSY", "会话已有未结束的运行");
+    }
+
+    @ExceptionHandler(ConversationNotFoundException.class)
+    public ResponseEntity<?> missing() {
+        return error(HttpStatus.NOT_FOUND, "AGENT_CONVERSATION_NOT_FOUND", "未找到会话");
+    }
+
+    private record ChatResponse(String status, String answer, UUID conversationId) {}
 
     public record GuidanceRequest(@NotBlank @Pattern(regexp = UUID_FORMAT, message = "messageId 必须为 UUID")
                                   String messageId, @NotBlank @Size(max = MAX_MESSAGE_LENGTH) String message) {
     }
 
-    private record TrackedChatResponse(String status, String answer, UUID runId, List<UUID> unappliedGuidanceIds) {
+    private record TrackedChatResponse(String status, String answer, UUID runId, List<UUID> unappliedGuidanceIds,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            UUID conversationId) {
     }
 }

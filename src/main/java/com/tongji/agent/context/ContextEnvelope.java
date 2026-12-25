@@ -3,6 +3,7 @@ package com.tongji.agent.context;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.tongji.agent.ConversationHistory.Message;
 import com.tongji.agent.AgentModel;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.tool.ToolDefinition;
@@ -101,11 +102,23 @@ public final class ContextEnvelope {
         }
     }
 
-    public record CurrentContext(String question, List<AgentModel.HistoryEntry> history) implements Payload {
+    public record FocusContext(String summary, boolean topicShifted) implements Payload {}
+    public record ConversationSummaryPayload(long coveredFromSeq, long coveredUntilSeq,
+            com.fasterxml.jackson.databind.JsonNode summary) implements Payload {
+        public ConversationSummaryPayload { summary = summary.deepCopy(); }
+        @Override public com.fasterxml.jackson.databind.JsonNode summary() { return summary.deepCopy(); }
+    }
+
+    public record CurrentContext(String question, List<AgentModel.HistoryEntry> history,
+                                 List<Message> priorMessages) implements Payload {
+        public CurrentContext(String question, List<AgentModel.HistoryEntry> history) {
+            this(question, history, List.of());
+        }
         public CurrentContext {
             if (question == null || question.isBlank()) throw new IllegalArgumentException("用户问题不能为空");
             requireElements(history, "历史记录");
             history = copyHistory(history);
+            priorMessages = List.copyOf(priorMessages);
         }
 
         // 工具参数和观察含可变的 ObjectNode，读取时也不能暴露快照内部对象。
@@ -158,8 +171,14 @@ public final class ContextEnvelope {
     CurrentContext current() { return current; }
 
     ContextEnvelope withSummary(BudgetSummary summary) {
-        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, summary);
+        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, summary);
     }
+
+    private final FocusContext focus;
+    private final ConversationSummaryPayload reference;
+    public FocusContext focus() { return focus; }
+    public ConversationSummaryPayload reference() { return reference; }
+    public List<Message> priorMessages() { return current.priorMessages(); }
 
     private final List<Part> parts;
     private final SystemPrompt prompt;
@@ -177,11 +196,14 @@ public final class ContextEnvelope {
 
     public ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog,
                            CurrentContext current, RuntimeState runtime, OutputContract contract) {
-        this(prompt, catalog, skillCatalog, current, runtime, contract, null);
+        this(prompt, catalog, skillCatalog, current, runtime, contract, null, null, null);
     }
 
-    private ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
-                            RuntimeState runtime, OutputContract contract, BudgetSummary summary) {
+    ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
+                            RuntimeState runtime, OutputContract contract, FocusContext focus,
+                            ConversationSummaryPayload reference, BudgetSummary summary) {
+        this.focus = focus;
+        this.reference = reference;
         this.budgetSummary = summary;
         if (prompt == null || current == null || runtime == null || contract == null) {
             throw new IllegalArgumentException("缺少必要的 Agent 上下文");
@@ -202,6 +224,8 @@ public final class ContextEnvelope {
         slots.put(Slot.SYSTEM_PROMPT, prompt);
         if (catalog != null) slots.put(Slot.TOOL_CATALOG, catalog);
         if (skillCatalog != null) slots.put(Slot.SKILL_CATALOG, skillCatalog);
+        if (focus != null) slots.put(Slot.FOCUS, focus);
+        if (reference != null) slots.put(Slot.REFERENCE_CONTEXT, reference);
         slots.put(Slot.CURRENT_CONTEXT, current);
         slots.put(Slot.RUNTIME_STATE, runtime);
         slots.put(Slot.OUTPUT_CONTRACT, contract);
@@ -245,6 +269,8 @@ public final class ContextEnvelope {
     }
 
     private static Map<String, Object> visibleConversation(CurrentContext conversation) {
+        if (!conversation.priorMessages().isEmpty()) return Map.of("priorMessages", conversation.priorMessages(),
+                "question", conversation.question(), "history", visibleHistory(conversation));
         return Map.of("question", conversation.question(), "history", visibleHistory(conversation));
     }
 

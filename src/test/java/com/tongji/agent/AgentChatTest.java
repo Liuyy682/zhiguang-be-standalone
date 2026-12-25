@@ -121,6 +121,26 @@ class AgentChatTest {
     private MockMvc mvc;
 
     @Test
+    void historyToolIsConditionalWithBothCatalogModes(@Autowired List<AgentTool<?, ?>> beans) {
+        var production = new java.util.ArrayList<AgentTool<?, ?>>();
+        beans.stream().filter(t -> !t.definition().name().equals("identity_echo")).forEach(production::add);
+        production.add(new com.tongji.agent.tool.ReadHistoryTool(objectMapper));
+        var registry = new ToolRegistry(production,objectMapper);
+        var state = new AgentRunState("追问", USER_ID, null);
+        for (var skills : List.of(SkillRegistry.empty(),new SkillRegistry())) {
+            var budget = AgentRunState.ExecutionBudget.remaining(state,skills.enabled());
+            state.conversation(null,false).anchor(null);
+            var initial = com.tongji.agent.skill.SkillPolicy.resolve(skills,registry.definitions(),state,true,budget);
+            assertThat(initial.tools()).hasSize(skills.enabled()?2:10).extracting(ToolDefinition::name)
+                    .doesNotContain("read_history");
+            state.conversation(UUID.randomUUID(),false).anchor(new ConversationAnchor(2,0,null,false));
+            var follow = com.tongji.agent.skill.SkillPolicy.resolve(skills,registry.definitions(),state,true,budget);
+            assertThat(follow.tools()).hasSize(skills.enabled()?3:11).extracting(ToolDefinition::name)
+                    .containsOnlyOnce("read_history");
+        }
+    }
+
+    @Test
     void comparesFirstTurnBytesWithAllTenProductionTools(@Autowired List<AgentTool<?, ?>> beans) {
         var tools = new ToolRegistry(beans.stream().filter(t -> !t.definition().name().equals("identity_echo")).toList(),
                 objectMapper);

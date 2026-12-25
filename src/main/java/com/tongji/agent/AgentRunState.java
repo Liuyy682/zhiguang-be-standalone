@@ -27,6 +27,56 @@ public final class AgentRunState {
         public boolean finalOnly() { return total <= 1 || business == 0; }
     }
 
+    private UUID conversationId;
+    private boolean newTopic;
+    private ConversationAnchor conversationAnchor;
+    private final Set<ReferencedResource> resources = new LinkedHashSet<>();
+    private FeedbackReportMeta feedbackReportMeta;
+
+    public UUID conversationId() { return conversationId; }
+    public boolean newTopic() { return newTopic; }
+    public ConversationAnchor conversationAnchor() { return conversationAnchor; }
+    public List<ReferencedResource> referencedResources() { return List.copyOf(resources); }
+    public FeedbackReportMeta feedbackReportMeta() { return feedbackReportMeta; }
+    public void inherit(Collection<ReferencedResource> refs) { resources.addAll(refs); }
+    public boolean hasReadableHistory() {
+        return conversationId != null && conversationAnchor != null && conversationAnchor.anchorSeq() > 0;
+    }
+
+    AgentRunState conversation(UUID id, boolean shift) {
+        conversationId = id;
+        newTopic = shift;
+        return this;
+    }
+
+    void anchor(ConversationAnchor anchor) { conversationAnchor = anchor; }
+
+    boolean tryDeliver(AgentModel.ToolExchange exchange, java.util.function.BooleanSupplier complete) {
+        var previousResources = referencedResources();
+        var previousMeta = feedbackReportMeta;
+        boolean delivered = false;
+        try {
+            observe(exchange.toolCall().name(), exchange.observation());
+            delivered = complete.getAsBoolean();
+            return delivered;
+        } finally {
+            // 有待处理的补充指令时，下一轮投影需重新检查权限。
+            if (!delivered) {
+                resources.retainAll(previousResources);
+                feedbackReportMeta = previousMeta;
+            }
+        }
+    }
+
+    public void observe(String name, ToolRegistry.Observation observation) {
+        var refs = ResourceReferenceExtractor.extract(name, observation);
+        inherit(refs);
+        if (name.equals("generate_feedback_report") && !refs.isEmpty()) {
+            feedbackReportMeta = new FeedbackReportMeta(observation.data().path("postId").asText(),
+                    observation.data().path("status").asText());
+        }
+    }
+
     private int businessToolCallCount;
     private int skillLoadCount;
     private final Set<String> activatedSkills = new LinkedHashSet<>();
@@ -109,6 +159,9 @@ public final class AgentRunState {
         this.answer = answer;
         this.version = version;
         this.traceId = checkpoint.traceId();
+        conversationAnchor = checkpoint.conversationAnchor();
+        inherit(checkpoint.referencedResources());
+        feedbackReportMeta = checkpoint.feedbackReportMeta();
         this.history.addAll(checkpoint.history());
         this.pendingToolCall = checkpoint.pendingToolCall();
         this.run = null;
@@ -182,7 +235,8 @@ public final class AgentRunState {
 
     public AgentCheckpoint checkpoint() {
         return new AgentCheckpoint(traceId, history, pendingToolCall, List.copyOf(activatedSkills),
-                businessToolCallCount, skillLoadCount, allowedTools == null ? null : List.copyOf(allowedTools));
+                businessToolCallCount, skillLoadCount, allowedTools == null ? null : List.copyOf(allowedTools),
+                conversationAnchor, referencedResources(), feedbackReportMeta);
     }
 
     AgentRunRegistry.Run run() { return run; }
@@ -226,6 +280,13 @@ public final class AgentRunState {
         requireRunning();
         this.answer = answer;
         status = Status.COMPLETED;
+    }
+
+    // 正式消息写入失败时，内存可能已先进入终态，数据库事务已回滚。
+    void abortSync() {
+        if (mode != Mode.SYNC) throw new IllegalStateException();
+        status = Status.FAILED;
+        answer = null;
     }
 
     void fail() {

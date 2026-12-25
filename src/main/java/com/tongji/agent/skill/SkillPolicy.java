@@ -20,6 +20,7 @@ public record SkillPolicy(List<ToolDefinition> tools, Map<String, List<String>> 
                                       AgentRunState state, boolean imagesEnabled,
                                       AgentRunState.ExecutionBudget budget) {
         var candidates = registered.stream()
+                .filter(t -> state.hasReadableHistory() || !com.tongji.agent.tool.ReadHistoryTool.NAME.equals(t.name()))
                 .filter(t -> state.allowedTools() == null || state.allowedTools().contains(t.name()))
                 .filter(t -> imagesEnabled || !"get_post_images".equals(t.name())).toList();
         if (!registry.enabled()) {

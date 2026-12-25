@@ -79,9 +79,23 @@ public class ContextBudgetManager {
                 reasons.add(stage.name());
                 if (images) reasons.add("PRUNE_HISTORICAL_IMAGES");
                 candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), withGuidance(initial), initial.skillCatalog(),
-                        new CurrentContext(initial.question(), history), initial.runtimeState(), initial.outputContract());
+                        new CurrentContext(initial.question(), history, initial.priorMessages()), initial.runtimeState(),
+                        initial.outputContract(), initial.focus(), initial.reference(), null);
                 current = measure(candidate);
             }
+        }
+        var prior = initial.priorMessages();
+        var reference = initial.reference();
+        while (!current.exceeded().isEmpty() && (!prior.isEmpty() || reference != null)) {
+            if (!prior.isEmpty()) {
+                var oldest = prior.getFirst().runId();
+                prior = prior.stream().filter(m -> !m.runId().equals(oldest)).toList();
+            } else reference = null;
+            reasons.add("TRIM_CONVERSATION_HISTORY");
+            candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), historyHint(candidate.catalog()),
+                    initial.skillCatalog(), new CurrentContext(initial.question(), history, prior), initial.runtimeState(),
+                    initial.outputContract(), initial.focus(), reference, null);
+            current = measure(candidate);
         }
         var summary = new BudgetSummary(original.payload(), original.input(), current.payload(), current.input(),
                 current.history(), current.tools(), budget.maxInputBytes(), budget.maxHistoryBytes(),
@@ -89,6 +103,15 @@ public class ContextBudgetManager {
                 List.copyOf(reasons), current.exceeded(), current.slots());
         if (!current.exceeded().isEmpty()) throw new ContextBudgetExceededException(summary);
         return candidate.withSummary(summary);
+    }
+
+    static ToolCatalog historyHint(ToolCatalog catalog) {
+        String hint = "需要未注入的历史原文时，用 read_history 回查。";
+        if (catalog == null || catalog.guidelines().contains(hint)
+                || catalog.tools().stream().noneMatch(t -> "read_history".equals(t.name()))) return catalog;
+        var guides = new ArrayList<>(catalog.guidelines());
+        guides.add(hint);
+        return new ToolCatalog(catalog.tools(), guides);
     }
 
     private ToolCatalog withGuidance(ContextEnvelope initial) {
@@ -167,6 +190,7 @@ public class ContextBudgetManager {
         long vision = Math.multiplyExact((long) images, budget.bytesPerImage());
         long input = Math.addExact(projector.measureProjectedTextBytes(context), vision);
         long history = Math.addExact(bytes(visibleHistory(context.current())), vision);
+        if (!context.priorMessages().isEmpty()) history += bytes(context.priorMessages());
         long tools = 0;
         for (var entry : context.current().historyView()) {
             if (entry instanceof ToolExchange exchange) tools = Math.addExact(tools, effectiveBytes(exchange));

@@ -186,7 +186,7 @@ public class GenerateFeedbackReportTool implements AgentTool<GenerateFeedbackRep
                 || !"ok".equals(comments.status()) || comments.moreAvailable()
                 || !"ok".equals(metric.status())
                 || (completion != null && !completion.imagesAnalyzed() && !declaredImages.isEmpty());
-        return new Observation(postId, degraded ? "degraded" : "ok", report);
+        return new Observation(postId, degraded ? "degraded" : "ok", report, comments.items().stream().map(Comment::commentId).toList());
     }
 
     @Override
@@ -474,7 +474,12 @@ public class GenerateFeedbackReportTool implements AgentTool<GenerateFeedbackRep
 
     public record Arguments(long postId, String focus) { }
 
-    public record Observation(String postId, String status, String report) { }
+    public record Observation(String postId, String status, String report,
+                              @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+                              List<String> commentIds) {
+        public Observation(String postId, String status, String report) { this(postId, status, report, List.of()); }
+        public Observation { commentIds = commentIds == null ? List.of() : List.copyOf(commentIds); }
+    }
 
     private record CommentRead(String status, List<Comment> items, boolean moreAvailable) { }
 

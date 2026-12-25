@@ -20,7 +20,7 @@ class SkillRegistryTest {
     void productionResourcesAreSortedAndBounded() {
         var registry = new SkillRegistry();
         assertThat(registry.enabled()).isTrue();
-        assertThat(registry.publicTools()).containsExactlyInAnyOrder("read_skill", "read_result");
+        assertThat(registry.publicTools()).containsExactlyInAnyOrder("read_skill", "read_result", "read_history");
         assertThat(registry.skills()).extracting(SkillDefinition::name).containsExactly(
                 "audience-analysis", "content-discovery", "creator-insights", "post-understanding");
         assertThat(registry.skills()).extracting(SkillDefinition::tools).containsExactly(

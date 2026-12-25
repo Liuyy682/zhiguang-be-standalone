@@ -1,0 +1,3 @@
+package com.tongji.agent;
+
+public enum AccessScope { READ_POST, PUBLIC_POST, OWNER_PUBLISHED, OWNER_PUBLIC_REPORT }

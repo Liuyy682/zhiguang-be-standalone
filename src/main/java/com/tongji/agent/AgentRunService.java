@@ -18,15 +18,20 @@ public class AgentRunService {
     }
 
     public Submission submit(long userId, UUID runId, String message) {
-        var state = AgentRunState.queued(message, userId, runId);
+        return submit(userId, runId, message, null, false);
+    }
+
+    public Submission submit(long userId, UUID runId, String message, UUID conversation, boolean shift) {
+        var state = AgentRunState.queued(message, userId, runId).conversation(conversation, shift);
         try {
             repository.create(state);
         } catch (DuplicateKeyException conflict) {
             state = repository.load(userId, runId)
-                    .filter(existing -> existing.mode() == AgentRunState.Mode.ASYNC && existing.message().equals(message))
+                    .filter(existing -> existing.mode() == AgentRunState.Mode.ASYNC && existing.message().equals(message)
+                            && java.util.Objects.equals(existing.conversationId(), conversation) && existing.newTopic() == shift)
                     .orElseThrow(() -> new AgentLoop.RunAlreadyExistsException(conflict));
         }
-        return new Submission(runId, state.status().name().toLowerCase(Locale.ROOT));
+        return new Submission(runId, state.status().name().toLowerCase(Locale.ROOT), conversation);
     }
 
     public Optional<AgentRunRepository.Snapshot> get(long userId, UUID runId) {
@@ -39,5 +44,9 @@ public class AgentRunService {
                 ? repository.submitGuidance(userId, runId, messageId, message) : result;
     }
 
-    public record Submission(UUID runId, String status) {}
+    public record Submission(UUID runId, String status,
+                             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                             UUID conversationId) {
+        public Submission(UUID id, String status) { this(id, status, null); }
+    }
 }

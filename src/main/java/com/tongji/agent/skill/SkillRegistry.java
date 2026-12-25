@@ -29,7 +29,7 @@ public final class SkillRegistry {
     private final Set<String> publicTools;
 
     public SkillRegistry() {
-        this(load(new PathMatchingResourcePatternResolver()), Set.of(ReadSkillTool.NAME, ReadResultTool.NAME));
+        this(load(new PathMatchingResourcePatternResolver()), Set.of(ReadSkillTool.NAME, ReadResultTool.NAME, com.tongji.agent.tool.ReadHistoryTool.NAME));
     }
 
     private SkillRegistry(List<SkillDefinition> skills, Set<String> publicTools) {

@@ -50,6 +50,25 @@ class GenerateFeedbackReportToolTest {
     }
 
     @Test
+    void includesAnalyzedCommentsEvenWithoutCitations() {
+        when(comments.list(any())).thenReturn(Optional.of(new PostCommentService.Page(List.of(
+                new PostCommentService.Comment("7","评论一","date"),
+                new PostCommentService.Comment("8","评论二","date")),null)));
+        when(completionClient.completeFeedbackReport(any(),any(),any())).thenReturn(
+                new AgentCompletionClient.FeedbackCompletion("""
+                        {"topics":[],"suggestions":[],"drafts":[]}
+                        """, true), new AgentCompletionClient.FeedbackCompletion("invalid",true));
+        var registry = new ToolRegistry(List.of(tool),objectMapper);
+        for (String status : List.of("ok","degraded")) {
+            var report = tool.execute(new GenerateFeedbackReportTool.Arguments(POST_ID,null),context);
+            assertThat(report.status()).isEqualTo(status);
+            assertThat(report.commentIds()).containsExactly("7","8");
+            var result = registry.restoreBackgroundResult("generate_feedback_report",objectMapper.valueToTree(report));
+            assertThat(result.observation().data().path("commentIds")).isEqualTo(objectMapper.valueToTree(List.of("7","8")));
+        }
+    }
+
+    @Test
     void acceptsPositiveStringPostIdAndOptionalBoundedFocusOnly() {
         ObjectNode valid = objectMapper.createObjectNode().put("postId", "123").put("focus", "  路线清晰度  ");
         assertThat(tool.parseArguments(valid)).contains(new GenerateFeedbackReportTool.Arguments(POST_ID, "路线清晰度"));

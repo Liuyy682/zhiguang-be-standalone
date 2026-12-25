@@ -31,7 +31,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     private static final Logger log = LoggerFactory.getLogger(JdbcAgentRunRepository.class);
 
-    private static final String STATE_COLUMNS = "user_id, run_id, status, message, checkpoint_json, "
+    private static final String STATE_COLUMNS = "conversation_id, new_topic, user_id, run_id, status, message, checkpoint_json, "
             + "decision_count, answer, version, execution_mode, error_message";
 
     private static final String ACTIVE_LEASE = """
@@ -45,6 +45,13 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     private final AgentTaskProperties properties;
     private final TransactionTemplate transaction;
     private final TransactionTemplate snapshotTransaction;
+
+    private int trigger = 4;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private PostResourceAccessPolicy permissions;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configure(AgentConversationProperties config) { trigger = config.summaryTriggerTurns(); }
 
     public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties) {
         this.jdbc = jdbc;
@@ -64,14 +71,106 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     @Override
     public void create(AgentRunState state) {
-        transaction.executeWithoutResult(tx -> jdbc.update("""
+        transaction.executeWithoutResult(tx -> {
+            if (state.conversationId() != null) acquire(state);
+            jdbc.update("""
                         INSERT INTO agent_run
                             (user_id, run_id, status, message, checkpoint_json, decision_count, answer,
-                             execution_mode, error_message, version)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                             execution_mode, error_message, version, conversation_id, new_topic)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
                         """,
                 state.userId(), state.runId().toString(), state.status().name(), state.message(),
-                serialize(state.checkpoint()), state.decisionCount(), state.answer(), state.mode().name(), state.version()));
+                serialize(state.checkpoint()), state.decisionCount(), state.answer(), state.mode().name(), state.version(),
+                java.util.Objects.toString(state.conversationId(), null), state.newTopic());
+        });
+    }
+
+    private static UUID conversation(ResultSet rs) throws SQLException {
+        var id = rs.getString("conversation_id");
+        return id == null ? null : UUID.fromString(id);
+    }
+
+    private record Locked(String active, long seq, long boundary, Long summary) {}
+
+    private Locked lock(long user, UUID id) {
+        if (id == null) return null;
+        return jdbc.query("""
+                SELECT active_run_id,next_seq,topic_boundary_seq,active_summary_id FROM agent_conversation
+                WHERE user_id=? AND conversation_id=? FOR UPDATE
+                """, (r,n) -> new Locked(r.getString(1), r.getLong(2), r.getLong(3), r.getObject(4, Long.class)),
+                user, id.toString()).stream().findFirst().orElseThrow(ConversationNotFoundException::new);
+    }
+
+    private void acquire(AgentRunState state) {
+        var row = lock(state.userId(), state.conversationId());
+        String id = state.conversationId().toString();
+        if (row.active() != null && !row.active().equals(state.runId().toString())) {
+            if (!jdbc.queryForList("SELECT 1 FROM agent_run WHERE user_id=? AND run_id=?",
+                    state.userId(), state.runId().toString()).isEmpty())
+                throw new org.springframework.dao.DuplicateKeyException("运行已存在");
+            throw new ConversationBusyException();
+        }
+        var known = new java.util.HashSet<String>();
+        if (TopicShiftDetector.needsKnownPosts(state.newTopic(), state.message())) jdbc.query("""
+                SELECT DISTINCT jt.post_id FROM agent_message m JOIN JSON_TABLE(
+                COALESCE(m.referenced_resources_json,JSON_ARRAY()), '$[*]' COLUMNS(post_id VARCHAR(20) PATH '$.postId')
+                ) jt WHERE m.user_id=? AND m.conversation_id=? AND m.seq>?
+                """, (org.springframework.jdbc.core.RowCallbackHandler) r -> known.add(r.getString(1)),
+                state.userId(), id, row.boundary());
+        state.anchor(new ConversationAnchor(row.seq(), row.boundary(), row.summary(),
+                TopicShiftDetector.shifted(state.newTopic(), state.message(), known)));
+        jdbc.update("UPDATE agent_conversation SET active_run_id=? WHERE conversation_id=?", state.runId().toString(), id);
+    }
+
+    private void release(UUID id, UUID run) {
+        if (id != null) jdbc.update("UPDATE agent_conversation SET active_run_id=NULL WHERE conversation_id=? AND active_run_id=?",
+                id.toString(), run.toString());
+    }
+
+    private void finish(AgentRunState state, AgentRunState.Status status, String answer) {
+        if (state.conversationId() == null || status == AgentRunState.Status.RUNNING) return;
+        if (status == AgentRunState.Status.COMPLETED)
+            commitConversationMessages(state, answer, state.referencedResources());
+        release(state.conversationId(), state.runId());
+    }
+
+    private void commitConversationMessages(AgentRunState state, String answer, List<ReferencedResource> resources) {
+        if (!jdbc.queryForList("SELECT 1 FROM agent_message WHERE user_id=? AND run_id=? LIMIT 1",
+                state.userId(), state.runId().toString()).isEmpty()) return;
+        String id = state.conversationId().toString();
+        long seq = state.conversationAnchor().anchorSeq();
+        if (state.conversationAnchor().topicShifted()) jdbc.update("""
+                UPDATE agent_conversation SET topic_boundary_seq=next_seq,active_summary_id=NULL,
+                summary_status='IDLE',summary_attempts=0,summary_error=NULL,summary_lease_owner=NULL,summary_lease_until=NULL
+                WHERE conversation_id=?
+                """, id);
+        message(state, ++seq, "USER", state.message(), null, null);
+        for (var entry : state.history()) {
+            if (entry instanceof AgentModel.UserGuidance g) message(state, ++seq, "USER_GUIDANCE", g.message(), null, null);
+        }
+        var meta = state.feedbackReportMeta();
+        String metadata = meta == null ? null : serialize(java.util.Map.of("feedbackReport",
+                java.util.Map.of("postId", meta.postId(), "status", meta.status(), "runId", state.runId())));
+        message(state, ++seq, "ASSISTANT", answer, serialize(resources), metadata);
+        requireOne(jdbc.update("""
+                UPDATE agent_conversation SET next_seq=?,last_message_at=NOW(3)
+                WHERE conversation_id=? AND active_run_id=? AND next_seq=?
+                """, seq, id, state.runId().toString(), state.conversationAnchor().anchorSeq()), state.runId(), "会话锚点变化");
+        jdbc.update("""
+                UPDATE agent_conversation c SET summary_status='PENDING',summary_attempts=0,summary_error=NULL,
+                    summary_available_at=NOW(3)
+                WHERE conversation_id=? AND summary_status<>'RUNNING' AND
+                (SELECT COUNT(DISTINCT run_id) FROM agent_message m WHERE m.conversation_id=c.conversation_id
+                AND m.seq>COALESCE((SELECT covered_until_seq FROM agent_summary WHERE id=c.active_summary_id),
+                c.topic_boundary_seq))>=?
+                """, id, trigger);
+    }
+
+    private void message(AgentRunState state, long seq, String role, String content, String refs, String metadata) {
+        jdbc.update("""
+                INSERT INTO agent_message(user_id,conversation_id,run_id,seq,role,content,referenced_resources_json,metadata_json)
+                VALUES(?,?,?,?,?,?,?,?)
+                """, state.userId(), state.conversationId().toString(), state.runId().toString(), seq, role, content, refs, metadata);
     }
 
     @Override
@@ -96,6 +195,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
             throw new IllegalArgumentException("只能结束持有租约的异步运行");
         }
         Boolean completed = transaction.execute(tx -> {
+            lock(state.userId(), state.conversationId());
             RunLease lease = state.lease();
             List<Integer> locked = jdbc.query("""
                             SELECT 1 FROM agent_run
@@ -117,6 +217,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
             if (!pending.isEmpty()) return false;
 
             persistState(state, AgentRunState.Status.COMPLETED, answer);
+            finish(state, AgentRunState.Status.COMPLETED, answer);
             return true;
         });
         if (!Boolean.TRUE.equals(completed)) return false;
@@ -127,8 +228,10 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     private void updateState(AgentRunState state) {
         transaction.executeWithoutResult(tx -> {
+            lock(state.userId(), state.conversationId());
             persistState(state);
             markGuidanceApplied(state);
+            finish(state, state.status(), state.answer());
         });
         state.incrementVersion();
     }
@@ -280,8 +383,17 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                         """,
                 (guidanceRs, rowNum) -> UUID.fromString(guidanceRs.getString(1)),
                 rs.getLong("user_id"), rs.getString("run_id"));
+        String answer = rs.getString("answer");
+        if (permissions != null) {
+            var check = permissions.check(rs.getLong("user_id"));
+            if (answer != null && !check.allows(checkpoint.referencedResources())) answer = PostResourceAccessPolicy.REDACTED;
+            if (task != null && task.result() != null && !check.allows(ResourceReferenceExtractor.extract(
+                    pending.call().name(), new com.tongji.agent.tool.ToolRegistry.Observation(task.result(), List.of())))) {
+                task = new TaskView(task.taskId(), task.status(), mapper.createObjectNode().put("status","unavailable"), task.errorMessage());
+            }
+        }
         return new Snapshot(UUID.fromString(rs.getString("run_id")), lower(rs.getString("status")),
-                rs.getString("answer"), rs.getString("error_message"), task, unapplied);
+                answer, rs.getString("error_message"), task, unapplied, conversation(rs));
     }
 
     @Override
@@ -362,14 +474,24 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     @Override
     public int failExhaustedRuns(int limit) {
         if (limit <= 0) return 0;
-        return jdbc.update("""
-                        UPDATE agent_run SET status = 'FAILED', error_message = '异步运行恢复次数已耗尽',
-                            lease_owner = NULL, lease_until = NULL, version = version + 1,
-                            updated_at = CURRENT_TIMESTAMP(3)
-                        WHERE execution_mode = 'ASYNC' AND status = 'RUNNING'
-                          AND lease_until <= CURRENT_TIMESTAMP(3) AND recovery_count >= ?
-                        ORDER BY lease_until, user_id, run_id LIMIT ?
-                        """, properties.runMaxRecoveries(), limit);
+        record Candidate(long user, UUID id, UUID run) {}
+        var rows = jdbc.query("""
+                SELECT user_id,conversation_id,run_id FROM agent_run WHERE execution_mode='ASYNC' AND status='RUNNING'
+                AND lease_until<=NOW(3) AND recovery_count>=? ORDER BY lease_until,user_id,run_id LIMIT ?
+                """, (r,n) -> new Candidate(r.getLong(1), conversation(r), UUID.fromString(r.getString(3))),
+                properties.runMaxRecoveries(), limit);
+        int count = 0;
+        for (var row : rows) count += transaction.execute(tx -> {
+            lock(row.user(), row.id());
+            int changed = jdbc.update("""
+                    UPDATE agent_run SET status='FAILED',error_message='异步运行恢复次数已耗尽',
+                    lease_owner=NULL,lease_until=NULL,version=version+1 WHERE user_id=? AND run_id=?
+                    AND execution_mode='ASYNC' AND status='RUNNING' AND lease_until<=NOW(3) AND recovery_count>=?
+                    """, row.user(), row.run().toString(), properties.runMaxRecoveries());
+            if (changed == 1) release(row.id(), row.run());
+            return changed;
+        });
+        return count;
     }
 
     @Override
@@ -422,7 +544,9 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         if (!validResult || state.mode() != AgentRunState.Mode.ASYNC || state.pendingToolCall() != null) {
             throw new IllegalArgumentException("Agent 任务恢复数据无效");
         }
-        return jdbc.update("""
+        return transaction.execute(tx -> {
+            lock(state.userId(), state.conversationId());
+            int changed = jdbc.update("""
                         UPDATE agent_run
                         SET status = ?, checkpoint_json = ?, error_message = ?, resume_mode = 'RESUME', recovery_count = 0,
                             lease_owner = NULL, lease_until = NULL,
@@ -432,20 +556,30 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                           AND JSON_UNQUOTE(JSON_EXTRACT(checkpoint_json,
                               '$.pendingToolCall.taskId')) = ?
                         """, state.status().name(), serialize(state.checkpoint()), error,
-                state.userId(), state.runId().toString(), state.version(), taskId.toString()) == 1;
+                state.userId(), state.runId().toString(), state.version(), taskId.toString());
+            if (changed == 1 && state.status() == AgentRunState.Status.FAILED) release(state.conversationId(), state.runId());
+            return changed == 1;
+        });
     }
 
     @Override
     public void failSyncRun(AgentRunState state, String error) {
-        if (state.mode() != AgentRunState.Mode.SYNC || state.status() != AgentRunState.Status.RUNNING
+        if (state.mode() != AgentRunState.Mode.SYNC
+                || state.conversationId() == null && state.status() != AgentRunState.Status.RUNNING
                 || error == null || error.isBlank()) throw new IllegalArgumentException("同步运行失败参数无效");
-        int updated = jdbc.update("""
+        Runnable update = () -> {
+            lock(state.userId(), state.conversationId());
+            int updated = jdbc.update("""
                 UPDATE agent_run SET status = 'FAILED', error_message = ?, version = version + 1,
                     updated_at = CURRENT_TIMESTAMP(3)
                 WHERE user_id = ? AND run_id = ? AND version = ? AND status = 'RUNNING' AND execution_mode = 'SYNC'
                 """, error, state.userId(), state.runId().toString(), state.version());
-        requireOne(updated, state.runId(), "同步运行状态已变化");
-        state.fail();
+            requireOne(updated, state.runId(), "同步运行状态已变化");
+            release(state.conversationId(), state.runId());
+        };
+        if (state.conversationId() == null) update.run();
+        else transaction.executeWithoutResult(tx -> update.run());
+        state.abortSync();
         state.incrementVersion();
     }
 
@@ -454,6 +588,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         if (error == null || error.isBlank()) throw new IllegalArgumentException("Agent 运行错误信息不能为空");
         RunLease lease = state.lease();
         transaction.executeWithoutResult(tx -> {
+            lock(state.userId(), state.conversationId());
             int updated = jdbc.update("""
                             UPDATE agent_run SET status = 'FAILED', error_message = ?,
                                 lease_owner = NULL, lease_until = NULL,
@@ -464,6 +599,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                             """, error, state.userId(), state.runId().toString(), state.version(),
                     lease.owner(), lease.fence());
             if (updated != 1) throw new LeaseLostException(state.runId());
+            release(state.conversationId(), state.runId());
         });
     }
 
@@ -628,7 +764,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
             UUID.fromString(rs.getString("run_id")), rs.getLong("user_id"), rs.getString("message"),
             AgentRunState.Status.valueOf(rs.getString("status")), rs.getInt("decision_count"),
             rs.getString("answer"), rs.getLong("version"), readCheckpoint(rs.getString("checkpoint_json")),
-            AgentRunState.Mode.valueOf(rs.getString("execution_mode")));
+            AgentRunState.Mode.valueOf(rs.getString("execution_mode"))).conversation(conversation(rs), rs.getBoolean("new_topic"));
 
     private AgentCheckpoint readCheckpoint(String json) {
         try {

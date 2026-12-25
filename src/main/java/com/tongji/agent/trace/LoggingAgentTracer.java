@@ -66,7 +66,7 @@ public class LoggingAgentTracer implements AgentTracer {
     private static java.util.List<String> safeLabels(java.util.List<String> labels) {
         return labels.stream().map(label -> switch (label) {
             case "DEDUP_TOOL_RESULTS", "COMPACT_LARGE_TOOL_RESULTS", "PRUNE_HISTORICAL_IMAGES",
-                 "COMPACT_REMAINING_HISTORY", "TOTAL_INPUT", "HISTORY", "TOOL_RESULTS", "IMAGES" -> label;
+                 "COMPACT_REMAINING_HISTORY", "TRIM_CONVERSATION_HISTORY", "TOTAL_INPUT", "HISTORY", "TOOL_RESULTS", "IMAGES" -> label;
             default -> "[REDACTED]";
         }).toList();
     }

@@ -63,6 +63,17 @@ public class ContextProjector {
             }
         }
         messages.addObject().put("role", "system").put("content", prompt.toString());
+        if (context.reference() != null) {
+            user(messages, envelope("conversation_summary", "REFERENCE").set("content", mapper.valueToTree(context.reference())));
+        }
+        for (var m : context.priorMessages()) {
+            boolean assistant = m.role().equals("ASSISTANT");
+            var content = envelope(assistant ? "conversation_history_assistant" : "conversation_history_user", "CONVERSATION")
+                    .put("seq", m.seq()).put("content", m.content());
+            messages.addObject().put("role", assistant ? "assistant" : "user").put("content", content.toString());
+        }
+        if (context.focus() != null) user(messages, envelope("focus", "HOST_STATE")
+                .put("summary", context.focus().summary()).put("topicShifted", context.focus().topicShifted()));
         user(messages, envelope("user_request", "CONVERSATION").put("content", context.question()));
         appendHistory(messages, context.current());
         user(messages, tail);
