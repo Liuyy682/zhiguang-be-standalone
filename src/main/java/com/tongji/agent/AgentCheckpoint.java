@@ -9,10 +9,10 @@ public record AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> histor
                               PendingToolCall pendingToolCall, List<String> activatedSkills,
                               Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,
                               ConversationAnchor conversationAnchor, List<ReferencedResource> referencedResources,
-                              FeedbackReportMeta feedbackReportMeta) {
+                              FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot) {
     public AgentCheckpoint(UUID id, List<AgentModel.HistoryEntry> history, PendingToolCall pending,
                            List<String> skills, Integer calls, Integer loads, List<String> allowed) {
-        this(id, history, pending, skills, calls, loads, allowed, null, List.of(), null);
+        this(id, history, pending, skills, calls, loads, allowed, null, List.of(), null, null);
     }
 
     public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history, PendingToolCall pendingToolCall) {

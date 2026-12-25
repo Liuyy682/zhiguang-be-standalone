@@ -57,6 +57,11 @@ public class ThreadPoolConfig {
         return agentExecutor("AgentSummary-", 2);
     }
 
+    @Bean
+    public ThreadPoolTaskExecutor agentMemoryExecutor() {
+        return agentExecutor("AgentMemory-", 2);
+    }
+
     private ThreadPoolTaskExecutor agentExecutor(String prefix, int threads) {
         var executor = new ThreadPoolTaskExecutor();
         executor.setThreadNamePrefix(prefix);

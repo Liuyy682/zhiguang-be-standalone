@@ -1,0 +1,111 @@
+package com.tongji.agent;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.util.*;
+
+@Service
+public class AgentMemoryJobs {
+    private final JdbcTemplate jdbc;
+    private final AgentMemoryProperties config;
+    private final AgentMemoryService memories;
+    private final AgentMemoryExtractorClient extractor;
+    private final PostResourceAccessPolicy policy;
+    private final TransactionTemplate transaction;
+
+    public AgentMemoryJobs(JdbcTemplate jdbc, AgentMemoryProperties config, AgentMemoryService memories,
+                           AgentMemoryExtractorClient extractor, PostResourceAccessPolicy policy) {
+        this.jdbc = jdbc;
+        this.config = config;
+        this.memories = memories;
+        this.extractor = extractor;
+        this.policy = policy;
+        transaction = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(jdbc.getDataSource())));
+    }
+
+    record Job(long user, String run, String conversation, long authorization, String owner, long fence, int attempts) {}
+
+    Job claim() {
+        return transaction.execute(tx -> {
+            jdbc.update("""
+                    UPDATE agent_memory_job SET status='FAILED',error_message='MEMORY_LEASE_EXHAUSTED',
+                        lease_owner=NULL,lease_until=NULL
+                    WHERE status='RUNNING' AND lease_until<=NOW(3) AND attempts>=?
+                    """, config.extractionMaxAttempts());
+            var jobs = jdbc.query("""
+                    SELECT * FROM agent_memory_job WHERE attempts<? AND
+                       ((status='PENDING' AND available_at<=NOW(3)) OR (status='RUNNING' AND lease_until<=NOW(3)))
+                    ORDER BY available_at,created_at,user_id,run_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                    """, (r,n) -> new Job(r.getLong("user_id"), r.getString("run_id"), r.getString("conversation_id"),
+                    r.getLong("authorization_version"), UUID.randomUUID().toString(), r.getLong("fence")+1,
+                    r.getInt("attempts")+1), config.extractionMaxAttempts());
+            if (jobs.isEmpty()) return null;
+            var job = jobs.getFirst();
+            jdbc.update("""
+                    UPDATE agent_memory_job SET status='RUNNING',lease_owner=?,lease_until=NOW(3)+INTERVAL ? SECOND,
+                        fence=fence+1,attempts=attempts+1,error_message=NULL WHERE user_id=? AND run_id=?
+                    """, job.owner, config.extractionLeaseSeconds(), job.user, job.run);
+            return job;
+        });
+    }
+
+    private boolean transition(Job job, String status, String error, int delay, boolean rejected) {
+        return jdbc.update("""
+                UPDATE agent_memory_job SET status=?,error_message=?,available_at=NOW(3)+INTERVAL ? SECOND,
+                    attempts=attempts-?,lease_owner=NULL,lease_until=NULL
+                WHERE user_id=? AND run_id=? AND status='RUNNING' AND lease_owner=? AND fence=? AND lease_until>NOW(3)
+                """, status, error, delay, rejected ? 1 : 0, job.user, job.run, job.owner, job.fence) == 1;
+    }
+
+    void release(Job job) { transition(job, "PENDING", null, 0, true); }
+
+    private record Source(String message, String resources) {}
+
+    void process(Job job) {
+        try {
+            if (!memories.settings(job.user).permits(job.authorization)) {
+                transition(job, "COMPLETED", null, 0, false);
+                return;
+            }
+            Source source = jdbc.queryForObject("""
+                    SELECT message,JSON_EXTRACT(checkpoint_json,'$.referencedResources')
+                    FROM agent_run WHERE user_id=? AND run_id=? AND status='COMPLETED'
+                    """, (r,n) -> new Source(r.getString(1), r.getString(2)), job.user, job.run);
+            var refs = memories.resources(source.resources);
+            if (!policy.check(job.user).allows(refs)) {
+                transition(job, "COMPLETED", null, 0, false);
+                return;
+            }
+            var inputs = new ArrayList<String>();
+            inputs.add(source.message);
+            inputs.addAll(jdbc.queryForList("""
+                    SELECT h.guidance FROM agent_run r JOIN JSON_TABLE(r.checkpoint_json,'$.history[*]'
+                        COLUMNS(seq FOR ORDINALITY, kind VARCHAR(32) PATH '$.type', guidance TEXT PATH '$.message')) h
+                    WHERE r.user_id=? AND r.run_id=? AND h.kind='user_guidance' ORDER BY h.seq
+                    """, String.class, job.user, job.run));
+            var candidates = extractor.extract(inputs);
+            memories.locked(job.user, auth -> {
+                if (!transition(job, "COMPLETED", null, 0, false)) throw new LostLease();
+                if (auth.permits(job.authorization) && policy.check(job.user).allows(refs)) {
+                    for (var candidate : candidates)
+                        memories.insert(job.user, candidate.category(), candidate.content(), job.conversation,
+                                job.run, source.resources);
+                }
+                return null;
+            });
+        } catch (LostLease lost) {
+            // 已由其他 worker 接管，禁止覆盖其状态。
+        } catch (RuntimeException failure) {
+            // 模型失败时授权也可能已变更，旧代次无需再进入重试队列。
+            memories.locked(job.user, auth -> {
+                if (!auth.permits(job.authorization)) return transition(job, "COMPLETED", null, 0, false);
+                return transition(job, job.attempts >= config.extractionMaxAttempts() ? "FAILED" : "PENDING",
+                        "MEMORY_EXTRACTION_FAILED", config.extractionRetryDelaySeconds(), false);
+            });
+        }
+    }
+
+    private static final class LostLease extends RuntimeException {}
+}

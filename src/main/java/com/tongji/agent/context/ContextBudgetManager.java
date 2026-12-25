@@ -80,7 +80,7 @@ public class ContextBudgetManager {
                 if (images) reasons.add("PRUNE_HISTORICAL_IMAGES");
                 candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), withGuidance(initial), initial.skillCatalog(),
                         new CurrentContext(initial.question(), history, initial.priorMessages()), initial.runtimeState(),
-                        initial.outputContract(), initial.focus(), initial.reference(), null);
+                        initial.outputContract(), initial.focus(), initial.reference(), initial.memoryContext(), null);
                 current = measure(candidate);
             }
         }
@@ -94,7 +94,14 @@ public class ContextBudgetManager {
             reasons.add("TRIM_CONVERSATION_HISTORY");
             candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), historyHint(candidate.catalog()),
                     initial.skillCatalog(), new CurrentContext(initial.question(), history, prior), initial.runtimeState(),
-                    initial.outputContract(), initial.focus(), reference, null);
+                    initial.outputContract(), initial.focus(), reference, initial.memoryContext(), null);
+            current = measure(candidate);
+        }
+        if (!current.exceeded().isEmpty() && candidate.memoryContext() != null) {
+            reasons.add("TRIM_MEMORY_CONTEXT");
+            candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), candidate.catalog(),
+                    initial.skillCatalog(), candidate.current(), initial.runtimeState(), initial.outputContract(),
+                    initial.focus(), reference, null);
             current = measure(candidate);
         }
         var summary = new BudgetSummary(original.payload(), original.input(), current.payload(), current.input(),

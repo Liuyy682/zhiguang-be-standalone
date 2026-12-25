@@ -29,6 +29,11 @@ public class ContextProjector {
 
     public record ProjectedRequest(ObjectNode input, boolean hasImages) {}
 
+    public ObjectNode memoryJson(java.util.List<ContextEnvelope.MemoryEntry> entries) {
+        return envelope("memory_context", "REFERENCE").put("precedence", "CURRENT_REQUEST_FIRST")
+                .set("memories", mapper.valueToTree(entries));
+    }
+
     public ProjectedRequest project(ContextEnvelope context) {
         var input = mapper.createObjectNode();
         var messages = input.putArray("messages");
@@ -63,6 +68,7 @@ public class ContextProjector {
             }
         }
         messages.addObject().put("role", "system").put("content", prompt.toString());
+        if (context.memoryContext() != null) user(messages, memoryJson(context.memoryContext().memories()));
         if (context.reference() != null) {
             user(messages, envelope("conversation_summary", "REFERENCE").set("content", mapper.valueToTree(context.reference())));
         }

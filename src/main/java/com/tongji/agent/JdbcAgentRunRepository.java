@@ -46,6 +46,9 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     private final TransactionTemplate transaction;
     private final TransactionTemplate snapshotTransaction;
 
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    AgentMemoryService memories;
+
     private int trigger = 4;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private PostResourceAccessPolicy permissions;
@@ -71,6 +74,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     @Override
     public void create(AgentRunState state) {
+        if (memories != null) state.memorySnapshot(memories.recallInitial(state.userId(), state.message()));
         transaction.executeWithoutResult(tx -> {
             if (state.conversationId() != null) acquire(state);
             jdbc.update("""
@@ -128,6 +132,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     private void finish(AgentRunState state, AgentRunState.Status status, String answer) {
+        if (memories != null && status == AgentRunState.Status.COMPLETED) memories.enqueue(state);
         if (state.conversationId() == null || status == AgentRunState.Status.RUNNING) return;
         if (status == AgentRunState.Status.COMPLETED)
             commitConversationMessages(state, answer, state.referencedResources());

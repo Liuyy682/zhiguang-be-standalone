@@ -30,6 +30,10 @@ public final class AgentRunState {
     private UUID conversationId;
     private boolean newTopic;
     private ConversationAnchor conversationAnchor;
+    private MemorySnapshot memorySnapshot;
+    public MemorySnapshot memorySnapshot() { return memorySnapshot; }
+    void memorySnapshot(MemorySnapshot snapshot) { memorySnapshot = snapshot; }
+
     private final Set<ReferencedResource> resources = new LinkedHashSet<>();
     private FeedbackReportMeta feedbackReportMeta;
 
@@ -161,6 +165,7 @@ public final class AgentRunState {
         this.traceId = checkpoint.traceId();
         conversationAnchor = checkpoint.conversationAnchor();
         inherit(checkpoint.referencedResources());
+        memorySnapshot = checkpoint.memorySnapshot();
         feedbackReportMeta = checkpoint.feedbackReportMeta();
         this.history.addAll(checkpoint.history());
         this.pendingToolCall = checkpoint.pendingToolCall();
@@ -236,7 +241,7 @@ public final class AgentRunState {
     public AgentCheckpoint checkpoint() {
         return new AgentCheckpoint(traceId, history, pendingToolCall, List.copyOf(activatedSkills),
                 businessToolCallCount, skillLoadCount, allowedTools == null ? null : List.copyOf(allowedTools),
-                conversationAnchor, referencedResources(), feedbackReportMeta);
+                conversationAnchor, referencedResources(), feedbackReportMeta, memorySnapshot);
     }
 
     AgentRunRegistry.Run run() { return run; }

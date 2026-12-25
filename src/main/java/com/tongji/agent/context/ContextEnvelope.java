@@ -171,8 +171,15 @@ public final class ContextEnvelope {
     CurrentContext current() { return current; }
 
     ContextEnvelope withSummary(BudgetSummary summary) {
-        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, summary);
+        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, memoryContext, summary);
     }
+
+    public record MemoryEntry(String category, String content) {}
+    public record MemoryContextPayload(List<MemoryEntry> memories) implements Payload {
+        public MemoryContextPayload { memories = List.copyOf(memories); }
+    }
+    private final MemoryContextPayload memoryContext;
+    public MemoryContextPayload memoryContext() { return memoryContext; }
 
     private final FocusContext focus;
     private final ConversationSummaryPayload reference;
@@ -202,6 +209,13 @@ public final class ContextEnvelope {
     ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
                             RuntimeState runtime, OutputContract contract, FocusContext focus,
                             ConversationSummaryPayload reference, BudgetSummary summary) {
+        this(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, null, summary);
+    }
+
+    ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
+                    RuntimeState runtime, OutputContract contract, FocusContext focus,
+                    ConversationSummaryPayload reference, MemoryContextPayload memory, BudgetSummary summary) {
+        memoryContext = memory == null || memory.memories().isEmpty() ? null : memory;
         this.focus = focus;
         this.reference = reference;
         this.budgetSummary = summary;
@@ -225,6 +239,7 @@ public final class ContextEnvelope {
         if (catalog != null) slots.put(Slot.TOOL_CATALOG, catalog);
         if (skillCatalog != null) slots.put(Slot.SKILL_CATALOG, skillCatalog);
         if (focus != null) slots.put(Slot.FOCUS, focus);
+        if (memoryContext != null) slots.put(Slot.MEMORY_CONTEXT, memoryContext);
         if (reference != null) slots.put(Slot.REFERENCE_CONTEXT, reference);
         slots.put(Slot.CURRENT_CONTEXT, current);
         slots.put(Slot.RUNTIME_STATE, runtime);
