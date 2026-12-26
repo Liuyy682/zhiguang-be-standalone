@@ -33,6 +33,14 @@ public class AgentResumeScheduler {
         }
     }
 
+    @Scheduled(fixedDelayString = "${agent.poll-interval-ms:1000}")
+    public void pollExpiredApprovals() {
+        int expired = repository.expireApprovals(BATCH_SIZE, tools::expiredApprovalObservation);
+        if (expired > 0) {
+            log.info("Agent 超时审批回收完成 count={}", expired);
+        }
+    }
+
     private void backfill(FinishedTask task) {
         var state = repository.load(task.userId(), task.runId()).orElseThrow();
         if (state.status() != AgentRunState.Status.WAITING_TASK || state.version() != task.version()

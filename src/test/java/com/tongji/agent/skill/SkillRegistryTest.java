@@ -22,9 +22,11 @@ class SkillRegistryTest {
         assertThat(registry.enabled()).isTrue();
         assertThat(registry.publicTools()).containsExactlyInAnyOrder("read_skill", "read_result", "read_history");
         assertThat(registry.skills()).extracting(SkillDefinition::name).containsExactly(
-                "audience-analysis", "content-discovery", "creator-insights", "post-understanding");
+                "audience-analysis", "content-creation", "content-discovery", "creator-insights", "post-understanding");
         assertThat(registry.skills()).extracting(SkillDefinition::tools).containsExactly(
-                List.of("list_post_comments", "generate_feedback_report"), List.of("search_posts", "list_my_posts"),
+                List.of("list_post_comments", "generate_feedback_report"),
+                List.of("create_post_draft", "update_post_metadata"),
+                List.of("search_posts", "list_my_posts"),
                 List.of("get_post_metrics"), List.of("read_post", "get_post_images", "search_post_context"));
         assertThat(registry.skills()).allSatisfy(s -> assertThat(s.instructions()).isNotBlank());
         assertThat(SkillRegistry.empty().enabled()).isFalse();

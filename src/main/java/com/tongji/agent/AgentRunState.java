@@ -102,6 +102,7 @@ public final class AgentRunState {
     private Status status;
     private String answer;
     private AgentCheckpoint.PendingToolCall pendingToolCall;
+    private AgentCheckpoint.PendingApproval pendingApproval;
 
     public AgentRunState(String message, long userId, AgentRunRegistry.Run run) {
         this(message, userId, run, null);
@@ -149,7 +150,7 @@ public final class AgentRunState {
         if (checkpoint.businessToolCallCount() == null) {
             // 旧版非终态决策都已发起工具调用，挂起的调用尚未写入历史。
             businessToolCallCount = switch (status) {
-                case RUNNING, WAITING_TASK, RESUME_PENDING, QUEUED -> decisionCount;
+                case RUNNING, WAITING_TASK, WAITING_APPROVAL, RESUME_PENDING, QUEUED -> decisionCount;
                 case COMPLETED, FAILED, STEP_LIMIT -> (int) Math.min(decisionCount,
                         checkpoint.history().stream().filter(AgentModel.ToolExchange.class::isInstance).count());
             };
@@ -169,6 +170,7 @@ public final class AgentRunState {
         feedbackReportMeta = checkpoint.feedbackReportMeta();
         this.history.addAll(checkpoint.history());
         this.pendingToolCall = checkpoint.pendingToolCall();
+        this.pendingApproval = checkpoint.pendingApproval();
         this.run = null;
         this.mode = mode;
     }
@@ -182,6 +184,12 @@ public final class AgentRunState {
         }
         if ((status == Status.WAITING_TASK) != (checkpoint.pendingToolCall() != null)) {
             throw new IllegalArgumentException("Agent 等待状态与工具调用不匹配");
+        }
+        if ((status == Status.WAITING_APPROVAL) != (checkpoint.pendingApproval() != null)) {
+            throw new IllegalArgumentException("Agent 审批状态与待审批数据不匹配");
+        }
+        if (checkpoint.pendingToolCall() != null && checkpoint.pendingApproval() != null) {
+            throw new IllegalArgumentException("Agent checkpoint 不能同时等待后台任务和人工审批");
         }
         return new AgentRunState(runId, userId, message, status, decisionCount, answer, version, checkpoint, mode);
     }
@@ -218,6 +226,7 @@ public final class AgentRunState {
     public String answer() { return answer; }
     public long version() { return version; }
     public AgentCheckpoint.PendingToolCall pendingToolCall() { return pendingToolCall; }
+    public AgentCheckpoint.PendingApproval pendingApproval() { return pendingApproval; }
     public List<UUID> appliedGuidanceIds() { return appliedGuidanceIds; }
 
     void setAppliedGuidanceIds(List<UUID> ids) { appliedGuidanceIds = List.copyOf(ids); }
@@ -241,7 +250,7 @@ public final class AgentRunState {
     public AgentCheckpoint checkpoint() {
         return new AgentCheckpoint(traceId, history, pendingToolCall, List.copyOf(activatedSkills),
                 businessToolCallCount, skillLoadCount, allowedTools == null ? null : List.copyOf(allowedTools),
-                conversationAnchor, referencedResources(), feedbackReportMeta, memorySnapshot);
+                conversationAnchor, referencedResources(), feedbackReportMeta, memorySnapshot, pendingApproval);
     }
 
     AgentRunRegistry.Run run() { return run; }
@@ -259,7 +268,25 @@ public final class AgentRunState {
     void suspend(AgentModel.ToolCall call, UUID taskId) {
         requireRunning();
         pendingToolCall = new AgentCheckpoint.PendingToolCall(taskId, call);
+        pendingApproval = null;
         status = Status.WAITING_TASK;
+    }
+
+    void suspendForApproval(AgentModel.ToolCall call, UUID approvalId, com.fasterxml.jackson.databind.node.ObjectNode preview) {
+        requireRunning();
+        pendingApproval = new AgentCheckpoint.PendingApproval(approvalId, call, preview);
+        pendingToolCall = null;
+        status = Status.WAITING_APPROVAL;
+    }
+
+    void applyApprovalOutcome(UUID approvalId, ToolRegistry.Observation observation) {
+        if (status != Status.WAITING_APPROVAL || pendingApproval == null
+                || !pendingApproval.approvalId().equals(approvalId)) {
+            throw new IllegalStateException("Agent 当前未等待该审批");
+        }
+        history.add(new AgentModel.ToolExchange(pendingApproval.call(), observation));
+        pendingApproval = null;
+        status = Status.RESUME_PENDING;
     }
 
     void applyTaskResult(UUID taskId, ToolRegistry.Observation observation) {
@@ -310,5 +337,5 @@ public final class AgentRunState {
 
     public enum Mode { SYNC, ASYNC }
 
-    public enum Status { QUEUED, RUNNING, WAITING_TASK, RESUME_PENDING, COMPLETED, STEP_LIMIT, FAILED }
+    public enum Status { QUEUED, RUNNING, WAITING_TASK, WAITING_APPROVAL, RESUME_PENDING, COMPLETED, STEP_LIMIT, FAILED }
 }

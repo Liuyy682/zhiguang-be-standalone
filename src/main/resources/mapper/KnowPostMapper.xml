@@ -7,6 +7,7 @@
         <result property="tagId" column="tag_id" />
         <result property="tags" column="tags" />
         <result property="title" column="title" />
+        <result property="description" column="description" />
         <result property="contentUrl" column="content_url" />
         <result property="contentObjectKey" column="content_object_key" />
         <result property="contentEtag" column="content_etag" />

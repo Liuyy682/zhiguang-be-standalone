@@ -86,10 +86,12 @@ public record AgentTraceEvent(
         TOOL_STARTED,
         TOOL_COMPLETED,
         TOOL_PENDING,
+        TOOL_APPROVAL_REQUIRED,
         TOOL_FAILED,
         RUN_COMPLETED,
         RUN_STEP_LIMIT,
         RUN_WAITING_TASK,
+        RUN_WAITING_APPROVAL,
         RUN_FAILED
     }
 
@@ -100,6 +102,7 @@ public record AgentTraceEvent(
         REJECTED,
         STEP_LIMIT,
         TERMINAL_ANSWER,
-        PENDING
+        PENDING,
+        APPROVAL_REQUIRED
     }
 }

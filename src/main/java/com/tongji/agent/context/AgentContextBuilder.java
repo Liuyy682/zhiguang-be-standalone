@@ -157,6 +157,10 @@ public class AgentContextBuilder {
         if (names.contains(ReadSkillTool.NAME) && catalog != null && !catalog.catalog().isEmpty()) {
             guidelines.add("需要未激活的业务技能时，先调用 read_skill，参数 skill 填目录中的技能名。");
         }
+        if (names.contains("create_post_draft") || names.contains("update_post_metadata")) {
+            guidelines.add("写入操作（创建草稿或修改元数据）不会立即生效，会暂停等待用户确认；"
+                    + "修改已有帖子前请先核对目标帖子信息。若用户拒绝写入，尊重其决定且不要重复提交相同写入。");
+        }
         return guidelines;
     }
 }

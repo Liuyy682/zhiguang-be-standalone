@@ -7,19 +7,26 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import javax.sql.DataSource;
+import com.tongji.agent.tool.ToolRegistry;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.slf4j.Logger;
@@ -43,28 +50,48 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
     private final AgentTaskProperties properties;
+    private final int approvalTimeoutSeconds;
     private final TransactionTemplate transaction;
     private final TransactionTemplate snapshotTransaction;
 
-    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    @Autowired(required=false)
     AgentMemoryService memories;
 
     private int trigger = 4;
-    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    @Autowired(required=false)
     private PostResourceAccessPolicy permissions;
 
-    @org.springframework.beans.factory.annotation.Autowired
+    @Autowired
     void configure(AgentConversationProperties config) { trigger = config.summaryTriggerTurns(); }
 
     public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties) {
+        this(jdbc, mapper, properties, AgentApprovalProperties.defaults(), null);
+    }
+
+    @Autowired
+    public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties,
+                                  ObjectProvider<AgentApprovalProperties> approvalProperties,
+                                  ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+        this(jdbc, mapper, properties,
+                approvalProperties.getIfAvailable(AgentApprovalProperties::defaults),
+                transactionManagerProvider.getIfAvailable());
+    }
+
+    private JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties,
+                                   AgentApprovalProperties approvalProperties,
+                                   PlatformTransactionManager providedManager) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.properties = properties;
-        DataSource dataSource = jdbc.getDataSource();
-        if (dataSource == null) {
-            throw new IllegalArgumentException("AgentRunRepository 需要配置数据源");
+        this.approvalTimeoutSeconds = approvalProperties.timeoutSeconds();
+        PlatformTransactionManager manager = providedManager;
+        if (manager == null) {
+            DataSource dataSource = jdbc.getDataSource();
+            if (dataSource == null) {
+                throw new IllegalArgumentException("AgentRunRepository 需要配置数据源");
+            }
+            manager = new DataSourceTransactionManager(dataSource);
         }
-        DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.snapshotTransaction = new TransactionTemplate(manager);
@@ -295,6 +322,231 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     @Override
+    public void suspendWithApproval(AgentRunState state) {
+        if (state.status() != AgentRunState.Status.WAITING_APPROVAL || state.mode() != AgentRunState.Mode.ASYNC
+                || state.pendingApproval() == null) {
+            throw new IllegalArgumentException("只能为异步运行提交待审批检查点");
+        }
+        AgentCheckpoint.PendingApproval pending = state.pendingApproval();
+        transaction.executeWithoutResult(tx -> {
+            persistState(state);
+            jdbc.update("""
+                            INSERT INTO agent_approval
+                                (approval_id, user_id, run_id, tool_name, input_json, preview_json, status, expires_at)
+                            VALUES (?, ?, ?, ?, ?, ?, 'PENDING',
+                                DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND))
+                            """,
+                    pending.approvalId().toString(), state.userId(), state.runId().toString(),
+                    pending.call().name(), serialize(pending.call().arguments()),
+                    serialize(pending.preview()), approvalTimeoutSeconds);
+            markGuidanceApplied(state);
+        });
+        state.incrementVersion();
+    }
+
+    @Override
+    public Optional<ApprovalView> getApproval(long userId, UUID runId, UUID approvalId) {
+        return jdbc.query("""
+                        SELECT a.approval_id, a.run_id, r.conversation_id, a.tool_name, a.status,
+                               a.input_json, a.approved_input_json, a.preview_json, a.decision_reason,
+                               a.result_json, a.error_message, a.expires_at, a.decided_at, a.created_at
+                        FROM agent_approval a
+                        JOIN agent_run r ON r.user_id = a.user_id AND r.run_id = a.run_id
+                        WHERE a.user_id = ? AND a.run_id = ? AND a.approval_id = ?
+                        """, APPROVAL_MAPPER, userId, runId.toString(), approvalId.toString())
+                .stream().findFirst();
+    }
+
+    @Override
+    public List<ApprovalView> listApprovals(long userId, ApprovalStatus status, int limit) {
+        if (limit <= 0) return List.of();
+        if (status == null) {
+            return jdbc.query("""
+                            SELECT a.approval_id, a.run_id, r.conversation_id, a.tool_name, a.status,
+                                   a.input_json, a.approved_input_json, a.preview_json, a.decision_reason,
+                                   a.result_json, a.error_message, a.expires_at, a.decided_at, a.created_at
+                            FROM agent_approval a
+                            JOIN agent_run r ON r.user_id = a.user_id AND r.run_id = a.run_id
+                            WHERE a.user_id = ?
+                            ORDER BY a.created_at DESC, a.approval_id DESC
+                            LIMIT ?
+                            """, APPROVAL_MAPPER, userId, limit);
+        }
+        return jdbc.query("""
+                        SELECT a.approval_id, a.run_id, r.conversation_id, a.tool_name, a.status,
+                               a.input_json, a.approved_input_json, a.preview_json, a.decision_reason,
+                               a.result_json, a.error_message, a.expires_at, a.decided_at, a.created_at
+                        FROM agent_approval a
+                        JOIN agent_run r ON r.user_id = a.user_id AND r.run_id = a.run_id
+                        WHERE a.user_id = ? AND a.status = ?
+                        ORDER BY a.created_at DESC, a.approval_id DESC
+                        LIMIT ?
+                        """, APPROVAL_MAPPER, userId, status.name(), limit);
+    }
+
+    @Override
+    public ApprovalResolution resolveApproval(long userId, UUID runId, UUID approvalId,
+                                              ApprovalDecision decision, String reason,
+                                              ObjectNode modifiedArguments, ApprovalExecutor executor,
+                                              Function<String, ToolRegistry.Observation> rejectionFactory,
+                                              Function<String, ToolRegistry.Observation> expirationFactory) {
+        if (decision == null || executor == null || rejectionFactory == null || expirationFactory == null) {
+            throw new IllegalArgumentException("审批参数无效");
+        }
+        return transaction.execute(tx -> {
+            // 统一先锁 agent_run 再锁 agent_approval，与 submitGuidance / expireApprovals 保持一致加锁顺序。
+            List<AgentRunState> runRows = jdbc.query(
+                    "SELECT " + STATE_COLUMNS + " FROM agent_run WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' FOR UPDATE",
+                    STATE_MAPPER, userId, runId.toString());
+            if (runRows.isEmpty()) {
+                return new ApprovalResolution(ApprovalResolutionOutcome.NOT_FOUND, null);
+            }
+            AgentRunState state = runRows.get(0);
+
+            record LockedApproval(String toolName, String status, ObjectNode input, boolean expired) {}
+            List<LockedApproval> approvalRows = jdbc.query("""
+                            SELECT tool_name, status, input_json,
+                                   (expires_at <= CURRENT_TIMESTAMP(3)) AS expired
+                            FROM agent_approval
+                            WHERE user_id = ? AND run_id = ? AND approval_id = ?
+                            FOR UPDATE
+                            """,
+                    (rs, rowNum) -> new LockedApproval(
+                            rs.getString("tool_name"),
+                            rs.getString("status"),
+                            readObject(rs.getString("input_json")),
+                            rs.getBoolean("expired")),
+                    userId, runId.toString(), approvalId.toString());
+            if (approvalRows.isEmpty()) {
+                return new ApprovalResolution(ApprovalResolutionOutcome.NOT_FOUND, null);
+            }
+            LockedApproval locked = approvalRows.get(0);
+            if (!ApprovalStatus.PENDING.name().equals(locked.status())) {
+                return new ApprovalResolution(ApprovalResolutionOutcome.ALREADY_DECIDED,
+                        getApproval(userId, runId, approvalId).orElse(null));
+            }
+            if (state.status() != AgentRunState.Status.WAITING_APPROVAL
+                    || state.pendingApproval() == null
+                    || !state.pendingApproval().approvalId().equals(approvalId)) {
+                return new ApprovalResolution(ApprovalResolutionOutcome.ALREADY_DECIDED,
+                        getApproval(userId, runId, approvalId).orElse(null));
+            }
+            if (locked.expired()) {
+                ToolRegistry.Observation expiredObs = expirationFactory.apply(locked.toolName());
+                markApprovalExpiredAndResume(state, approvalId, expiredObs);
+                return new ApprovalResolution(ApprovalResolutionOutcome.EXPIRED,
+                        getApproval(userId, runId, approvalId).orElse(null));
+            }
+
+            if (decision == ApprovalDecision.REJECT) {
+                ToolRegistry.Observation rejectedObs = rejectionFactory.apply(locked.toolName());
+                jdbc.update("""
+                                UPDATE agent_approval
+                                SET status = 'REJECTED', decision_reason = ?, result_json = ?,
+                                    decided_at = CURRENT_TIMESTAMP(3), updated_at = CURRENT_TIMESTAMP(3)
+                                WHERE user_id = ? AND run_id = ? AND approval_id = ? AND status = 'PENDING'
+                                """, reason, serialize(rejectedObs.data()),
+                        userId, runId.toString(), approvalId.toString());
+                state.applyApprovalOutcome(approvalId, rejectedObs);
+                persistApprovalResumption(state);
+            } else {
+                ToolRegistry.ApprovalExecution execution = executor.execute(
+                        locked.toolName(), locked.input(), modifiedArguments);
+                String targetStatus = execution.executed()
+                        ? ApprovalStatus.EXECUTED.name() : ApprovalStatus.EXECUTION_FAILED.name();
+                jdbc.update("""
+                                UPDATE agent_approval
+                                SET status = ?, approved_input_json = ?, decision_reason = ?,
+                                    result_json = ?, error_message = ?,
+                                    decided_at = CURRENT_TIMESTAMP(3), updated_at = CURRENT_TIMESTAMP(3)
+                                WHERE user_id = ? AND run_id = ? AND approval_id = ? AND status = 'PENDING'
+                                """, targetStatus, serialize(execution.effectiveArguments()), reason,
+                        serialize(execution.observation().data()), execution.failureMessage(),
+                        userId, runId.toString(), approvalId.toString());
+                state.applyApprovalOutcome(approvalId, execution.observation());
+                persistApprovalResumption(state);
+            }
+            return new ApprovalResolution(ApprovalResolutionOutcome.RESOLVED,
+                    getApproval(userId, runId, approvalId).orElse(null));
+        });
+    }
+
+    @Override
+    public int expireApprovals(int limit, Function<String, ToolRegistry.Observation> expirationFactory) {
+        if (limit <= 0) return 0;
+        record Candidate(UUID approvalId, long userId, UUID runId) {}
+        List<Candidate> candidates = jdbc.query("""
+                        SELECT approval_id, user_id, run_id FROM agent_approval
+                        WHERE status = 'PENDING' AND expires_at <= CURRENT_TIMESTAMP(3)
+                        ORDER BY expires_at, approval_id LIMIT ?
+                        """,
+                (rs, rowNum) -> new Candidate(UUID.fromString(rs.getString("approval_id")),
+                        rs.getLong("user_id"), UUID.fromString(rs.getString("run_id"))),
+                limit);
+        int expiredCount = 0;
+        for (Candidate candidate : candidates) {
+            Boolean updated = transaction.execute(tx -> {
+                List<AgentRunState> runRows = jdbc.query(
+                        "SELECT " + STATE_COLUMNS + " FROM agent_run WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' FOR UPDATE",
+                        STATE_MAPPER, candidate.userId(), candidate.runId().toString());
+                if (runRows.isEmpty()) return false;
+                AgentRunState state = runRows.get(0);
+                List<String> tools = jdbc.query("""
+                                SELECT tool_name FROM agent_approval
+                                WHERE user_id = ? AND run_id = ? AND approval_id = ?
+                                  AND status = 'PENDING' AND expires_at <= CURRENT_TIMESTAMP(3)
+                                FOR UPDATE
+                                """,
+                        (rs, rowNum) -> rs.getString("tool_name"),
+                        candidate.userId(), candidate.runId().toString(), candidate.approvalId().toString());
+                if (tools.isEmpty()) return false;
+                if (state.status() != AgentRunState.Status.WAITING_APPROVAL
+                        || state.pendingApproval() == null
+                        || !state.pendingApproval().approvalId().equals(candidate.approvalId())) {
+                    jdbc.update("""
+                                    UPDATE agent_approval
+                                    SET status = 'EXPIRED', decided_at = CURRENT_TIMESTAMP(3),
+                                        updated_at = CURRENT_TIMESTAMP(3)
+                                    WHERE user_id = ? AND run_id = ? AND approval_id = ? AND status = 'PENDING'
+                                    """, candidate.userId(), candidate.runId().toString(), candidate.approvalId().toString());
+                    return true;
+                }
+                markApprovalExpiredAndResume(state, candidate.approvalId(), expirationFactory.apply(tools.get(0)));
+                return true;
+            });
+            if (Boolean.TRUE.equals(updated)) expiredCount++;
+        }
+        return expiredCount;
+    }
+
+    private void markApprovalExpiredAndResume(AgentRunState state, UUID approvalId,
+                                              ToolRegistry.Observation expiredObs) {
+        jdbc.update("""
+                        UPDATE agent_approval
+                        SET status = 'EXPIRED', result_json = ?, error_message = '人工审批已超时',
+                            decided_at = CURRENT_TIMESTAMP(3), updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE user_id = ? AND run_id = ? AND approval_id = ? AND status = 'PENDING'
+                        """, serialize(expiredObs.data()),
+                state.userId(), state.runId().toString(), approvalId.toString());
+        state.applyApprovalOutcome(approvalId, expiredObs);
+        persistApprovalResumption(state);
+    }
+
+    private void persistApprovalResumption(AgentRunState state) {
+        int changed = jdbc.update("""
+                        UPDATE agent_run
+                        SET status = 'RESUME_PENDING', checkpoint_json = ?, error_message = NULL,
+                            resume_mode = 'RESUME', recovery_count = 0,
+                            lease_owner = NULL, lease_until = NULL,
+                            version = version + 1, updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE user_id = ? AND run_id = ? AND version = ?
+                          AND execution_mode = 'ASYNC' AND status = 'WAITING_APPROVAL'
+                        """, serialize(state.checkpoint()),
+                state.userId(), state.runId().toString(), state.version());
+        requireOne(changed, state.runId(), "Agent 审批恢复状态冲突");
+    }
+
+    @Override
     public List<AgentRunRegistry.Guidance> pendingGuidance(long userId, UUID runId) {
         return jdbc.query("""
                         SELECT message_id, message FROM agent_guidance
@@ -346,6 +598,22 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                     return AgentRunRegistry.Submission.NOT_FOUND;
                 }
             }
+            if (AgentRunState.Status.WAITING_APPROVAL.name().equals(run.status())) {
+                AgentCheckpoint.PendingApproval pending = run.checkpoint().pendingApproval();
+                if (pending == null) {
+                    return AgentRunRegistry.Submission.NOT_FOUND;
+                }
+                List<Integer> activeApprovals = jdbc.query("""
+                                SELECT 1 FROM agent_approval
+                                WHERE approval_id = ? AND user_id = ? AND run_id = ?
+                                  AND status = 'PENDING' AND expires_at > CURRENT_TIMESTAMP(3)
+                                FOR UPDATE
+                                """,
+                        (rs, rowNum) -> rs.getInt(1), pending.approvalId().toString(), userId, runId.toString());
+                if (activeApprovals.isEmpty()) {
+                    return AgentRunRegistry.Submission.NOT_FOUND;
+                }
+            }
 
             Integer count = jdbc.queryForObject("""
                             SELECT COUNT(*) FROM agent_guidance WHERE user_id = ? AND run_id = ?
@@ -382,6 +650,12 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                     pending.taskId().toString(), rs.getLong("user_id"), rs.getString("run_id"));
             if (!views.isEmpty()) task = views.get(0);
         }
+        AgentCheckpoint.PendingApproval pendingApproval = checkpoint.pendingApproval();
+        ApprovalView approval = null;
+        if (pendingApproval != null) {
+            approval = getApproval(rs.getLong("user_id"), UUID.fromString(rs.getString("run_id")),
+                    pendingApproval.approvalId()).orElse(null);
+        }
         List<UUID> unapplied = jdbc.query("""
                         SELECT message_id FROM agent_guidance
                         WHERE user_id = ? AND run_id = ? AND applied_at IS NULL ORDER BY id
@@ -398,7 +672,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
             }
         }
         return new Snapshot(UUID.fromString(rs.getString("run_id")), lower(rs.getString("status")),
-                answer, rs.getString("error_message"), task, unapplied, conversation(rs));
+                answer, rs.getString("error_message"), task, unapplied, conversation(rs), approval);
     }
 
     @Override
@@ -763,6 +1037,26 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         if (count != ids.size()) {
             throw new OptimisticLockingFailureException("Agent 引导指令已应用或不存在: " + state.runId());
         }
+    }
+
+    private final RowMapper<ApprovalView> APPROVAL_MAPPER = (rs, rowNum) -> new ApprovalView(
+            UUID.fromString(rs.getString("approval_id")),
+            UUID.fromString(rs.getString("run_id")),
+            conversation(rs),
+            rs.getString("tool_name"),
+            lower(rs.getString("status")),
+            readObject(rs.getString("input_json")),
+            readObject(rs.getString("approved_input_json")),
+            readObject(rs.getString("preview_json")),
+            rs.getString("decision_reason"),
+            readObject(rs.getString("result_json")),
+            rs.getString("error_message"),
+            toInstant(rs.getTimestamp("expires_at")),
+            toInstant(rs.getTimestamp("decided_at")),
+            toInstant(rs.getTimestamp("created_at")));
+
+    private static Instant toInstant(Timestamp timestamp) {
+        return timestamp == null ? null : timestamp.toInstant();
     }
 
     private final RowMapper<AgentRunState> STATE_MAPPER = (rs, rowNum) -> AgentRunState.restore(

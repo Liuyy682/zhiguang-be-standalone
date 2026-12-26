@@ -7,6 +7,7 @@ import com.tongji.agent.context.ContextProjector.ProjectedRequest;
 import com.tongji.agent.skill.SkillRegistry;
 import com.tongji.agent.tool.ReadSkillTool;
 import com.tongji.agent.tool.AgentTool;
+import com.tongji.agent.tool.CreatePostDraftTool;
 import com.tongji.agent.tool.GetPostMetricsTool;
 import com.tongji.agent.tool.GenerateFeedbackReportTool;
 import com.tongji.agent.tool.ListMyPostsTool;
@@ -15,6 +16,7 @@ import com.tongji.agent.tool.PostContextTool;
 import com.tongji.agent.tool.PostImagesTool;
 import com.tongji.agent.tool.ReadPostTool;
 import com.tongji.agent.tool.SearchPostsTool;
+import com.tongji.agent.tool.UpdatePostMetadataTool;
 import com.tongji.agent.tool.ToolDefinition;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolParameter;
@@ -33,6 +35,7 @@ import com.tongji.knowpost.api.dto.FeedItemResponse;
 import com.tongji.knowpost.comment.PostCommentService;
 import com.tongji.knowpost.mapper.KnowPostMapper;
 import com.tongji.knowpost.model.KnowPost;
+import com.tongji.knowpost.service.KnowPostService;
 import com.tongji.search.api.dto.SearchResponse;
 import com.tongji.search.service.SearchService;
 import com.tongji.storage.OssStorageService;
@@ -108,6 +111,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         LoggingAgentTracer.class,
         PostContextTool.class, PostImagesTool.class, GenerateFeedbackReportTool.class,
         SearchPostsTool.class, ListMyPostsTool.class, ListPostCommentsTool.class, GetPostMetricsTool.class, ReadPostTool.class,
+        CreatePostDraftTool.class, UpdatePostMetadataTool.class,
         SecurityConfig.class, JwtService.class, AgentChatTest.TestToolsConfiguration.class})
 class AgentChatTest {
     private static final String CHAT_PATH = "/api/v1/agent/chat";
@@ -197,7 +201,7 @@ class AgentChatTest {
             assertThat(projector.measureProjectedTextBytes(context)).isEqualTo(
                     wire.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
             int index = 0;
-            for (var definition : tools.definitions()) {
+            for (var definition : tools.definitions().stream().filter(t -> !t.requiresApproval()).toList()) {
                 var tool = body.get("tools").get(index++);
                 assertThat(tool.required("type").asText()).isEqualTo("function");
                 var function = tool.required("function");
@@ -253,6 +257,8 @@ class AgentChatTest {
     private AuthProperties authProperties;
     @MockBean
     private KnowPostMapper posts;
+    @MockBean
+    private KnowPostService knowPostService;
     @MockBean
     private CounterService counters;
     @MockBean

@@ -1,0 +1,8 @@
+{
+  "name": "content-creation",
+  "description": "创建本人知文草稿或修改本人知文元数据（需用户确认后生效）",
+  "tools": [
+    "create_post_draft",
+    "update_post_metadata"
+  ]
+}

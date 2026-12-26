@@ -2,7 +2,11 @@ package com.tongji.agent.tool;
 
 import java.util.List;
 
-public record ToolDefinition(String name, String description, List<ToolParameter> parameters) {
+public record ToolDefinition(String name, String description, List<ToolParameter> parameters, boolean requiresApproval) {
+
+    public ToolDefinition(String name, String description, List<ToolParameter> parameters) {
+        this(name, description, parameters, false);
+    }
 
     public ToolDefinition {
         if (name == null || name.isBlank()) {

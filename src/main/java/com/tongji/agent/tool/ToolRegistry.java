@@ -106,6 +106,18 @@ public class ToolRegistry {
         if (context.mode() == AgentRunState.Mode.ASYNC && tool.supportsBackgroundExecution()) {
             return Optional.of(new ToolResult.Pending(UUID.randomUUID()));
         }
+        if (tool.requiresApproval()) {
+            if (context.mode() != AgentRunState.Mode.ASYNC) {
+                ObjectNode payload = objectMapper.createObjectNode()
+                        .put("tool", toolName)
+                        .put("status", "unavailable")
+                        .put("message", "该写入操作仅支持在异步运行中经用户确认后执行");
+                return Optional.of(new ToolResult.Completed(new Observation(payload, List.of(), null, true)));
+            }
+            ObjectNode preview = Objects.requireNonNull(
+                    tool.approvalPreview(arguments, context, objectMapper), "Agent 工具审批预览不能为空");
+            return Optional.of(new ToolResult.ApprovalRequired(UUID.randomUUID(), preview));
+        }
         R observation = tool.execute(arguments, context);
 
         var result = completed(toolName, tool, observation, false);
@@ -157,6 +169,80 @@ public class ToolRegistry {
 
     private static IllegalArgumentException invalidBackgroundResult() {
         return new IllegalArgumentException("Agent 后台工具结果无效");
+    }
+
+    /** 执行已获用户批准的写入工具；若用户修改了参数，会在校验后使用修改值并保留原工具调用不变。 */
+    public ApprovalExecution executeApproved(String toolName, ObjectNode originalArgs, ObjectNode modifiedArgs,
+                                             ToolInvocationContext context) {
+        AgentTool<?, ?> tool = toolsByName.get(toolName);
+        if (tool == null || !tool.requiresApproval()) {
+            throw new IllegalArgumentException("不支持人工审批执行的工具：" + toolName);
+        }
+        return executeApprovedRegistered(toolName, tool, originalArgs, modifiedArgs, context);
+    }
+
+    private <A, R extends Record> ApprovalExecution executeApprovedRegistered(
+            String toolName,
+            AgentTool<A, R> tool,
+            ObjectNode originalArgs,
+            ObjectNode modifiedArgs,
+            ToolInvocationContext context) {
+        A original = tool.parseArguments(originalArgs)
+                .orElseThrow(() -> new InvalidApprovalArgumentsException("原始审批参数无效"));
+        A effective = original;
+        ObjectNode effectiveJson = originalArgs.deepCopy();
+        boolean modified = modifiedArgs != null;
+        if (modified) {
+            effective = tool.parseArguments(modifiedArgs)
+                    .orElseThrow(() -> new InvalidApprovalArgumentsException("修改后的参数不符合工具约束"));
+            if (!tool.allowsArgumentModification(original, effective)) {
+                throw new InvalidApprovalArgumentsException("不允许修改受保护的目标参数");
+            }
+            effectiveJson = modifiedArgs.deepCopy();
+        }
+        Optional<R> rejection = Objects.requireNonNull(
+                tool.authorizationRejection(effective, context), "Agent 工具授权结果不能为空");
+        if (rejection.isPresent()) {
+            Observation obs = completed(toolName, tool, rejection.get(), true).observation();
+            if (modified) obs.data().put("modifiedByUser", true);
+            return new ApprovalExecution(false, effectiveJson, obs, "执行前权限复查未通过");
+        }
+        R observation = tool.execute(effective, context);
+        Observation obs = completed(toolName, tool, observation, false).observation();
+        if (modified) obs.data().put("modifiedByUser", true);
+        return new ApprovalExecution(true, effectiveJson, obs, null);
+    }
+
+    public Observation rejectedApprovalObservation(String toolName, String reason) {
+        ObjectNode payload = objectMapper.createObjectNode()
+                .put("tool", toolName)
+                .put("status", "rejected_by_user")
+                .put("message", "用户已拒绝执行该写入操作");
+        if (reason != null && !reason.isBlank()) {
+            payload.put("reason", reason);
+        }
+        return new Observation(payload, List.of(), null, false);
+    }
+
+    public Observation expiredApprovalObservation(String toolName) {
+        ObjectNode payload = objectMapper.createObjectNode()
+                .put("tool", toolName)
+                .put("status", "approval_expired")
+                .put("message", "写入确认已超时，未执行任何修改");
+        return new Observation(payload, List.of(), null, false);
+    }
+
+    public record ApprovalExecution(boolean executed, ObjectNode effectiveArguments,
+                                    Observation observation, String failureMessage) {
+        public ApprovalExecution {
+            if (effectiveArguments != null) effectiveArguments = effectiveArguments.deepCopy();
+        }
+    }
+
+    public static final class InvalidApprovalArgumentsException extends IllegalArgumentException {
+        public InvalidApprovalArgumentsException(String message) {
+            super(message);
+        }
     }
 
     public record Observation(ObjectNode data, List<PostImagesTool.Image> images, String terminalAnswer,

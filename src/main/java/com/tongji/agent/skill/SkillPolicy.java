@@ -22,6 +22,7 @@ public record SkillPolicy(List<ToolDefinition> tools, Map<String, List<String>> 
         var candidates = registered.stream()
                 .filter(t -> state.hasReadableHistory() || !com.tongji.agent.tool.ReadHistoryTool.NAME.equals(t.name()))
                 .filter(t -> state.allowedTools() == null || state.allowedTools().contains(t.name()))
+                .filter(t -> !t.requiresApproval() || state.mode() == AgentRunState.Mode.ASYNC)
                 .filter(t -> imagesEnabled || !"get_post_images".equals(t.name())).toList();
         if (!registry.enabled()) {
             return new SkillPolicy(budget.finalOnly() ? List.of() : candidates, Map.of(), null, 0);

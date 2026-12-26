@@ -89,6 +89,7 @@ public class AgentLoop {
             case COMPLETED -> new Result("completed", state.answer());
             case STEP_LIMIT -> new Result("step_limit", null);
             case WAITING_TASK -> new Result("waiting_task", null);
+            case WAITING_APPROVAL -> new Result("waiting_approval", null);
             case QUEUED -> new Result("queued", null);
             case RESUME_PENDING -> new Result("resume_pending", null);
             case FAILED -> new Result("failed", null);
@@ -143,6 +144,7 @@ public class AgentLoop {
             }
             switch (state.status()) {
                 case WAITING_TASK -> repository.suspendWithTask(state);
+                case WAITING_APPROVAL -> repository.suspendWithApproval(state);
                 case RUNNING -> repository.saveCheckpoint(state);
                 case COMPLETED, STEP_LIMIT -> repository.complete(state);
                 default -> throw new IllegalStateException("Agent 步骤结束状态无效");
@@ -157,6 +159,7 @@ public class AgentLoop {
                 case COMPLETED -> Type.RUN_COMPLETED;
                 case STEP_LIMIT -> Type.RUN_STEP_LIMIT;
                 case WAITING_TASK -> Type.RUN_WAITING_TASK;
+                case WAITING_APPROVAL -> Type.RUN_WAITING_APPROVAL;
                 default -> throw new IllegalStateException("Agent 步骤结束状态无效");
             };
             emit(state, step, type, elapsed(state.startedAtNanos()), null, null, null, null);
@@ -274,6 +277,10 @@ public class AgentLoop {
             case ToolResult.Pending pending -> {
                 state.suspend(call, pending.operationId());
                 emit(state, step, Type.TOOL_PENDING, elapsed(started), call.name(), Outcome.PENDING, null, null);
+            }
+            case ToolResult.ApprovalRequired approval -> {
+                state.suspendForApproval(call, approval.approvalId(), approval.preview());
+                emit(state, step, Type.TOOL_APPROVAL_REQUIRED, elapsed(started), call.name(), Outcome.APPROVAL_REQUIRED, null, null);
             }
             case ToolResult.Completed completed -> {
                 var observation = completed.observation();

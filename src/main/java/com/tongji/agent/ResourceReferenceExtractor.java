@@ -19,6 +19,9 @@ public final class ResourceReferenceExtractor {
         var refs = new LinkedHashSet<>(observation.references());
         switch (name) {
             case "read_post" -> add(refs, data, READ_POST);
+            case "create_post_draft", "update_post_metadata" -> {
+                if ("ok".equals(status)) add(refs, data, READ_POST);
+            }
             case "search_post_context", "get_post_images" -> add(refs, data, PUBLIC_POST);
             case "search_posts", "list_my_posts", "get_post_metrics" -> {
                 for (var item : data.path("items")) {

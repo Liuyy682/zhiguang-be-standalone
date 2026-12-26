@@ -1,5 +1,6 @@
 package com.tongji.agent.tool;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.Optional;
@@ -23,5 +24,17 @@ public interface AgentTool<A, R extends Record> {
 
     default boolean supportsBackgroundExecution() {
         return false;
+    }
+
+    default boolean requiresApproval() {
+        return definition().requiresApproval();
+    }
+
+    default ObjectNode approvalPreview(A arguments, ToolInvocationContext context, ObjectMapper mapper) {
+        return mapper.createObjectNode();
+    }
+
+    default boolean allowsArgumentModification(A original, A modified) {
+        return true;
     }
 }

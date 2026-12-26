@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.skill.SkillDefinition;
 import java.util.List;
 import java.util.UUID;
@@ -9,10 +11,20 @@ public record AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> histor
                               PendingToolCall pendingToolCall, List<String> activatedSkills,
                               Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,
                               ConversationAnchor conversationAnchor, List<ReferencedResource> referencedResources,
-                              FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot) {
+                              FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) PendingApproval pendingApproval) {
+    public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history,
+                           PendingToolCall pendingToolCall, List<String> activatedSkills,
+                           Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,
+                           ConversationAnchor conversationAnchor, List<ReferencedResource> referencedResources,
+                           FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot) {
+        this(traceId, history, pendingToolCall, activatedSkills, businessToolCallCount, skillLoadCount,
+                allowedTools, conversationAnchor, referencedResources, feedbackReportMeta, memorySnapshot, null);
+    }
+
     public AgentCheckpoint(UUID id, List<AgentModel.HistoryEntry> history, PendingToolCall pending,
                            List<String> skills, Integer calls, Integer loads, List<String> allowed) {
-        this(id, history, pending, skills, calls, loads, allowed, null, List.of(), null, null);
+        this(id, history, pending, skills, calls, loads, allowed, null, List.of(), null, null, null);
     }
 
     public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history, PendingToolCall pendingToolCall) {
@@ -22,6 +34,9 @@ public record AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> histor
     public AgentCheckpoint {
         if (traceId == null || history == null || history.stream().anyMatch(entry -> entry == null)) {
             throw new IllegalArgumentException("Agent checkpoint 数据无效");
+        }
+        if (pendingToolCall != null && pendingApproval != null) {
+            throw new IllegalArgumentException("Agent checkpoint 不能同时等待后台任务和人工审批");
         }
         history = List.copyOf(history);
         referencedResources = referencedResources == null ? List.of() : List.copyOf(referencedResources);
@@ -44,6 +59,15 @@ public record AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> histor
             if (taskId == null || call == null) {
                 throw new IllegalArgumentException("Agent checkpoint 待执行工具数据无效");
             }
+        }
+    }
+
+    public record PendingApproval(UUID approvalId, AgentModel.ToolCall call, ObjectNode preview) {
+        public PendingApproval {
+            if (approvalId == null || call == null || preview == null) {
+                throw new IllegalArgumentException("Agent checkpoint 待审批数据无效");
+            }
+            preview = preview.deepCopy();
         }
     }
 }
