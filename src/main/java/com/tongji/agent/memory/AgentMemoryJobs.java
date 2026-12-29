@@ -67,7 +67,8 @@ public class AgentMemoryJobs {
 
     void release(Job job) { transition(job, "PENDING", null, 0, true); }
 
-    private record Source(String message, String resources, String triggerSource, LocalDateTime createdAt) {}
+    private record Source(String message, String resources, String triggerSource, LocalDateTime createdAt,
+                          long anchor, long boundary, boolean shifted) {}
     private record GuidanceInput(String message, Long createdAtEpochMs) {}
 
     void process(Job job) {
@@ -78,12 +79,16 @@ public class AgentMemoryJobs {
             }
             Source source = jdbc.queryForObject("""
                     SELECT message,CASE WHEN status='COMPLETED' THEN trigger_source END,
-                           JSON_EXTRACT(checkpoint_json,'$.referencedResources'),created_at
+                           JSON_EXTRACT(checkpoint_json,'$.referencedResources'),created_at,
+                           JSON_EXTRACT(checkpoint_json,'$.conversationAnchor.anchorSeq'),
+                           JSON_EXTRACT(checkpoint_json,'$.conversationAnchor.topicBoundarySeq'),
+                           JSON_UNQUOTE(JSON_EXTRACT(checkpoint_json,'$.conversationAnchor.topicShifted'))
                     FROM agent_run WHERE user_id=? AND run_id=?
                     """, (r,n) -> {
                 Timestamp createdAt = r.getTimestamp(4);
                 return new Source(r.getString(1), r.getString(3), r.getString(2),
-                        createdAt == null ? null : createdAt.toLocalDateTime());
+                        createdAt == null ? null : createdAt.toLocalDateTime(), r.getLong(5), r.getLong(6),
+                        Boolean.parseBoolean(r.getString(7)));
             }, job.user, job.run);
             if (!"USER_CHAT".equals(source.triggerSource)) {
                 transition(job, "COMPLETED", null, 0, false);
@@ -121,13 +126,20 @@ public class AgentMemoryJobs {
             var byRef = new HashMap<String, AgentMemoryService.ExistingMemoryRef>();
             List<AgentMemoryExtractorClient.Operation> operations;
             if (config.conflictResolutionEnabled()) {
-                var existing = memories.selectForExtraction(job.user, inputs);
+                String topicScene = null;
+                if (config.effectiveSceneIsolation() && job.conversation != null) {
+                    var recent = MemorySceneResolver.recentTurns(jdbc, job.user, job.conversation,
+                            source.boundary, source.anchor, source.shifted);
+                    var topic = MemorySceneResolver.resolveDetailed(null, recent);
+                    if (topic.kind() == MemorySceneResolver.Kind.EXPLICIT_SCENE) topicScene = topic.sceneKey();
+                }
+                var existing = memories.selectForExtraction(job.user, inputs, topicScene);
                 existing.forEach(row -> byRef.put(row.ref(), row));
                 var turns = new ArrayList<AgentMemoryExtractorClient.InputTurn>();
                 for (int i = 0; i < inputs.size(); i++)
                     turns.add(new AgentMemoryExtractorClient.InputTurn(i + 1,
                             i == 0 ? "user_message" : "user_guidance", inputs.get(i)));
-                operations = extractor.extractWithConflictResolution(turns, existing);
+                operations = extractor.extractWithConflictResolution(turns, existing, topicScene);
             } else {
                 operations = extractor.extract(inputs).stream().map(c -> new AgentMemoryExtractorClient.Operation(
                         MemoryConflictResolver.Action.ADD, null, null, c.category(), c.content())).toList();
@@ -139,7 +151,7 @@ public class AgentMemoryJobs {
                         var target = byRef.get(op.targetRef());
                         boolean confirm = op.action() == MemoryConflictResolver.Action.SKIP && target != null;
                         memories.applyDecisionLocked(job.user, new AgentMemoryService.DecisionInput(
-                                op.action(), MemoryContentValidator.DEFAULT_SCENE,
+                                op.action(), confirm ? target.sceneKey() : op.sceneKey(),
                                 confirm ? target.memoryKey() : op.memoryKey(),
                                 confirm ? target.category() : op.category(),
                                 confirm ? target.content() : op.content(), effectiveEventTime,

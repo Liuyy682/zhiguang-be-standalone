@@ -49,8 +49,11 @@ public class AgentMemoryService {
                        LocalDateTime createdAt, LocalDateTime updatedAt) {}
     public record Listing(boolean memoryEnabled, long authorizationVersion, List<Item> memories) {}
     public record ResolvedMemory(UUID memoryId, MemoryCategory category, String content,
-                                 List<ReferencedResource> sourceResources) {
-        public MemoryEntry entry() { return new MemoryEntry(category.name(), content); }
+                                 List<ReferencedResource> sourceResources, String sceneKey) {
+        public ResolvedMemory(UUID id, MemoryCategory category, String content, List<ReferencedResource> refs) {
+            this(id, category, content, refs, DEFAULT_SCENE);
+        }
+        public MemoryEntry entry() { return new MemoryEntry(category.name(), content, DEFAULT_SCENE.equals(sceneKey) ? null : sceneKey); }
     }
     public record DecisionInput(MemoryConflictResolver.Action requestedAction, String sceneKey, MemoryKey memoryKey,
                                 MemoryCategory category, String content, LocalDateTime eventTime, UUID targetMemoryId,
@@ -60,7 +63,7 @@ public class AgentMemoryService {
                               UUID memoryId, UUID supersededMemoryId) {}
 
     private record Row(Item item, String normalizedKey, List<ReferencedResource> refs) {
-        ResolvedMemory resolve() { return new ResolvedMemory(item.memoryId, item.category, item.content, refs); }
+        ResolvedMemory resolve() { return new ResolvedMemory(item.memoryId, item.category, item.content, refs, item.sceneKey); }
         MemoryConflictResolver.ExistingRecord toExisting() {
             return new MemoryConflictResolver.ExistingRecord(item.memoryId, item.sceneKey, item.memoryKey,
                     item.category, item.content, normalizedKey, item.status, item.version, item.eventTime,
@@ -157,28 +160,43 @@ public class AgentMemoryService {
     }
 
     public MemorySnapshot recallInitial(long user, String message, boolean readOnly) {
+        return recallInitial(user, message, List.of(), readOnly);
+    }
+
+    private List<Row> candidates(long user) {
+        String scope = config.effectiveSceneIsolation() ? "" : " AND scene_key='GLOBAL'";
+        return jdbc.query("SELECT * FROM agent_memory WHERE user_id=? AND status='ACTIVE'" + scope
+                + " ORDER BY updated_at DESC,memory_id ASC LIMIT ?", rows, user, config.maxActiveMemoriesPerUser());
+    }
+
+    public MemorySnapshot recallInitial(long user, String message, List<String> recent, boolean readOnly) {
         var auth = settings(user);
         if (!auth.enabled) return new MemorySnapshot(auth.authorizationVersion, List.of());
-        var candidates = jdbc.query("""
-                SELECT * FROM agent_memory WHERE user_id=? AND status='ACTIVE'
-                ORDER BY updated_at DESC,memory_id ASC LIMIT ?
-                """, rows, user, config.maxActiveMemoriesPerUser());
+        boolean isolated = config.effectiveSceneIsolation();
+        String scene = isolated ? MemorySceneResolver.resolve(message, recent) : DEFAULT_SCENE;
+        var overridden = EnumSet.noneOf(MemoryKey.class);
         var query = tokens(message);
         var check = policy.check(user);
-        record Ranked(Row row, int score) {}
+        record Ranked(Row row, int tier, int score) {}
         var ranked = new ArrayList<Ranked>();
-        for (var row : candidates) {
+        for (var row : candidates(user)) {
             if (!allowed(user, row, check, readOnly)) continue;
+            boolean local = !DEFAULT_SCENE.equals(row.item.sceneKey);
+            if (local && !scene.equals(row.item.sceneKey)) continue;
+            var key = row.item.memoryKey;
+            if (local && key != null && key.singleValue()) overridden.add(key);
             var terms = tokens(row.item.content);
             terms.retainAll(query);
             int score = terms.size() + switch (row.item.category) {
                 case USER_PREFERENCE, CREATION_PREFERENCE -> 1;
                 default -> 0;
             };
-            if (score > 0) ranked.add(new Ranked(row, score));
+            int tier = isolated ? (local ? 2 : 0) + (key == null ? 0 : 1) : 0;
+            if (local || score > 0) ranked.add(new Ranked(row, tier, score));
         }
         // 稳定排序保留 SQL 的时间与 ID 次序。
-        ranked.sort(Comparator.comparingInt(Ranked::score).reversed());
+        ranked.removeIf(r -> r.tier == 1 && overridden.contains(r.row.item.memoryKey));
+        ranked.sort(Comparator.comparingInt(Ranked::tier).thenComparingInt(Ranked::score).reversed());
         var pins = new ArrayList<PinnedMemoryRef>();
         var entries = new ArrayList<MemoryEntry>();
         for (var candidate : ranked) {
@@ -218,6 +236,10 @@ public class AgentMemoryService {
     }
 
     Listing list(long user, MemoryStatus status, MemoryCategory category) {
+        return list(user, status, category, null, null);
+    }
+
+    Listing list(long user, MemoryStatus status, MemoryCategory category, String scene, MemoryKey key) {
         if (status == DELETED) throw new IllegalArgumentException();
         var auth = settings(user);
         var check = policy.check(user);
@@ -226,6 +248,7 @@ public class AgentMemoryService {
                 SELECT * FROM agent_memory WHERE user_id=? AND status<>'DELETED' ORDER BY updated_at DESC,memory_id
                 """, rows, user)) {
             Item item = row.item;
+            if (scene != null && !scene.equals(item.sceneKey) || key != null && item.memoryKey != key) continue;
             if (category != null && category != item.category) continue;
             if (item.status != INVALIDATED && !allowed(user, row, check, false)) {
                 if (status != INVALIDATED) continue;
@@ -270,26 +293,36 @@ public class AgentMemoryService {
                              MemoryCategory category, String content, LocalDateTime eventTime, MemorySourceType sourceType) {}
 
     List<ExistingMemoryRef> selectForExtraction(long user, List<String> inputs) {
+        return selectForExtraction(user, inputs, null);
+    }
+
+    List<ExistingMemoryRef> selectForExtraction(long user, List<String> inputs, String topicScene) {
+        var current = MemorySceneResolver.resolveFromInputs(inputs);
+        String focus = current.kind() == MemorySceneResolver.Kind.UNKNOWN && topicScene != null
+                ? topicScene : current.sceneKey();
+        java.util.function.Predicate<Item> preferred = i -> DEFAULT_SCENE.equals(i.sceneKey) || focus.equals(i.sceneKey);
+        var singles = new ArrayList<Item>();
         var check = policy.check(user);
         var terms = tokens(String.join("\n", inputs));
         record Ranked(Item item, long score) {}
         var selected = new ArrayList<Item>();
         var multi = new ArrayList<Ranked>();
         var text = new ArrayList<Ranked>();
-        for (var row : jdbc.query("""
-                SELECT * FROM agent_memory WHERE user_id=? AND scene_key=? AND status='ACTIVE'
-                ORDER BY updated_at DESC,memory_id ASC LIMIT ?
-                """, rows, user, DEFAULT_SCENE, config.maxActiveMemoriesPerUser())) {
+        for (var row : candidates(user)) {
+            if (!MemorySceneResolver.isControlledScene(row.item.sceneKey)) continue;
             if (!allowed(user, row, check, true)) continue;
             var item = row.item;
             if (item.memoryKey != null && item.memoryKey.singleValue()) {
-                if (selected.size() < config.maxPreExtractionStructuredMemories()) selected.add(item);
+                singles.add(item);
             } else {
                 long score = tokens(item.content).stream().filter(terms::contains).count();
                 (item.memoryKey == null ? text : multi).add(new Ranked(item, score));
             }
         }
-        var ranking = Comparator.comparingLong(Ranked::score).reversed();
+        singles.stream().sorted(Comparator.comparing(preferred::test).reversed())
+                .limit(config.maxPreExtractionStructuredMemories()).forEach(selected::add);
+        var ranking = Comparator.comparing((Ranked r) -> preferred.test(r.item))
+                .thenComparingLong(Ranked::score).reversed();
         multi.stream().sorted(ranking).limit(config.maxPreExtractionStructuredMemories() - selected.size())
                 .map(Ranked::item).forEach(selected::add);
         text.stream().sorted(ranking).limit(config.maxPreExtractionTextMemories())
@@ -415,31 +448,53 @@ public class AgentMemoryService {
     }
 
     Item create(long user, MemoryCategory category, String content) {
+        return create(user, DEFAULT_SCENE, null, category, content);
+    }
+
+    private void checkSlot(long user, String scene, MemoryKey key, String exclude) {
+        if (key != null && key.singleValue() && !jdbc.queryForList("""
+                SELECT 1 FROM agent_memory WHERE user_id=? AND scene_key=? AND memory_key=?
+                AND status='ACTIVE' AND memory_id<>? LIMIT 1
+                """, user, scene, key.name(), exclude).isEmpty()) throw new Problem("CONFLICT");
+    }
+
+    Item create(long user, String scene, MemoryKey key, MemoryCategory category, String content) {
         String value = validate(content);
-        return locked(user, auth -> find(user, insert(user, category, value, null, null, null)).item);
+        return locked(user, auth -> find(user, insert(user, scene, key, category, value, null, null, null)).item);
     }
 
     UUID insert(long user, MemoryCategory category, String value, String conversation, String run, String refs) {
+        return insert(user, DEFAULT_SCENE, null, category, value, conversation, run, refs);
+    }
+
+    private UUID insert(long user, String scene, MemoryKey slot, MemoryCategory category, String value,
+                        String conversation, String run, String refs) {
         String key = key(category, value);
         boolean automatic = run != null;
-        if (duplicate(user, DEFAULT_SCENE, key, "", automatic)) {
+        if (duplicate(user, scene, key, "", automatic)) {
             if (automatic) return null;
             throw new Problem("CONFLICT");
         }
+        checkSlot(user, scene, slot, "");
         if (full(user)) {
             if (automatic) return null;
             throw new Problem("LIMIT_REACHED");
         }
         UUID id = UUID.randomUUID();
         LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MILLIS);
-        insertRow(id, user, DEFAULT_SCENE, null, category, value, key, now, null,
+        insertRow(id, user, scene, slot, category, value, key, now, null,
                 automatic ? MemorySourceType.AUTO : MemorySourceType.MANUAL, conversation, run, refs);
         return id;
     }
 
     Item patch(long user, UUID id, MemoryCategory category, String content, MemoryStatus status, Integer expected) {
+        return patch(user, id, null, false, null, category, content, status, expected);
+    }
+
+    Item patch(long user, UUID id, String scene, boolean provided, MemoryKey slot, MemoryCategory category,
+               String content, MemoryStatus status, Integer expected) {
         if (status == INVALIDATED || status == DELETED || status == SUPERSEDED
-                || status == null && content == null && category == null)
+                || status == null && content == null && category == null && scene == null && !provided)
             throw new IllegalArgumentException();
         Item updated = locked(user, auth -> {
             var row = find(user, id);
@@ -455,21 +510,18 @@ public class AgentMemoryService {
             var value = validate(content == null ? old.content : content);
             var next = status == null ? old.status : status;
             String key = key(type, value);
-            if (duplicate(user, old.sceneKey, key, id.toString(), false)) throw new Problem("CONFLICT");
+            String nextScene = scene == null ? old.sceneKey : scene;
+            MemoryKey nextKey = provided ? slot : old.memoryKey;
+            if (next == ACTIVE) checkSlot(user, nextScene, nextKey, id.toString());
+            if (duplicate(user, nextScene, key, id.toString(), false)) throw new Problem("CONFLICT");
             if (next == ACTIVE && old.status == PAUSED && full(user)) throw new Problem("LIMIT_REACHED");
-            boolean editedContent = content != null || category != null;
-            if (editedContent) {
-                jdbc.update("""
-                        UPDATE agent_memory SET category=?,content=?,normalized_key=?,status=?,
-                            source_type='MANUAL',event_time=NOW(3),version=version+1
-                        WHERE user_id=? AND memory_id=?
-                        """, type.name(), value, key, next.name(), user, id.toString());
-            } else {
-                jdbc.update("""
-                        UPDATE agent_memory SET category=?,content=?,normalized_key=?,status=?,version=version+1
-                        WHERE user_id=? AND memory_id=?
-                        """, type.name(), value, key, next.name(), user, id.toString());
-            }
+            boolean edited = content != null || category != null || scene != null || provided;
+            jdbc.update("""
+                    UPDATE agent_memory SET category=?,content=?,normalized_key=?,status=?,scene_key=?,
+                        memory_key=?,single_value=?,source_type=IF(?,'MANUAL',source_type),
+                        event_time=IF(?,NOW(3),event_time),version=version+1 WHERE user_id=? AND memory_id=?
+                    """, type.name(), value, key, next.name(), nextScene, nextKey == null ? null : nextKey.name(),
+                    nextKey != null && nextKey.singleValue(), edited, edited, user, id.toString());
             return find(user, id).item;
         });
         // 失效标记必须先提交。

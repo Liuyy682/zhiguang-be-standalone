@@ -40,18 +40,37 @@ public class AgentMemoryController {
         return body.get(field).textValue();
     }
 
+    private MemoryKey key(String raw) {
+        if (raw == null || raw.isBlank()) throw new IllegalArgumentException();
+        return MemoryKey.parseNullable(raw);
+    }
+
+    private MemoryKey key(JsonNode body, boolean patch) {
+        if (!body.hasNonNull("memoryKey")) return null;
+        String raw = text(body, "memoryKey");
+        return patch && raw.isEmpty() ? null : key(raw);
+    }
+
+    private String scene(JsonNode body, String fallback) {
+        return body.has("sceneKey") ? MemorySceneResolver.requireControlledScene(text(body, "sceneKey")) : fallback;
+    }
+
     @GetMapping
     public AgentMemoryService.Listing list(@AuthenticationPrincipal Jwt token,
-            @RequestParam(required=false) String status, @RequestParam(required=false) String category) {
+            @RequestParam(required=false) String status, @RequestParam(required=false) String category,
+            @RequestParam(required=false) String sceneKey, @RequestParam(required=false) String memoryKey) {
         return service.list(jwt.extractUserId(token), status == null ? null : MemoryStatus.valueOf(status),
-                category == null ? null : MemoryCategory.valueOf(category));
+                category == null ? null : MemoryCategory.valueOf(category),
+                sceneKey == null ? null : MemorySceneResolver.requireControlledScene(sceneKey),
+                memoryKey == null ? null : key(memoryKey));
     }
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public AgentMemoryService.Item create(@AuthenticationPrincipal Jwt token, @RequestBody JsonNode body) {
         if (!body.has("category")) throw new IllegalArgumentException();
-        return service.create(jwt.extractUserId(token), MemoryCategory.valueOf(text(body,"category")), text(body,"content"));
+        return service.create(jwt.extractUserId(token), scene(body, MemorySceneResolver.GLOBAL), key(body, false),
+                MemoryCategory.valueOf(text(body,"category")), text(body,"content"));
     }
 
     @PatchMapping("/{memoryId}")
@@ -60,7 +79,7 @@ public class AgentMemoryController {
         var version = body.get("expectedVersion");
         if (version != null && (!version.isIntegralNumber() || !version.canConvertToInt()))
             throw new IllegalArgumentException();
-        return service.patch(jwt.extractUserId(token), id(memoryId),
+        return service.patch(jwt.extractUserId(token), id(memoryId), scene(body, null), body.has("memoryKey"), key(body, true),
                 body.has("category") ? MemoryCategory.valueOf(text(body,"category")) : null,
                 text(body,"content"), body.has("status") ? MemoryStatus.valueOf(text(body,"status")) : null,
                 version == null ? null : version.intValue());

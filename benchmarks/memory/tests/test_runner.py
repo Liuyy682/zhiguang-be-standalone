@@ -53,11 +53,34 @@ class Protocol(unittest.TestCase):
         import json
         from eval import extraction
         for g in "BCD":
-            for payload in [["x"], dict(inputs=[dict(text="x")], existingMemories=[])]:
-                for name in ["candidates","operations"]:
-                    response = json.dumps(dict(choices=[dict(message=dict(content=json.dumps({name:[]})))]))
-                    if (g=="B") == isinstance(payload,list) == (name=="candidates"):
-                        self.assertEqual(extraction(g,payload,response),(["x"],name))
-                    else:
-                        with self.assertRaisesRegex(ValueError,g+" protocol mismatch"):
-                            extraction(g,payload,response)
+            for scenes in (False, True):
+                for payload in [["x"], dict(inputs=[dict(text="x")], existingMemories=[])]:
+                    messages = [dict(role="system",content="仅从用户本人" + ("sceneKey" if scenes else "")),
+                                dict(role="user",content=json.dumps(payload))]
+                    for name in ["candidates","operations"]:
+                        response = json.dumps(dict(choices=[dict(message=dict(content=json.dumps({name:[]})))]))
+                        if (g=="B") == isinstance(payload,list) == (name=="candidates") and scenes == (g=="D"):
+                            self.assertEqual(extraction(g,messages,response),(["x"],"operations_scene" if scenes else name))
+                        else:
+                            with self.assertRaisesRegex(ValueError,g+" protocol mismatch"):
+                                extraction(g,messages,response)
+
+    def test_mixed_and_switched(self):
+        from eval import extraction
+        import json
+        for group in "CD":
+            for snapshot, operations in [([{},dict(sceneKey="GLOBAL")],[]),([],[{},dict(sceneKey=None)])]:
+                payload = dict(inputs=[],existingMemories=snapshot)
+                messages = [dict(role="system",content="sceneKey" if group=="D" else ""),
+                            dict(role="user",content=json.dumps(payload))]
+                response = json.dumps(dict(choices=[dict(message=dict(content=json.dumps(dict(operations=operations))))]))
+                with self.assertRaisesRegex(ValueError,"protocol mismatch"):
+                    extraction(group,messages,response)
+        protocols = {}
+        messages = [dict(role="system",content="sceneKey"),
+                    dict(role="user",content=json.dumps(dict(inputs=[],existingMemories=[])))]
+        response = json.dumps(dict(choices=[dict(message=dict(content='{"operations":[]}'))]))
+        extraction("D",messages,response,protocols)
+        messages[0]["content"] = "仅从用户本人"
+        with self.assertRaisesRegex(ValueError,"D protocol switched"):
+            extraction("D",messages,response,protocols)

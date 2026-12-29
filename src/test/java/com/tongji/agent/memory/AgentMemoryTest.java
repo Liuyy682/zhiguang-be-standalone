@@ -113,4 +113,45 @@ class AgentMemoryTest {
                 .isEqualTo(MemoryConflictResolver.Action.SKIP);
         assertThat(extract("{\"operations\":[" + OP.replace("\"M1\"","null") + "]}")).hasSize(1);
     }
+
+    @Test void switches() {
+        assertThat(new AgentMemoryProperties(6,2048,100,1,1,1,0,1).effectiveSceneIsolation()).isTrue();
+        assertThat(new AgentMemoryProperties(6,2048,100,1,1,1,0,1,false,20,8).sceneIsolationEnabled()).isFalse();
+        for (boolean conflict : List.of(true,false))
+            assertThat(new AgentMemoryProperties(6,2048,100,1,1,1,0,1,conflict,20,8,!conflict)
+                    .effectiveSceneIsolation()).isFalse();
+    }
+
+    private AgentMemoryService.ExistingMemoryRef budget(String ref, String scene) {
+        return new AgentMemoryService.ExistingMemoryRef(ref, java.util.UUID.randomUUID(),1,scene,
+                MemoryKey.BUDGET_LIMIT, MemoryCategory.USER_PREFERENCE,"预算500",java.time.LocalDateTime.now(),
+                MemorySourceType.AUTO);
+    }
+
+    @Test void sceneProtocolAndEvidence() {
+        var rows = List.of(budget("M1","GLOBAL"),budget("M2","TRAVEL_GUIDE"));
+        var inputs = List.of(new AgentMemoryExtractorClient.InputTurn(1,"user_message","以后预算300"));
+        String op = OP.replace("TRANSPORT_MODE","BUDGET_LIMIT").replace("步行","预算300").replace("M1","M2");
+        String scoped = op.replace("{","{\"sceneKey\":null,");
+        for (String bad : List.of(op,scoped.replace("null","42"),scoped.replace("sceneKey","unexpected"))) {
+            when(transport.completeWithin(anyList(),any())).thenReturn("{\"operations\":["+bad+"]}");
+            assertThatThrownBy(() -> client.extractWithConflictResolution(inputs,rows,null))
+                    .hasMessage("MEMORY_EXTRACTION_FAILED").hasNoCause();
+        }
+        when(transport.completeWithin(anyList(),any())).thenReturn("{\"operations\":["+scoped+"]}");
+        assertThat(client.extractWithConflictResolution(inputs,rows,null)).isEmpty();
+        assertThat(client.extractWithConflictResolution(inputs,rows,"TRAVEL_GUIDE")).singleElement()
+                .extracting(AgentMemoryExtractorClient.Operation::sceneKey).isEqualTo("TRAVEL_GUIDE");
+        assertThat(client.extractWithConflictResolution(inputs,rows.subList(1,2),null)).hasSize(1);
+        var turns = List.of(new AgentMemoryExtractorClient.InputTurn(1,"user_message","旅游攻略预算300"),
+                new AgentMemoryExtractorClient.InputTurn(2,"user_guidance","所有内容预算300，默认500"));
+        assertThat(client.extractWithConflictResolution(turns,rows,"TRAVEL_GUIDE")).isEmpty();
+        String add = scoped.replace("SUPERSEDE","ADD");
+        when(transport.completeWithin(anyList(),any())).thenReturn("{\"operations\":["+add+"]}");
+        assertThat(client.extractWithConflictResolution(inputs,rows,null)).isEmpty();
+        String local = add.replace("预算300","旅游攻略");
+        when(transport.completeWithin(anyList(),any())).thenReturn("{\"operations\":["+local+","+add+","+local+"]}");
+        assertThat(client.extractWithConflictResolution(turns,rows,null))
+                .extracting(AgentMemoryExtractorClient.Operation::sceneKey).containsExactly("GLOBAL","TRAVEL_GUIDE");
+    }
 }

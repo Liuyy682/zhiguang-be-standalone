@@ -75,5 +75,6 @@ public final class MemoryTestAccess {
 
     public static void verifyNoSelection(AgentMemoryService service) {
         verify(service, never()).selectForExtraction(anyLong(), anyList());
+        verify(service, never()).selectForExtraction(anyLong(), anyList(), nullable(String.class));
     }
 }

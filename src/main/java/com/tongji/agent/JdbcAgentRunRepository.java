@@ -3,6 +3,7 @@ package com.tongji.agent;
 import com.tongji.agent.approval.AgentApprovalProperties;
 import com.tongji.agent.conversation.AgentConversationProperties;
 import com.tongji.agent.conversation.ConversationAnchor;
+import com.tongji.agent.memory.MemorySceneResolver;
 import com.tongji.agent.conversation.ConversationBusyException;
 import com.tongji.agent.conversation.ConversationNotFoundException;
 import com.tongji.agent.conversation.TopicShiftDetector;
@@ -165,10 +166,21 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     @Override
     public void create(AgentRunState state) {
-        if (memories != null) state.memorySnapshot(memories.recallInitial(state.userId(), state.message(),
-                state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT));
+        boolean readOnly = state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT;
+        if (memories != null && state.conversationId() == null)
+            state.memorySnapshot(memories.recallInitial(state.userId(), state.message(), readOnly));
         transaction.executeWithoutResult(tx -> {
-            if (state.conversationId() != null) acquire(state);
+            if (state.conversationId() != null) {
+                acquire(state);
+                if (memories != null) {
+                    var a = state.conversationAnchor();
+                    var turns = MemorySceneResolver.recentTurns(jdbc, state.userId(), state.conversationId().toString(),
+                            a.topicBoundarySeq(), a.anchorSeq(), a.topicShifted());
+                    state.memorySnapshot(turns.isEmpty()
+                            ? memories.recallInitial(state.userId(), state.message(), readOnly)
+                            : memories.recallInitial(state.userId(), state.message(), turns, readOnly));
+                }
+            }
             jdbc.update("""
                         INSERT INTO agent_run
                             (user_id, run_id, status, message, checkpoint_json, decision_count, answer,

@@ -56,8 +56,13 @@ public class AgentMemoryExtractorClient {
     }
 
     record InputTurn(int index, String role, String text) {}
-    record Operation(MemoryConflictResolver.Action action, String targetRef, MemoryKey memoryKey,
-                     MemoryCategory category, String content) {}
+    record Operation(MemoryConflictResolver.Action action, String targetRef, String sceneKey, MemoryKey memoryKey,
+                     MemoryCategory category, String content) {
+        Operation(MemoryConflictResolver.Action action, String ref, MemoryKey key, MemoryCategory category, String content) {
+            this(action, ref, MemorySceneResolver.GLOBAL, key, category, content);
+        }
+    }
+    private record SceneSnapshot(String ref, String sceneKey, MemoryCategory category, MemoryKey memoryKey, String content) {}
     private record Snapshot(String ref, MemoryCategory category, String memoryKey, String content) {}
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(AgentMemoryExtractorClient.class);
     private static final String SYSTEM = """
@@ -74,20 +79,43 @@ public class AgentMemoryExtractorClient {
 
     List<Operation> extractWithConflictResolution(List<InputTurn> inputs,
                                                   List<AgentMemoryService.ExistingMemoryRef> existingMemories) {
+        return extract(inputs, existingMemories, null, false);
+    }
+
+    List<Operation> extractWithConflictResolution(List<InputTurn> inputs,
+            List<AgentMemoryService.ExistingMemoryRef> existing, String topicScene) {
+        return extract(inputs, existing, topicScene, config.effectiveSceneIsolation());
+    }
+
+    private static final String SCENE_SYSTEM = SYSTEM.replace("\"memoryKey\":", "\"sceneKey\":\"场景键或null\",\"memoryKey\":")
+            + "sceneKey 仅限 GLOBAL / TRAVEL_GUIDE / TECH_ARTICLE / GENERAL_CREATION。仅替换同场景目标。"
+            + "优先依据证据所在输入的明确范围，否则继承 topicScene，再考虑唯一单值目标。多目标无法消歧时不输出操作。";
+
+    private List<Operation> extract(List<InputTurn> inputs, List<AgentMemoryService.ExistingMemoryRef> existingMemories,
+                                    String topicScene, boolean scenes) {
+        if (!MemorySceneResolver.isControlledScene(topicScene) || MemorySceneResolver.GLOBAL.equals(topicScene))
+            topicScene = null;
         var byRef = new HashMap<String, AgentMemoryService.ExistingMemoryRef>();
-        var snapshot = new ArrayList<Snapshot>();
+        var snapshot = new ArrayList<Object>();
         for (var row : existingMemories) {
+            if (scenes ? !MemorySceneResolver.isControlledScene(row.sceneKey())
+                    : !MemorySceneResolver.GLOBAL.equals(row.sceneKey())) continue;
             byRef.put(row.ref(), row);
-            snapshot.add(new Snapshot(row.ref(), row.category(),
+            if (scenes) snapshot.add(new SceneSnapshot(row.ref(), row.sceneKey(), row.category(), row.memoryKey(), row.content()));
+            else snapshot.add(new Snapshot(row.ref(), row.category(),
                     row.memoryKey() == null ? null : row.memoryKey().name(), row.content()));
         }
         var texts = inputs.stream().map(InputTurn::text).toList();
         var result = new ArrayList<Operation>();
         var rejected = new HashMap<String, Integer>();
         try {
-            var payload = mapper.writeValueAsString(Map.of("inputs", inputs, "existingMemories", snapshot));
+            var body = new LinkedHashMap<String, Object>();
+            body.put("inputs", inputs);
+            body.put("existingMemories", snapshot);
+            if (scenes) body.put("topicScene", topicScene);
+            var payload = mapper.writeValueAsString(body);
             var response = transport.completeWithin(List.of(
-                    new ChatCompletionMessage(SYSTEM, ChatCompletionMessage.Role.SYSTEM),
+                    new ChatCompletionMessage(scenes ? SCENE_SYSTEM : SYSTEM, ChatCompletionMessage.Role.SYSTEM),
                     new ChatCompletionMessage(payload, ChatCompletionMessage.Role.USER)),
                     Duration.ofSeconds(config.extractionRequestTimeoutSeconds()));
             JsonNode root = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
@@ -95,14 +123,15 @@ public class AgentMemoryExtractorClient {
             var items = root.path("operations");
             if (root.size() != 1 || !items.isArray() || items.size() > 5) throw new IllegalArgumentException();
             for (var item : items) {
-                if (!item.isObject() || item.size() != 6 || !item.path("action").isTextual()
+                if (!item.isObject() || item.size() != (scenes ? 7 : 6)
+                        || scenes && !nullableText(item.path("sceneKey")) || !item.path("action").isTextual()
                         || !item.path("category").isTextual() || !item.path("content").isTextual()
                         || !item.path("evidence").isTextual() || !nullableText(item.path("targetRef"))
                         || !nullableText(item.path("memoryKey"))) throw new IllegalArgumentException();
-                var op = parse(item, texts, byRef, rejected);
+                var op = parse(item, texts, byRef, rejected, topicScene);
                 if (op == null) continue;
                 result.removeIf(old -> (op.targetRef != null && op.targetRef.equals(old.targetRef))
-                        || (op.memoryKey != null && op.memoryKey.singleValue() && op.memoryKey == old.memoryKey));
+                        || (op.memoryKey != null && op.memoryKey.singleValue() && op.sceneKey.equals(old.sceneKey) && op.memoryKey == old.memoryKey));
                 result.add(op);
             }
         } catch (RuntimeException | java.io.IOException error) {
@@ -118,7 +147,7 @@ public class AgentMemoryExtractorClient {
 
     private static Operation parse(JsonNode item, List<String> texts,
                                    Map<String, AgentMemoryService.ExistingMemoryRef> byRef,
-                                   Map<String, Integer> rejected) {
+                                   Map<String, Integer> rejected, String topicScene) {
         MemoryConflictResolver.Action action;
         MemoryCategory category;
         String content;
@@ -153,6 +182,32 @@ public class AgentMemoryExtractorClient {
             rejected.merge("target", 1, Integer::sum);
             return null;
         }
-        return new Operation(action, ref, key, category, content);
+        if (!item.has("sceneKey")) return new Operation(action, ref, key, category, content);
+        String evidence = item.get("evidence").textValue();
+        String matched = texts.reversed().stream()
+                .filter(t -> MemoryContentValidator.evidence(List.of(t), evidence)).findFirst().orElseThrow();
+        String scene = resolveScene(MemorySceneResolver.analyze(matched), item.get("sceneKey").textValue(),
+                topicScene, key, target, byRef.values());
+        return scene == null ? null : new Operation(action, ref, scene, key, category, content);
+    }
+
+    private static String resolveScene(MemorySceneResolver.Result input, String raw, String topic, MemoryKey key,
+                                       AgentMemoryService.ExistingMemoryRef target,
+                                       Collection<AgentMemoryService.ExistingMemoryRef> existing) {
+        String declared = MemorySceneResolver.resolveKnownSceneOrNull(raw);
+        if (target != null && raw != null && !raw.isBlank() && !target.sceneKey().equals(declared)) return null;
+        String scene = input.sceneKey();
+        if (input.kind() == MemorySceneResolver.Kind.UNKNOWN) {
+            scene = topic;
+            if (scene == null && key != null && key.singleValue()) {
+                var slots = existing.stream().filter(m -> m.memoryKey() == key)
+                        .map(AgentMemoryService.ExistingMemoryRef::sceneKey).distinct().toList();
+                if (slots.size() > 1) return null;
+                if (!slots.isEmpty()) scene = slots.getFirst();
+            }
+            if (scene == null && target != null) scene = target.sceneKey();
+            if (scene == null) scene = declared == null ? MemorySceneResolver.GLOBAL : declared;
+        }
+        return target == null || target.sceneKey().equals(scene) ? scene : null;
     }
 }

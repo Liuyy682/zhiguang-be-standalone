@@ -15,10 +15,20 @@ public record AgentMemoryProperties(
         @Value("${agent.memory.extraction-request-timeout-seconds:30}") int extractionRequestTimeoutSeconds,
         @Value("${agent.memory.conflict-resolution-enabled:true}") boolean conflictResolutionEnabled,
         @Value("${agent.memory.max-pre-extraction-structured-memories:20}") int maxPreExtractionStructuredMemories,
-        @Value("${agent.memory.max-pre-extraction-text-memories:8}") int maxPreExtractionTextMemories) {
+        @Value("${agent.memory.max-pre-extraction-text-memories:8}") int maxPreExtractionTextMemories,
+        @Value("${agent.memory.scene-isolation-enabled:true}") boolean sceneIsolationEnabled) {
+    public boolean effectiveSceneIsolation() {
+        return conflictResolutionEnabled && sceneIsolationEnabled;
+    }
+
+    public AgentMemoryProperties(int recalled, int bytes, int active, int poll, int lease, int attempts,
+                                 int delay, int timeout, boolean conflict, int structured, int text) {
+        this(recalled, bytes, active, poll, lease, attempts, delay, timeout, conflict, structured, text, conflict);
+    }
+
     public AgentMemoryProperties(int recalled, int bytes, int active, int poll, int lease, int attempts,
                                  int delay, int timeout) {
-        this(recalled, bytes, active, poll, lease, attempts, delay, timeout, true, 20, 8);
+        this(recalled, bytes, active, poll, lease, attempts, delay, timeout, true, 20, 8, true);
     }
 
     @org.springframework.beans.factory.annotation.Autowired

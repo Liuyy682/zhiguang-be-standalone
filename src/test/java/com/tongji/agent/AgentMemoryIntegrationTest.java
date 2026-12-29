@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.conversation.ConversationBusyException;
 import com.tongji.agent.conversation.SummaryTestAccess;
 import com.tongji.agent.memory.MemoryTestAccess;
 import com.tongji.agent.conversation.AgentConversationController;
@@ -67,7 +68,7 @@ class AgentMemoryIntegrationTest {
     @Autowired PostResourceAccessPolicy policy;
     @MockBean AgentReportClient transport;
     static final String RESULT = """
-            {"operations":[{"action":"ADD","targetRef":null,"memoryKey":null,"category":"USER_PREFERENCE","content":"简明回答","evidence":"简明回答"}]}
+            {"operations":[{"action":"ADD","sceneKey":null,"targetRef":null,"memoryKey":null,"category":"USER_PREFERENCE","content":"简明回答","evidence":"简明回答"}]}
             """;
     static final String ROOT = "/api/v1/agent/";
     static final String PATH = ROOT+"conversations";
@@ -811,7 +812,7 @@ class AgentMemoryIntegrationTest {
 
     private String operation(String action, String content) {
         return """
-                {"operations":[{"action":"%s","targetRef":%s,"memoryKey":"ANSWER_STYLE",
+                {"operations":[{"action":"%s","sceneKey":null,"targetRef":%s,"memoryKey":"ANSWER_STYLE",
                 "category":"USER_PREFERENCE","content":"%s","evidence":"简明回答"}]}
                 """.formatted(action, action.equals("ADD") ? "null" : "\"M1\"", content);
     }
@@ -879,7 +880,7 @@ class AgentMemoryIntegrationTest {
         jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE INSERT ON agent_memory FOR EACH ROW "
                 + "BEGIN IF NEW.content='第二条' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='forced'; END IF; END");
         String batch = RESULT.replace("]}", """
-                ,{"action":"ADD","targetRef":null,"memoryKey":null,"category":"USER_FACT","content":"第二条","evidence":"简明回答"}]}
+                ,{"action":"ADD","sceneKey":null,"targetRef":null,"memoryKey":null,"category":"USER_FACT","content":"第二条","evidence":"简明回答"}]}
                 """);
         when(transport.completeWithin(anyList(),any())).thenReturn(batch);
         try {
@@ -933,7 +934,7 @@ class AgentMemoryIntegrationTest {
         seed(memories,MemoryKey.ANSWER_STYLE,"不可见",sourceJson());
         post.setVisible("private");
         String batch = operation("ADD","简明").replace("]}", """
-                ,{"action":"SUPERSEDE","targetRef":"M99","memoryKey":"ANSWER_STYLE","category":"USER_FACT",
+                ,{"action":"SUPERSEDE","sceneKey":null,"targetRef":"M99","memoryKey":"ANSWER_STYLE","category":"USER_FACT",
                   "content":"错误目标","evidence":"简明回答"}]}
                 """);
         when(transport.completeWithin(anyList(),any())).thenReturn(batch);
@@ -943,5 +944,173 @@ class AgentMemoryIntegrationTest {
         assertThat(jobField("status")).isEqualTo("COMPLETED");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_memory WHERE user_id=? AND status='INVALIDATED'",
                 Integer.class,user)).isOne();
+    }
+
+    private UUID local(String scene, MemoryKey key, String text, String refs) {
+        return decide(memories,MemoryConflictResolver.Action.ADD,scene,key,MemoryCategory.USER_PREFERENCE,
+                text,java.time.LocalDateTime.now().minusDays(1),null,null,refs).memoryId();
+    }
+
+    private List<UUID> recalled(AgentMemoryService service, String message) {
+        return service.recallInitial(user,message).items().stream().map(PinnedMemoryRef::memoryId).toList();
+    }
+
+    @Test void isolationOverrideRollbackAndRevocation() throws Exception {
+        UUID global = local("GLOBAL",MemoryKey.TRANSPORT_MODE,"打车",null);
+        UUID travel = local("TRAVEL_GUIDE",MemoryKey.TRANSPORT_MODE,"地铁",sourceJson());
+        UUID tech = local("TECH_ARTICLE",MemoryKey.CONTENT_STYLE,"案例",null);
+        UUID legacy = local("GLOBAL",null,"简洁",null);
+        assertThat(recalled(memories,"旅游")).containsExactly(travel,legacy);
+        assertThat(recalled(memories,"技术文章")).containsExactly(tech,global,legacy);
+        assertThat(recalled(memories,"通用写作")).containsExactly(global,legacy);
+        for (boolean conflict : List.of(true,false)) {
+            var config = new AgentMemoryProperties(6,2048,100,5000,60,2,0,30,conflict,20,8,false);
+            var rollback = new AgentMemoryService(jdbc,mapper,config,policy,projector);
+            assertThat(recalled(rollback,"旅游")).containsExactlyInAnyOrder(global,legacy);
+            assertThat(MemoryTestAccess.selected(rollback,user,"旅游")).containsExactly("打车","简洁");
+            assertThat(activeContents()).containsExactlyInAnyOrder("地铁","打车","案例","简洁");
+            assertThat(recalled(memories,"旅游")).containsExactly(travel,legacy);
+        }
+        post.setVisible("private");
+        assertThat(recalled(memories,"旅游")).containsExactly(global,legacy);
+        assertThat(activeContents()).doesNotContain("地铁");
+    }
+
+    @ParameterizedTest @ValueSource(booleans={true,false})
+    void threeRunHistoryAndBoundary(boolean explicit) {
+        var travel = local("TRAVEL_GUIDE",MemoryKey.TRANSPORT_MODE,"地铁",null);
+        var first = start("旅游攻略");
+        for (int i=0;i<5;i++) first.addHistoryEntry(new AgentModel.UserGuidance("再短一些"+i));
+        finish(first,"好");
+        for (int i=0;i<3;i++) {
+            var next = start("继续");
+            assertThat(next.memorySnapshot().items()).containsExactly(new PinnedMemoryRef(travel,1));
+            finish(next,"好");
+        }
+        var expired = start("继续");
+        assertThat(expired.memorySnapshot().items()).isEmpty();
+        finish(expired,"好");
+        finish(start("旅游攻略"),"好");
+        var shifted = AgentRunState.syncBuilder(explicit ? "继续" : "换个话题",user).conversation(id,explicit).build();
+        repo.create(shifted);
+        assertThat(shifted.conversationAnchor().topicShifted()).isTrue();
+        assertThat(shifted.memorySnapshot().items()).isEmpty();
+    }
+
+    @Test void selectionProtectsFocusedSlots() {
+        var service = bounded(2048,100);
+        for (String scene : List.of("GLOBAL","TRAVEL_GUIDE","TECH_ARTICLE","GENERAL_CREATION"))
+            for (var key : MemoryKey.values()) if (key.singleValue())
+                decide(service,MemoryConflictResolver.Action.ADD,scene,key,MemoryCategory.USER_PREFERENCE,
+                        scene+key,java.time.LocalDateTime.now(),null,null,null);
+        var selected = MemoryTestAccess.selected(service,user,"旅游");
+        assertThat(selected).hasSize(20);
+        assertThat(selected.subList(0,18)).allMatch(s -> s.startsWith("GLOBAL") || s.startsWith("TRAVEL_GUIDE"));
+    }
+
+    @Test void ambiguousJobRequiresTopic() {
+        local("GLOBAL",MemoryKey.BUDGET_LIMIT,"默认500",null);
+        local("TRAVEL_GUIDE",MemoryKey.BUDGET_LIMIT,"旅游300",null);
+        String response = operation("SUPERSEDE","预算200").replace("ANSWER_STYLE","BUDGET_LIMIT")
+                .replace("\"M1\"","null").replace("简明回答","预算200");
+        when(transport.completeWithin(anyList(),any())).thenReturn(response,"{\"operations\":[]}",response);
+        for (String message : List.of("以后预算200","旅游攻略","以后预算200")) {
+            finish(start(message),"好");
+            MemoryTestAccess.process(jobs,MemoryTestAccess.claim(jobs));
+            if (message.equals("旅游攻略")) assertThat(activeContents()).containsExactlyInAnyOrder("默认500","旅游300");
+        }
+        assertThat(activeContents()).containsExactlyInAnyOrder("默认500","预算200");
+        verify(transport).completeWithin(argThat(m -> m.getLast().toString().contains("\"topicScene\":\"TRAVEL_GUIDE\"")),any());
+    }
+
+    @Test void busyConversationDoesNotRecall() throws Exception {
+        var barrier = new java.util.concurrent.CyclicBarrier(2);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<Boolean> task = () -> {
+                barrier.await(5,java.util.concurrent.TimeUnit.SECONDS);
+                try { start("并发"); return true; }
+                catch (ConversationBusyException busy) { return false; }
+            };
+            var a = pool.submit(task);
+            var b = pool.submit(task);
+            assertThat(List.of(a.get(),b.get())).containsExactlyInAnyOrder(true,false);
+            verify(memories,times(1)).recallInitial(user,"并发",false);
+            verify(memories,times(1)).recallInitial(eq(user),eq("并发"),anyList(),eq(false));
+        }
+    }
+
+    @Test void duplicateRunRollsBackInvalidation() throws Exception {
+        var run = start("提问");
+        finish(run,"好");
+        seed(memories,null,"不可见",sourceJson());
+        post.setVisible("private");
+        assertThatThrownBy(() -> repo.create(run)).isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        verify(posts,atLeastOnce()).findById(123L);
+        assertThat(activeContents()).containsExactly("不可见");
+        assertThat(column("active_run_id")).isNull();
+    }
+
+    @Test void proactiveDoesNotInvalidate() throws Exception {
+        seed(memories,null,"不可见",sourceJson());
+        post.setVisible("private");
+        var state = AgentRunState.queuedBuilder("任务",user,UUID.randomUUID())
+                .proactiveContext(new ProactiveContext(UUID.randomUUID(),123L,"已分析")).build();
+        repo.create(state);
+        assertThat(state.memorySnapshot().items()).isEmpty();
+        assertThat(activeContents()).containsExactly("不可见");
+    }
+
+    @Test void concurrentRunsAndEdits() throws Exception {
+        var second = create();
+        var pref = MemoryTestAccess.create(memories,user,MemoryCategory.USER_PREFERENCE,"旧");
+        var barrier = new java.util.concurrent.CyclicBarrier(4);
+        List<Runnable> actions = List.of(() -> start("继续"),
+                () -> repo.create(AgentRunState.syncBuilder("另一个",user).conversation(second,false).build()),
+                () -> MemoryTestAccess.configure(memories,user,false),
+                () -> MemoryTestAccess.patch(memories,user,pref.memoryId(),null,"新",null,1));
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+            var futures = actions.stream().map(action -> pool.submit(() -> {
+                barrier.await(5,java.util.concurrent.TimeUnit.SECONDS);
+                action.run();
+                return true;
+            })).toList();
+            for (var f : futures) assertThat(f.get(15,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(activeContents()).containsExactly("新");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_run WHERE user_id=?",Integer.class,user)).isEqualTo(2);
+    }
+
+    @Test void sceneManagement() throws Exception {
+        String body = """
+                {"sceneKey":"TRAVEL_GUIDE","memoryKey":"TRANSPORT_MODE","category":"USER_PREFERENCE","content":"地铁"}
+                """;
+        String path = M+"/"+api(post(M),user,body,201).get("memoryId").asText();
+        String other = body.replace("地铁","步行");
+        assertThat(api(post(M),user,other,409).path("code").asText()).isEqualTo("AGENT_MEMORY_CONFLICT");
+        api(post(M),user,body.replace("TRAVEL_GUIDE","GLOBAL"),201);
+        assertThat(api(get(M).param("sceneKey","travel_guide").param("memoryKey","TRANSPORT_MODE"),user,null,200)
+                .path("memories").size()).isOne();
+        api(patch(path),user,"{\"status\":\"PAUSED\"}",200);
+        String occupied = M+"/"+api(post(M),user,other,201).get("memoryId").asText();
+        assertThat(api(patch(path),user,"{\"status\":\"ACTIVE\"}",409).path("code").asText()).isEqualTo("AGENT_MEMORY_CONFLICT");
+        for (String clear : List.of("null","\"\"")) {
+            assertThat(api(patch(occupied),user,"{\"memoryKey\":"+clear+"}",200).path("memoryKey").isNull()).isTrue();
+            api(patch(occupied),user,"{\"memoryKey\":\"TRANSPORT_MODE\"}",200);
+        }
+        api(patch(occupied),user,"{\"sceneKey\":\"GLOBAL\"}",409);
+        api(patch(occupied),user,"{\"sceneKey\":\"TECH_ARTICLE\"}",200);
+        api(patch(path),user,"{\"status\":\"ACTIVE\"}",200);
+        for (String field : List.of("sceneKey","memoryKey")) {
+            for (String bad : List.of("\"COOKING\"","\"   \"","42")) {
+                String json = "{\""+field+"\":"+bad+"}";
+                api(patch(path),user,json,400);
+                api(post(M),user,json.replace("}",",\"category\":\"USER_FACT\",\"content\":\"合法\"}"),400);
+            }
+            api(get(M).param(field," "),user,null,400);
+        }
+        api(patch(path),user,"{\"sceneKey\":null}",400);
+        api(post(M),user,body.replace("\"TRAVEL_GUIDE\"","null"),400);
+        api(post(M),user,body.replace("\"TRANSPORT_MODE\"","\"\""),400);
+        api(post(M),user,body.replace("\"TRANSPORT_MODE\"","null").replace("地铁","公交"),201);
     }
 }

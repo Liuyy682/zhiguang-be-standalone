@@ -104,3 +104,21 @@ class Extraction(unittest.TestCase):
             op, = result(dict(inputs=[dict(text=text)],existingMemories=rows))["operations"]
             self.assertEqual((op["action"],op["targetRef"],op["memoryKey"]),
                              (action,"M1" if previous else None,"TRANSPORT_MODE"))
+
+class SceneTest(unittest.TestCase):
+    def test_disambiguation(self):
+        rows = [dict(ref=ref,sceneKey=scene,memoryKey="BUDGET_LIMIT",content="旧")
+                for ref,scene in [("M1","GLOBAL"),("M2","TRAVEL_GUIDE")]]
+
+        def operations(text, topic=None, existing=rows):
+            payload = dict(inputs=[dict(text=text)],topicScene=topic,existingMemories=existing)
+            response = proxy.mock([dict(role="system",content="仅从用户本人 sceneKey"),
+                                   dict(role="user",content=json.dumps(payload))])
+            return json.loads(response["choices"][0]["message"]["content"])["operations"]
+
+        self.assertEqual(operations("以后预算300"),[])
+        self.assertEqual(operations("以后预算300","TRAVEL_GUIDE")[0]["targetRef"],"M2")
+        self.assertEqual(operations("以后预算300",existing=rows[1:])[0]["sceneKey"],"TRAVEL_GUIDE")
+        self.assertEqual(operations("以后所有内容预算300","TRAVEL_GUIDE")[0]["targetRef"],"M1")
+        self.assertEqual(operations("以后技术文章预算300")[0]["action"],"ADD")
+        self.assertEqual(operations("我以后写所有内容都要源码")[0]["sceneKey"],"GLOBAL")

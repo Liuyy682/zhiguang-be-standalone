@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 
 def classify(messages):
@@ -23,6 +23,30 @@ def classify(messages):
 
 def users(messages):
     return [json.loads(m["content"]) for m in messages if m["role"] == "user"]
+
+
+def scene_for(text, topic, key, existing):
+    travel_scope = "旅游攻略|旅行攻略|旅行指南|出游攻略|旅游指南"
+    tech_scope = "技术文章|技术解析|技术博客|架构文章|代码解析"
+    travel = re.search(travel_scope + "|旅游|旅行|出游|两日游|三日游|一日游|行程安排|行程规划|景点|景区|西湖|古城|老街|民宿|自驾游", text)
+    tech = re.search(tech_scope + "|线程池|分布式锁|缓存|消息队列|数据库|垃圾回收|网络协议|微服务|并发|索引|容器|Redis|MySQL|JVM|架构|排序", text, re.I)
+    if re.search("所有内容|全部内容|所有文章|全部文章|任何内容|通用|全局|不限场景", text) or travel and tech:
+        return "GLOBAL"
+    if travel:
+        return "TRAVEL_GUIDE"
+    if tech:
+        return "TECH_ARTICLE"
+    if re.search("写文案|写帖子|写笔记|发帖子|写作风格|草稿", text):
+        return "GENERAL_CREATION"
+    if topic in ("TRAVEL_GUIDE", "TECH_ARTICLE", "GENERAL_CREATION"):
+        return topic
+    if key and key != "REQUIRED_SECTION":
+        scenes = {m["sceneKey"] for m in existing if m["memoryKey"] == key}
+        if len(scenes) > 1:
+            return None
+        if scenes:
+            return scenes.pop()
+    return "GLOBAL"
 
 
 def mock(messages):
@@ -41,19 +65,29 @@ def mock(messages):
             rules = [("预算|控制在", "BUDGET_LIMIT"), ("骑车|地铁|步行|打车", "TRANSPORT_MODE"),
                      ("源码|案例", "CONTENT_STYLE"), ("标题", "TITLE_STYLE"), ("感叹号", "TONE_STYLE"),
                      ("表情", "EMOJI_STYLE"), ("交通和住宿", "REQUIRED_SECTION")]
+            scenes = any("sceneKey" in m["content"] for m in messages if m["role"] == "system")
+            operations = []
             for item in items:
                 text = item["content"]
                 key = next((k for pattern, k in rules if re.search(pattern, text)), None)
                 if key and key not in ("BUDGET_LIMIT", "TRANSPORT_MODE"):
                     item["category"] = "CREATION_PREFERENCE"
-                target = next((m for m in existing if m["content"] == text), None)
+                candidates = existing
+                if scenes:
+                    scene = scene_for(text, payload.get("topicScene"), key, existing)
+                    if scene is None:
+                        continue
+                    item["sceneKey"] = scene
+                    candidates = [m for m in existing if m["sceneKey"] == scene]
+                target = next((m for m in candidates if m["content"] == text), None)
                 action = "SKIP" if target else "ADD"
                 if not target and key and key != "REQUIRED_SECTION":
-                    target = next((m for m in existing if m["memoryKey"] == key), None)
+                    target = next((m for m in candidates if m["memoryKey"] == key), None)
                     if target:
                         action = "SUPERSEDE"
                 item.update(action=action, memoryKey=key, targetRef=target["ref"] if target else None)
-            answer = json.dumps(dict(operations=items[:5]), ensure_ascii=False)
+                operations.append(item)
+            answer = json.dumps(dict(operations=operations[:5]), ensure_ascii=False)
     elif kind == "conversation_summary":
         answer = json.dumps(dict.fromkeys("userGoals constraints completedItems openQuestions confirmedPosts feedbackReports".split(), []))
     elif kind == "agent_decision":

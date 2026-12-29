@@ -33,7 +33,7 @@ def snapshot(uid):
     return sql("select * from agent_memory where user_id=%s and status='ACTIVE' order by created_at,memory_id",uid)
 
 
-def turn(row, spec, conv, token, index, dest):
+def turn(row, spec, conv, token, index, dest, protocols):
     uid = row["user_id"]
     rid = str(uuid.uuid4())
     if index==0 or conv!=row["turns"][0]["conversation_id"]:
@@ -81,7 +81,7 @@ def turn(row, spec, conv, token, index, dest):
                 raise ValueError("wrong request")
             decisions.append(e)
         else:
-            texts, protocol = extraction(row["group"], data[-1], e["response"])
+            texts, protocol = extraction(row["group"], e["messages"], e["response"], protocols)
             t["protocol"] = protocol
             if spec["input"] not in texts:
                 raise ValueError("wrong extraction")
@@ -95,18 +95,38 @@ def turn(row, spec, conv, token, index, dest):
         raise ValueError(row["group"]+" contract")
 
 
-def extraction(group, payload, response):
+def extraction(group, messages, response, protocols=None):
+    if protocols is None:
+        protocols = {}
     try:
-        result = json.loads(json.loads(response)["choices"][0]["message"]["content"])
-        if group == "B" and isinstance(payload, list) and "operations" not in result and isinstance(result["candidates"], list):
-            return payload, "candidates"
-        if (group in ("C", "D") and isinstance(payload, dict) and isinstance(payload["inputs"], list)
-                and isinstance(payload["existingMemories"], list) and "candidates" not in result
-                and isinstance(result["operations"], list)):
-            return [turn["text"] for turn in payload["inputs"]], "operations"
+        texts, actual, protocol = parse_protocol(messages, response)
     except (KeyError, TypeError, IndexError, ValueError):
-        pass
-    raise ValueError(group + " protocol mismatch")
+        raise ValueError(group + " protocol mismatch") from None
+    if group in protocols and protocols[group] != protocol:
+        raise ValueError(group + " protocol switched")
+    if actual != group:
+        raise ValueError(group + " protocol mismatch")
+    protocols[group] = protocol
+    return texts, protocol
+
+
+def parse_protocol(messages, response):
+    system, user = messages
+    if system["role"] != "system" or user["role"] != "user" or not isinstance(system["content"], str):
+        raise ValueError()
+    scenes = "sceneKey" in system["content"]
+    payload = json.loads(user["content"])
+    result = json.loads(json.loads(response)["choices"][0]["message"]["content"])
+    if isinstance(payload, list) and not scenes and "operations" not in result and isinstance(result["candidates"], list):
+        return payload, "B", "candidates"
+    if (isinstance(payload, dict) and isinstance(payload["inputs"], list)
+            and isinstance(payload["existingMemories"], list) and "candidates" not in result
+            and isinstance(result["operations"], list) and (scenes or "topicScene" not in payload)
+            and all(isinstance(m, dict) and ("sceneKey" in m) == scenes
+                    for m in payload["existingMemories"] + result["operations"])):
+        texts = [turn["text"] for turn in payload["inputs"]]
+        return (texts, "D", "operations_scene") if scenes else (texts, "C", "operations")
+    raise ValueError()
 
 
 def event_delta(timestamp, start):
@@ -160,16 +180,13 @@ def main():
                 request(app+"memories/settings",{"enabled":group!="A"},token,"PUT")
                 conv=str(uuid.uuid4())
                 for i,s in enumerate(c["turns"]):
-                    turn(row,s,conv,token,i,dest)
+                    turn(row,s,conv,token,i,dest,manifest["observed_protocols"])
                 row["before_query"]=snapshot(uid)
-                turn(row,c["query"],str(uuid.uuid4()) if c["new_conversation"] else conv,token,i+1,dest)
+                turn(row,c["query"],str(uuid.uuid4()) if c["new_conversation"] else conv,token,i+1,dest,manifest["observed_protocols"])
                 row["after_query"]=snapshot(uid)
             except Exception as exc:
                 row["error"]=str(exc) or type(exc).__name__
                 manifest["engineering_errors"]+=1
-            for t in row["turns"]:
-                if "protocol" in t:
-                    manifest["observed_protocols"][group] = t["protocol"]
             print(group,cid,row.get("error","OK"),flush=True)
             with (dest/"details.jsonl").open("a") as f:
                 print(common.dump(row),file=f)

@@ -1,5 +1,6 @@
 package com.tongji.agent.context;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -171,7 +172,10 @@ public final class ContextEnvelope {
 
     public record ExecutionContextPayload(String triggerSource, UUID ticketId, Long postId,
             @JsonInclude(JsonInclude.Include.NON_NULL) String progressSummary) implements Payload {}
-    public record MemoryEntry(String category, String content) {}
+    public record MemoryEntry(String category, String content,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) String sceneKey) {
+        public MemoryEntry(String category, String content) { this(category, content, null); }
+    }
     public record MemoryContextPayload(List<MemoryEntry> memories) implements Payload {
         public MemoryContextPayload { memories = List.copyOf(memories); }
     }
