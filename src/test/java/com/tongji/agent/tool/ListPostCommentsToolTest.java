@@ -56,7 +56,7 @@ class ListPostCommentsToolTest {
         var arguments = tool.parseArguments(objectMapper.createObjectNode().put("postId", "123")).orElseThrow();
         when(postCommentService.list(arguments.request())).thenReturn(Optional.empty());
 
-        var observation = tool.execute(arguments, new ToolInvocationContext(19L, true));
+        var observation = tool.execute(arguments, ToolInvocationContext.builder(19L, true).build());
 
         assertThat(observation)
                 .isEqualTo(new ListPostCommentsTool.Observation("123", "unavailable", List.of(), 0, null));

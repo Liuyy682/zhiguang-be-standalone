@@ -34,10 +34,10 @@ class ToolRegistryTest {
         var registry = new ToolRegistry(List.of(tool), objectMapper);
 
         assertThatThrownBy(() -> registry.invoke("not_registered", objectMapper.createObjectNode(),
-                new ToolInvocationContext(31L, true)))
+                ToolInvocationContext.builder(31L, true).build()))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> registry.invoke("counting", objectMapper.createObjectNode(),
-                new ToolInvocationContext(31L, true)))
+                ToolInvocationContext.builder(31L, true).build()))
                 .isInstanceOf(IllegalStateException.class);
 
         assertThat(tool.authorizationCalls.get()).isZero();
@@ -50,7 +50,7 @@ class ToolRegistryTest {
         var registry = new ToolRegistry(List.of(tool), objectMapper);
 
         ToolRegistry.Observation result = completed(registry.invoke("counting", arguments("sample"),
-                new ToolInvocationContext(31L, true)).orElseThrow());
+                ToolInvocationContext.builder(31L, true).build()).orElseThrow());
         ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
@@ -66,7 +66,7 @@ class ToolRegistryTest {
     void validatesArgumentsButSkipsAuthorizationAndExecutionWhenBudgetIsClosed() {
         var tool = new CountingTool(false);
         var registry = new ToolRegistry(List.of(tool), objectMapper);
-        var context = new ToolInvocationContext(31L, false);
+        var context = ToolInvocationContext.builder(31L, false).build();
 
         assertThatThrownBy(() -> registry.invoke("counting", objectMapper.createObjectNode(), context))
                 .isInstanceOf(IllegalStateException.class);
@@ -84,7 +84,7 @@ class ToolRegistryTest {
         assertThat(registry.definitions()).containsExactly(tool.definition());
 
         ToolRegistry.Observation result = completed(registry.invoke("counting", arguments("typed value"),
-                new ToolInvocationContext(31L, true)).orElseThrow());
+                ToolInvocationContext.builder(31L, true).build()).orElseThrow());
         ObjectNode observation = result.data();
 
         assertThat(observation.path("tool").asText()).isEqualTo("counting");
@@ -101,7 +101,7 @@ class ToolRegistryTest {
         var registry = new ToolRegistry(List.of(tool), objectMapper);
 
         ToolResult result = registry.invoke("counting", arguments("sample"),
-                new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC)).orElseThrow();
+                ToolInvocationContext.builder(31L, true).mode(AgentRunState.Mode.ASYNC).build()).orElseThrow();
 
         assertThat(result).isInstanceOf(ToolResult.Pending.class);
         assertThat(((ToolResult.Pending) result).operationId()).isNotNull();
@@ -115,7 +115,7 @@ class ToolRegistryTest {
         var registry = new ToolRegistry(List.of(tool), objectMapper);
 
         ToolResult result = registry.invoke("counting", arguments("sample"),
-                new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC)).orElseThrow();
+                ToolInvocationContext.builder(31L, true).mode(AgentRunState.Mode.ASYNC).build()).orElseThrow();
 
         assertThat(result).isInstanceOf(ToolResult.Completed.class);
         assertThat(completed(result).authorizationRejected()).isTrue();
@@ -159,14 +159,16 @@ class ToolRegistryTest {
     void asyncFeedbackReusesPriorPostReportOnlyAfterAuthorization() {
         GenerateFeedbackReportTool tool = feedbackTool();
         var args = new GenerateFeedbackReportTool.Arguments(123, "new focus");
-        var context = new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC);
+        var context = ToolInvocationContext.builder(31L, true).mode(AgentRunState.Mode.ASYNC).build();
         var request = objectMapper.createObjectNode().put("postId", "123").put("focus", "new focus");
         when(tool.parseArguments(request)).thenReturn(Optional.of(args));
         when(tool.authorizationRejection(args, context)).thenReturn(Optional.empty());
         var registry = new ToolRegistry(List.of(tool), objectMapper);
-        var oldObservation = new ToolRegistry.Observation(objectMapper.createObjectNode()
+        var oldObservation = ToolRegistry.Observation.builder(objectMapper.createObjectNode()
                 .put("tool", "generate_feedback_report").put("postId", "123")
-                .put("status", "ok").put("report", "已有报告"), List.of(), "已有报告", false);
+                .put("status", "ok").put("report", "已有报告"))
+                .terminalAnswer("已有报告")
+                .authorizationRejected(false).build();
         var oldExchange = new AgentModel.ToolExchange(
                 new AgentModel.ToolCall("generate_feedback_report", objectMapper.createObjectNode().put("postId", "123")), oldObservation);
 
@@ -189,7 +191,7 @@ class ToolRegistryTest {
     void asyncFeedbackAuthorizationRejectionDoesNotReusePriorReport() {
         GenerateFeedbackReportTool tool = feedbackTool();
         var args = new GenerateFeedbackReportTool.Arguments(123, "new focus");
-        var context = new ToolInvocationContext(31L, true, AgentRunState.Mode.ASYNC);
+        var context = ToolInvocationContext.builder(31L, true).mode(AgentRunState.Mode.ASYNC).build();
         var rejection = new GenerateFeedbackReportTool.Observation("123", "unavailable", "不可用");
         var request = objectMapper.createObjectNode().put("postId", "123").put("focus", "new focus");
         when(tool.parseArguments(request)).thenReturn(Optional.of(args));
@@ -197,8 +199,8 @@ class ToolRegistryTest {
         when(tool.terminalAnswer(rejection)).thenReturn("不可用");
         var registry = new ToolRegistry(List.of(tool), objectMapper);
         var prior = new AgentModel.ToolExchange(new AgentModel.ToolCall("generate_feedback_report", objectMapper.createObjectNode().put("postId", "123")),
-                new ToolRegistry.Observation(objectMapper.createObjectNode()
-                        .put("postId", "123").put("status", "ok").put("report", "已有报告"), List.of()));
+                ToolRegistry.Observation.builder(objectMapper.createObjectNode()
+                        .put("postId", "123").put("status", "ok").put("report", "已有报告")).build());
 
         ToolResult.Completed result = (ToolResult.Completed) registry.invoke("generate_feedback_report",
                 request, context, List.of(prior)).orElseThrow();

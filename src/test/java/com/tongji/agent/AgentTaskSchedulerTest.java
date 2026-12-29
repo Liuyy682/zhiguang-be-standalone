@@ -26,9 +26,9 @@ class AgentTaskSchedulerTest {
     private final GenerateFeedbackReportTool report = mock(GenerateFeedbackReportTool.class);
     private final ScheduledFuture<?> renewal = mock(ScheduledFuture.class);
     private final ArgumentCaptor<Runnable> heartbeat = ArgumentCaptor.forClass(Runnable.class);
-    private final AgentRunRepository.Task task = new AgentRunRepository.Task(UUID.randomUUID(), 1L,
-            UUID.randomUUID(), "generate_feedback_report", mapper.createObjectNode().put("postId", "17"),
-            "worker", 1, 1, ReportDeadline.fromDatabase(System.nanoTime(), 300_000_000L));
+    private final AgentRunRepository.Task task = AgentRunRepository.Task.builder(UUID.randomUUID(), 1L, UUID.randomUUID(),
+            "generate_feedback_report", mapper.createObjectNode().put("postId", "17"),
+            "worker", 1, 1, ReportDeadline.fromDatabase(System.nanoTime(), 300_000_000L)).build();
     private final GenerateFeedbackReportTool.Observation degraded =
             new GenerateFeedbackReportTool.Observation("17", "degraded", "部分报告");
     private final AgentLoop loop = mock(AgentLoop.class);
@@ -56,8 +56,9 @@ class AgentTaskSchedulerTest {
     void lostRunLeaseStopsHeartbeatWithoutFailingTheNewRunner() {
         UUID id = UUID.randomUUID();
         var candidate = new AgentRunRepository.RunCandidate(1, id, AgentRunState.Status.QUEUED, 0);
-        var state = AgentRunState.restore(id, 1, "查询帖子", AgentRunState.Status.RUNNING, 0, null, 1,
-                AgentRunState.queued("查询帖子", 1, id).checkpoint(), AgentRunState.Mode.ASYNC);
+        var state = AgentRunState.restoreBuilder(id, 1, "查询帖子", AgentRunState.Status.RUNNING, 0, 1,
+                AgentRunState.queuedBuilder("查询帖子", 1, id).build().checkpoint(),
+                AgentRunState.Mode.ASYNC).build();
         var lease = new AgentRunRepository.RunLease(1, id, "worker", 1);
         state.attachLease(lease);
         when(repository.runnableRuns(1)).thenReturn(List.of(candidate));
@@ -164,8 +165,9 @@ class AgentTaskSchedulerTest {
     void budgetFailureUsesClaimedRunAndDoesNotRetryAfterLeaseLoss() {
         UUID id = UUID.randomUUID();
         var candidate = new AgentRunRepository.RunCandidate(1, id, AgentRunState.Status.QUEUED, 0);
-        var state = AgentRunState.restore(id, 1, "查询", AgentRunState.Status.RUNNING, 0, null, 1,
-                AgentRunState.queued("查询", 1, id).checkpoint(), AgentRunState.Mode.ASYNC);
+        var state = AgentRunState.restoreBuilder(id, 1, "查询", AgentRunState.Status.RUNNING, 0, 1,
+                AgentRunState.queuedBuilder("查询", 1, id).build().checkpoint(),
+                AgentRunState.Mode.ASYNC).build();
         var lease = new AgentRunRepository.RunLease(1, id, "worker", 1);
         state.attachLease(lease);
         when(repository.runnableRuns(1)).thenReturn(List.of(candidate));
@@ -184,9 +186,10 @@ class AgentTaskSchedulerTest {
     }
 
     @Test void proactiveWorkerCarriesSource() {
-        var proactive = new AgentRunRepository.Task(task.taskId(), task.userId(), task.runId(), task.toolName(),
-                task.input(), task.leaseOwner(), task.fence(), task.attempts(), task.deadline(),
-                AgentRunState.TriggerSource.PROACTIVE_TICKET);
+        var proactive = AgentRunRepository.Task.builder(task.taskId(), task.userId(), task.runId(), task.toolName(),
+                task.input(), task.leaseOwner(), task.fence(), task.attempts(),
+                task.deadline())
+                .triggerSource(AgentRunState.TriggerSource.PROACTIVE_TICKET).build();
         when(repository.claimTask(eq(task.taskId()), anyString())).thenReturn(Optional.of(proactive));
         when(report.execute(any(), any())).thenReturn(degraded);
         scheduler.pollTasks();

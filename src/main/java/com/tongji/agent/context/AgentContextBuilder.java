@@ -105,8 +105,9 @@ public class AgentContextBuilder {
         var tools = policy.tools();
         boolean allowTools = !tools.isEmpty();
         int decisions = allowTools ? Math.min(budget.total(), budget.business() + policy.remainingLoads() + 1) : 1;
-        var runtime = new ContextEnvelope.RuntimeState(state.decisionCount() + 1, decisions,
-                allowTools ? budget.business() : 0, policy.remainingLoads(), state.status());
+        var runtime = ContextEnvelope.RuntimeState.builder(state.decisionCount() + 1, decisions,
+                allowTools ? budget.business() : 0, state.status())
+                .remainingSkillLoads(policy.remainingLoads()).build();
         var catalog = allowTools ? new ContextEnvelope.ToolCatalog(tools, guidelines(tools, policy.catalog())) : null;
         var mode = allowTools ? ContextEnvelope.Mode.ACTION_OR_FINAL : ContextEnvelope.Mode.FINAL_ONLY;
         var check = permissions == null ? null : permissions.check(state.userId());
@@ -125,7 +126,8 @@ public class AgentContextBuilder {
                     && !check.allows(ResourceReferenceExtractor.extract(e))) {
                 var hidden = e.observation().data().objectNode().put("status","unavailable")
                         .put("message", PostResourceAccessPolicy.REDACTED);
-                history.set(i, new AgentModel.ToolExchange(e.toolCall(), new ToolRegistry.Observation(hidden, List.of(), null, true)));
+                var rejected = ToolRegistry.Observation.builder(hidden).authorizationRejected(true).build();
+                history.set(i, new AgentModel.ToolExchange(e.toolCall(), rejected));
             }
         }
         var resolved = memories == null ? List.<AgentMemoryService.ResolvedMemory>of()
@@ -137,10 +139,16 @@ public class AgentContextBuilder {
         var execution = ctx == null ? null : new ContextEnvelope.ExecutionContextPayload(
                 state.triggerSource().name(), ctx.ticketId(), ctx.postId(), ctx.progressSummary());
         var prompt = new ContextEnvelope.SystemPrompt(ctx == null ? SYSTEM_PROMPT : PROACTIVE_SYSTEM_PROMPT);
-        var context = new ContextEnvelope(prompt, catalog, policy.catalog(),
+        var context = ContextEnvelope.builder(prompt,
                 new ContextEnvelope.CurrentContext(state.message(), history, prior), runtime,
-                new ContextEnvelope.OutputContract(mode), focus, base == null ? null :
-                new ContextEnvelope.ConversationSummaryPayload(base.from(), base.until(), base.data()), memory, execution, null);
+                new ContextEnvelope.OutputContract(mode))
+                .catalog(catalog)
+                .skillCatalog(policy.catalog())
+                .focus(focus)
+                .reference(base == null ? null :
+                        new ContextEnvelope.ConversationSummaryPayload(base.from(), base.until(), base.data()))
+                .memoryContext(memory)
+                .executionContext(execution).build();
         var fitted = manager.fit(context, RunEvidenceAccess.indexHistory(state.history()));
         for (var entry : history) {
             if (entry instanceof AgentModel.ToolExchange e && !e.observation().authorizationRejected()) {

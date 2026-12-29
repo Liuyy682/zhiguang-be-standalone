@@ -42,7 +42,7 @@ class UpdatePostMetadataToolTest {
     @Test
     void rejectsNonOwnerOrDeletedPost() {
         var args = new UpdatePostMetadataTool.Arguments(101L, "新标题", null, null, null, null);
-        var ctx = new ToolInvocationContext(10L, true);
+        var ctx = ToolInvocationContext.builder(10L, true).build();
 
         when(knowPostMapper.findById(101L)).thenReturn(null);
         assertThat(tool.authorizationRejection(args, ctx)).isPresent();
@@ -75,7 +75,7 @@ class UpdatePostMetadataToolTest {
         when(knowPostMapper.findById(101L)).thenReturn(current);
 
         var args = new UpdatePostMetadataTool.Arguments(101L, "新标题", "旧摘要", List.of("Java", "Agent"), "public", true);
-        var ctx = new ToolInvocationContext(10L, true);
+        var ctx = ToolInvocationContext.builder(10L, true).build();
         var preview = tool.approvalPreview(args, ctx, mapper);
         assertThat(preview.path("postId").asText()).isEqualTo("101");
         assertThat(preview.at("/before/title").asText()).isEqualTo("旧标题");

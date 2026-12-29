@@ -68,7 +68,7 @@ class AgentApprovalIntegrationTest {
 
     private AgentRunState suspendDraftApproval(UUID runId, UUID approvalId) {
         runIds.add(runId);
-        AgentRunState queued = AgentRunState.queued("创建草稿", USER_ID, runId);
+        AgentRunState queued = AgentRunState.queuedBuilder("创建草稿", USER_ID, runId).build();
         repository.create(queued);
         var claimed = repository.claimRun(
                 new AgentRunRepository.RunCandidate(USER_ID, runId, AgentRunState.Status.QUEUED, queued.version()),

@@ -671,12 +671,17 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
             var check = permissions.check(rs.getLong("user_id"));
             if (answer != null && !check.allows(checkpoint.referencedResources())) answer = PostResourceAccessPolicy.REDACTED;
             if (task != null && task.result() != null && !check.allows(ResourceReferenceExtractor.extract(
-                    pending.call().name(), new com.tongji.agent.tool.ToolRegistry.Observation(task.result(), List.of())))) {
+                    pending.call().name(), ToolRegistry.Observation.builder(task.result()).build()))) {
                 task = new TaskView(task.taskId(), task.status(), mapper.createObjectNode().put("status","unavailable"), task.errorMessage());
             }
         }
-        return new Snapshot(UUID.fromString(rs.getString("run_id")), lower(rs.getString("status")),
-                answer, rs.getString("error_message"), task, unapplied, conversation(rs), approval);
+        return Snapshot.builder(UUID.fromString(rs.getString("run_id")), lower(rs.getString("status")))
+                .answer(answer)
+                .errorMessage(rs.getString("error_message"))
+                .task(task)
+                .unappliedGuidanceIds(unapplied)
+                .conversationId(conversation(rs))
+                .approval(approval).build();
     }
 
     @Override
@@ -1005,11 +1010,12 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                         FROM agent_task t JOIN agent_run r ON t.user_id = r.user_id AND t.run_id = r.run_id
                         WHERE t.task_id = ? AND t.deadline_at > CURRENT_TIMESTAMP(3)
                         """,
-                (rs, rowNum) -> new Task(UUID.fromString(rs.getString("task_id")), rs.getLong("user_id"),
+                (rs, rowNum) -> Task.builder(UUID.fromString(rs.getString("task_id")), rs.getLong("user_id"),
                         UUID.fromString(rs.getString("run_id")), rs.getString("tool_name"),
                         readObject(rs.getString("input_json")), rs.getString("lease_owner"),
                         rs.getLong("fence"), rs.getInt("attempts"),
-                        ReportDeadline.fromDatabase(queryStart, rs.getLong("remaining_micros")), source(rs)),
+                        ReportDeadline.fromDatabase(queryStart, rs.getLong("remaining_micros")))
+                        .triggerSource(source(rs)).build(),
                 taskId.toString()).stream().findFirst();
     }
 
@@ -1070,11 +1076,15 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         return AgentRunState.TriggerSource.valueOf(value);
     }
 
-    private final RowMapper<AgentRunState> STATE_MAPPER = (rs, rowNum) -> AgentRunState.restore(
-            UUID.fromString(rs.getString("run_id")), rs.getLong("user_id"), rs.getString("message"),
-            AgentRunState.Status.valueOf(rs.getString("status")), rs.getInt("decision_count"),
-            rs.getString("answer"), rs.getLong("version"), readCheckpoint(rs.getString("checkpoint_json")),
-            AgentRunState.Mode.valueOf(rs.getString("execution_mode")), source(rs)).conversation(conversation(rs), rs.getBoolean("new_topic"));
+    private final RowMapper<AgentRunState> STATE_MAPPER = (rs, rowNum) -> AgentRunState.restoreBuilder(
+            UUID.fromString(rs.getString("run_id")), rs.getLong("user_id"),
+            rs.getString("message"), AgentRunState.Status.valueOf(rs.getString("status")),
+            rs.getInt("decision_count"), rs.getLong("version"),
+            readCheckpoint(rs.getString("checkpoint_json")),
+            AgentRunState.Mode.valueOf(rs.getString("execution_mode")))
+            .answer(rs.getString("answer"))
+            .triggerSource(source(rs))
+            .conversation(conversation(rs), rs.getBoolean("new_topic")).build();
 
     private AgentCheckpoint readCheckpoint(String json) {
         try {

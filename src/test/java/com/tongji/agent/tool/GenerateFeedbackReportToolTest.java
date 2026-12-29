@@ -33,7 +33,7 @@ class GenerateFeedbackReportToolTest {
     private final AgentCompletionClient completionClient = mock(AgentCompletionClient.class);
     private final GenerateFeedbackReportTool tool = new GenerateFeedbackReportTool(
             posts, readPost, postImages, comments, metrics, completionClient, objectMapper);
-    private final ToolInvocationContext context = new ToolInvocationContext(USER_ID, true);
+    private final ToolInvocationContext context = ToolInvocationContext.builder(USER_ID, true).build();
 
     @BeforeEach
     void setUp() {

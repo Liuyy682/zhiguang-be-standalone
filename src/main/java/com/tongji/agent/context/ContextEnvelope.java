@@ -1,5 +1,6 @@
 package com.tongji.agent.context;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -44,6 +45,7 @@ public final class ContextEnvelope {
 
     public enum Mode { ACTION_OR_FINAL, FINAL_ONLY }
 
+    // 按槽位定义模型输入载荷。
     public sealed interface Payload {}
     public record SystemPrompt(String text) implements Payload {
         public SystemPrompt {
@@ -51,15 +53,9 @@ public final class ContextEnvelope {
         }
     }
 
-    static void requireElements(List<?> values, String field) {
-        if (values == null || values.stream().anyMatch(Objects::isNull)) {
-            throw new IllegalArgumentException(field + "及其元素不能为 null");
-        }
-    }
-
     public record ToolCatalog(List<ToolDefinition> tools, List<String> guidelines) implements Payload {
-        public ToolCatalog(List<ToolDefinition> tools) {
-            this(tools, List.of());
+        public static ToolCatalog of(List<ToolDefinition> tools) {
+            return new ToolCatalog(tools, List.of());
         }
 
         public ToolCatalog {
@@ -84,9 +80,6 @@ public final class ContextEnvelope {
 
     public record RuntimeState(int step, int remainingDecisions, int remainingToolCalls,
                                int remainingSkillLoads, AgentRunState.Status status) implements Payload {
-        public RuntimeState(int step, int remainingDecisions, int remainingToolCalls, AgentRunState.Status status) {
-            this(step, remainingDecisions, remainingToolCalls, 0, status);
-        }
 
         public RuntimeState {
             if (step < 1 || remainingDecisions < 1 || remainingToolCalls < 0
@@ -94,6 +87,34 @@ public final class ContextEnvelope {
                     || remainingToolCalls == 0 && (remainingSkillLoads != 0 || remainingDecisions != 1)
                     || remainingToolCalls >= remainingDecisions || status == null) {
                 throw new IllegalArgumentException("Agent 运行状态或决策预算无效");
+            }
+        }
+
+        public static Builder builder(int step, int remainingDecisions, int remainingToolCalls, AgentRunState.Status status) {
+            return new Builder(step, remainingDecisions, remainingToolCalls, status);
+        }
+
+        public static final class Builder {
+            private final int step;
+            private final int remainingDecisions;
+            private final int remainingToolCalls;
+            private final AgentRunState.Status status;
+            private int remainingSkillLoads = 0;
+
+            private Builder(int step, int remainingDecisions, int remainingToolCalls, AgentRunState.Status status) {
+                this.step = step;
+                this.remainingDecisions = remainingDecisions;
+                this.remainingToolCalls = remainingToolCalls;
+                this.status = status;
+            }
+
+            public Builder remainingSkillLoads(int remainingSkillLoads) {
+                this.remainingSkillLoads = remainingSkillLoads;
+                return this;
+            }
+
+            public RuntimeState build() {
+                return new RuntimeState(step, remainingDecisions, remainingToolCalls, remainingSkillLoads, status);
             }
         }
     }
@@ -106,15 +127,15 @@ public final class ContextEnvelope {
 
     public record FocusContext(String summary, boolean topicShifted) implements Payload {}
     public record ConversationSummaryPayload(long coveredFromSeq, long coveredUntilSeq,
-            com.fasterxml.jackson.databind.JsonNode summary) implements Payload {
+            JsonNode summary) implements Payload {
         public ConversationSummaryPayload { summary = summary.deepCopy(); }
-        @Override public com.fasterxml.jackson.databind.JsonNode summary() { return summary.deepCopy(); }
+        @Override public JsonNode summary() { return summary.deepCopy(); }
     }
 
     public record CurrentContext(String question, List<AgentModel.HistoryEntry> history,
                                  List<Message> priorMessages) implements Payload {
-        public CurrentContext(String question, List<AgentModel.HistoryEntry> history) {
-            this(question, history, List.of());
+        public static CurrentContext of(String question, List<AgentModel.HistoryEntry> history) {
+            return new CurrentContext(question, history, List.of());
         }
         public CurrentContext {
             if (question == null || question.isBlank()) throw new IllegalArgumentException("用户问题不能为空");
@@ -139,13 +160,24 @@ public final class ContextEnvelope {
                     requireElements(observation.images(), "观察图片");
                     yield new AgentModel.ToolExchange(
                             new AgentModel.ToolCall(call.callId(), call.name(), call.arguments().deepCopy()),
-                            new ToolRegistry.Observation(observation.data().deepCopy(), List.copyOf(observation.images()),
-                                    observation.terminalAnswer(), observation.authorizationRejected()));
+                            ToolRegistry.Observation.builder(observation.data().deepCopy())
+                                    .images(List.copyOf(observation.images()))
+                                    .terminalAnswer(observation.terminalAnswer())
+                                    .authorizationRejected(observation.authorizationRejected()).build());
                 }
             }).toList();
         }
     }
 
+    public record ExecutionContextPayload(String triggerSource, UUID ticketId, Long postId,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String progressSummary) implements Payload {}
+    public record MemoryEntry(String category, String content) {}
+    public record MemoryContextPayload(List<MemoryEntry> memories) implements Payload {
+        public MemoryContextPayload { memories = List.copyOf(memories); }
+    }
+
+    // 投影与预算统计值。
+    public record PayloadSize(String slotKey, int bytes) {}
     public record Part(Slot slot, Payload payload) {
         public Part {
             if (slot == null || payload == null) throw new IllegalArgumentException("上下文槽位和载荷不能为空");
@@ -167,66 +199,21 @@ public final class ContextEnvelope {
         }
     }
 
+    // 每次决策的不可变槽位快照。
     private final BudgetSummary budgetSummary;
-    public BudgetSummary budgetSummary() { return budgetSummary; }
-    ToolCatalog catalog() { return catalog; }
-    CurrentContext current() { return current; }
-
-    ContextEnvelope withSummary(BudgetSummary summary) {
-        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, memoryContext, executionContext, summary);
-    }
-
-    public record ExecutionContextPayload(String triggerSource, UUID ticketId, Long postId,
-            @JsonInclude(JsonInclude.Include.NON_NULL) String progressSummary) implements Payload {}
     private final ExecutionContextPayload executionContext;
-    public ExecutionContextPayload executionContext() { return executionContext; }
-    public boolean isProactive() { return executionContext != null; }
-
-    public record MemoryEntry(String category, String content) {}
-    public record MemoryContextPayload(List<MemoryEntry> memories) implements Payload {
-        public MemoryContextPayload { memories = List.copyOf(memories); }
-    }
     private final MemoryContextPayload memoryContext;
-    public MemoryContextPayload memoryContext() { return memoryContext; }
-
     private final FocusContext focus;
     private final ConversationSummaryPayload reference;
-    public FocusContext focus() { return focus; }
-    public ConversationSummaryPayload reference() { return reference; }
-    public List<Message> priorMessages() { return current.priorMessages(); }
-
     private final List<Part> parts;
     private final SystemPrompt prompt;
     private final ToolCatalog catalog;
     private final SkillCatalog skillCatalog;
-    public SkillCatalog skillCatalog() { return skillCatalog; }
     private final CurrentContext current;
     private final RuntimeState runtime;
     private final OutputContract contract;
 
-    public ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, CurrentContext current,
-                           RuntimeState runtime, OutputContract contract) {
-        this(prompt, catalog, null, current, runtime, contract);
-    }
-
-    public ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog,
-                           CurrentContext current, RuntimeState runtime, OutputContract contract) {
-        this(prompt, catalog, skillCatalog, current, runtime, contract, null, null, null);
-    }
-
-    ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
-                            RuntimeState runtime, OutputContract contract, FocusContext focus,
-                            ConversationSummaryPayload reference, BudgetSummary summary) {
-        this(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, null, summary);
-    }
-
-    ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
-                    RuntimeState runtime, OutputContract contract, FocusContext focus,
-                    ConversationSummaryPayload reference, MemoryContextPayload memory, BudgetSummary summary) {
-        this(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, memory, null, summary);
-    }
-
-    ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
+    private ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
                     RuntimeState runtime, OutputContract contract, FocusContext focus,
                     ConversationSummaryPayload reference, MemoryContextPayload memory,
                     ExecutionContextPayload executionContext, BudgetSummary summary) {
@@ -264,6 +251,97 @@ public final class ContextEnvelope {
         parts = slots.entrySet().stream().map(e -> new Part(e.getKey(), e.getValue())).toList();
     }
 
+    public static Builder builder(SystemPrompt prompt, CurrentContext current, RuntimeState runtime, OutputContract contract) {
+        return new Builder(prompt, current, runtime, contract);
+    }
+
+    public static final class Builder {
+        private final SystemPrompt prompt;
+        private CurrentContext current;
+        private final RuntimeState runtime;
+        private final OutputContract contract;
+        private ToolCatalog catalog = null;
+        private SkillCatalog skillCatalog = null;
+        private FocusContext focus = null;
+        private ConversationSummaryPayload reference = null;
+        private MemoryContextPayload memoryContext = null;
+        private ExecutionContextPayload executionContext = null;
+        private BudgetSummary budgetSummary = null;
+
+        private Builder(SystemPrompt prompt, CurrentContext current, RuntimeState runtime, OutputContract contract) {
+            this.prompt = prompt;
+            this.current = current;
+            this.runtime = runtime;
+            this.contract = contract;
+        }
+
+        public Builder catalog(ToolCatalog catalog) {
+            this.catalog = catalog;
+            return this;
+        }
+
+        public Builder skillCatalog(SkillCatalog skillCatalog) {
+            this.skillCatalog = skillCatalog;
+            return this;
+        }
+
+        public Builder current(CurrentContext current) {
+            this.current = current;
+            return this;
+        }
+
+        public Builder focus(FocusContext focus) {
+            this.focus = focus;
+            return this;
+        }
+
+        public Builder reference(ConversationSummaryPayload reference) {
+            this.reference = reference;
+            return this;
+        }
+
+        public Builder memoryContext(MemoryContextPayload memoryContext) {
+            this.memoryContext = memoryContext;
+            return this;
+        }
+
+        public Builder executionContext(ExecutionContextPayload executionContext) {
+            this.executionContext = executionContext;
+            return this;
+        }
+
+        public Builder budgetSummary(BudgetSummary budgetSummary) {
+            this.budgetSummary = budgetSummary;
+            return this;
+        }
+
+        public ContextEnvelope build() {
+            return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract,
+                    focus, reference, memoryContext, executionContext, budgetSummary);
+        }
+    }
+
+    // 裁剪只替换指定槽位，其余内容沿用上一阶段快照。
+    Builder toBuilder() {
+        return builder(prompt, current, runtime, contract)
+                .catalog(catalog).skillCatalog(skillCatalog).focus(focus).reference(reference)
+                .memoryContext(memoryContext).executionContext(executionContext).budgetSummary(budgetSummary);
+    }
+
+    ContextEnvelope withSummary(BudgetSummary summary) {
+        return toBuilder().budgetSummary(summary).build();
+    }
+
+    public BudgetSummary budgetSummary() { return budgetSummary; }
+    ToolCatalog catalog() { return catalog; }
+    CurrentContext current() { return current; }
+    public ExecutionContextPayload executionContext() { return executionContext; }
+    public boolean isProactive() { return executionContext != null; }
+    public MemoryContextPayload memoryContext() { return memoryContext; }
+    public FocusContext focus() { return focus; }
+    public ConversationSummaryPayload reference() { return reference; }
+    public List<Message> priorMessages() { return current.priorMessages(); }
+    public SkillCatalog skillCatalog() { return skillCatalog; }
     public String schemaVersion() { return "1.0"; }
     public List<Part> parts() { return parts; }
     public String systemPrompt() { return prompt.text(); }
@@ -279,8 +357,6 @@ public final class ContextEnvelope {
                 .map(AgentModel.ToolExchange.class::cast)
                 .mapToInt(exchange -> exchange.observation().images().size()).reduce(0, Math::addExact);
     }
-
-    public record PayloadSize(String slotKey, int bytes) {}
 
     /**
      * 按紧凑 UTF-8 JSON 统计模型可见逻辑载荷，不含内部执行字段（terminalAnswer、
@@ -298,6 +374,12 @@ public final class ContextEnvelope {
                 throw new IllegalStateException("Agent 上下文载荷无法序列化", exception);
             }
         }).toList();
+    }
+
+    static void requireElements(List<?> values, String field) {
+        if (values == null || values.stream().anyMatch(Objects::isNull)) {
+            throw new IllegalArgumentException(field + "及其元素不能为 null");
+        }
     }
 
     private static Map<String, Object> visibleConversation(CurrentContext conversation) {

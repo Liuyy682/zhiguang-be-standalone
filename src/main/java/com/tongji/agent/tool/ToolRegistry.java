@@ -1,5 +1,6 @@
 package com.tongji.agent.tool;
 
+import com.tongji.agent.ReferencedResource;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -72,7 +73,7 @@ public class ToolRegistry {
             throw invalidBackgroundResult();
         }
         if (result.has("commentIds") && !result.get("commentIds").isArray()) throw invalidBackgroundResult();
-        var ids = new java.util.ArrayList<String>();
+        var ids = new ArrayList<String>();
         for (var id : result.path("commentIds")) {
             if (!id.asText().matches("[1-9][0-9]{0,18}") || id.asLong() <= 0) throw invalidBackgroundResult();
             ids.add(id.asText());
@@ -94,7 +95,7 @@ public class ToolRegistry {
 
         if (tool.requiresApproval() && context.triggerSource() != AgentRunState.TriggerSource.USER_CHAT) {
             var payload = objectMapper.createObjectNode().put("tool", toolName).put("status", "unavailable");
-            return Optional.of(new ToolResult.Completed(new Observation(payload, List.of(), null, true)));
+            return Optional.of(new ToolResult.Completed(Observation.builder(payload).authorizationRejected(true).build()));
         }
         Optional<R> rejection = Objects.requireNonNull(
                 tool.authorizationRejection(arguments, context), "Agent 工具授权结果不能为空");
@@ -116,7 +117,7 @@ public class ToolRegistry {
                         .put("tool", toolName)
                         .put("status", "unavailable")
                         .put("message", "该写入操作仅支持在异步运行中经用户确认后执行");
-                return Optional.of(new ToolResult.Completed(new Observation(payload, List.of(), null, true)));
+                return Optional.of(new ToolResult.Completed(Observation.builder(payload).authorizationRejected(true).build()));
             }
             ObjectNode preview = Objects.requireNonNull(
                     tool.approvalPreview(arguments, context, objectMapper), "Agent 工具审批预览不能为空");
@@ -126,12 +127,14 @@ public class ToolRegistry {
 
         var result = completed(toolName, tool, observation, false);
         if (observation instanceof ReadHistoryTool.Page page) {
-            return Optional.of(new ToolResult.Completed(new Observation(result.observation().data(), List.of(),
-                    null, !"ok".equals(page.status()), page.refs())));
+            return Optional.of(new ToolResult.Completed(Observation.builder(result.observation().data())
+                    .authorizationRejected(!"ok".equals(page.status()))
+                    .references(page.refs()).build()));
         }
         if (observation instanceof ReadResultTool.Observation page) {
-            return Optional.of(new ToolResult.Completed(new Observation(result.observation().data(), List.of(),
-                    null, "unavailable".equals(page.status()), context.evidenceAccess().references(page.resultId()))));
+            return Optional.of(new ToolResult.Completed(Observation.builder(result.observation().data())
+                    .authorizationRejected("unavailable".equals(page.status()))
+                    .references(context.evidenceAccess().references(page.resultId())).build()));
         }
         return Optional.of(result);
     }
@@ -148,7 +151,8 @@ public class ToolRegistry {
             if (!observation.authorizationRejected() && postId.equals(data.path("postId").textValue())
                     && ("ok".equals(status) || "degraded".equals(status))) {
                 // 复用时交还模型结合新指令推理，不直接交付旧报告。
-                return Optional.of(new ToolResult.Completed(new Observation(data.deepCopy(), observation.images())));
+                return Optional.of(new ToolResult.Completed(Observation.builder(data.deepCopy())
+                        .images(observation.images()).build()));
             }
         }
         return Optional.empty();
@@ -163,8 +167,10 @@ public class ToolRegistry {
         payload.put("tool", toolName);
         List<PostImagesTool.Image> images = observation instanceof PostImagesTool.Observation postImages
                 ? postImages.images() : List.of();
-        return new ToolResult.Completed(new Observation(payload, images, tool.terminalAnswer(observation),
-                authorizationRejected));
+        return new ToolResult.Completed(Observation.builder(payload)
+                .images(images)
+                .terminalAnswer(tool.terminalAnswer(observation))
+                .authorizationRejected(authorizationRejected).build());
     }
 
     private static IllegalStateException invalidDecision() {
@@ -225,7 +231,7 @@ public class ToolRegistry {
         if (reason != null && !reason.isBlank()) {
             payload.put("reason", reason);
         }
-        return new Observation(payload, List.of(), null, false);
+        return Observation.builder(payload).build();
     }
 
     public Observation expiredApprovalObservation(String toolName) {
@@ -233,7 +239,7 @@ public class ToolRegistry {
                 .put("tool", toolName)
                 .put("status", "approval_expired")
                 .put("message", "写入确认已超时，未执行任何修改");
-        return new Observation(payload, List.of(), null, false);
+        return Observation.builder(payload).build();
     }
 
     public record ApprovalExecution(boolean executed, ObjectNode effectiveArguments,
@@ -249,16 +255,51 @@ public class ToolRegistry {
         }
     }
 
+    /** 工具执行后的模型可见数据及交付、授权信息。 */
     public record Observation(ObjectNode data, List<PostImagesTool.Image> images, String terminalAnswer,
-                              boolean authorizationRejected, List<com.tongji.agent.ReferencedResource> references) {
+                              boolean authorizationRejected, List<ReferencedResource> references) {
         public Observation {
             references = references == null ? List.of() : List.copyOf(references);
         }
-        public Observation(ObjectNode data, List<PostImagesTool.Image> images, String answer, boolean rejected) {
-            this(data, images, answer, rejected, List.of());
+
+        public static Builder builder(ObjectNode data) {
+            return new Builder(data);
         }
-        public Observation(ObjectNode data, List<PostImagesTool.Image> images) {
-            this(data, images, null, false);
+
+        public static final class Builder {
+            private final ObjectNode data;
+            private List<PostImagesTool.Image> images = List.of();
+            private String terminalAnswer = null;
+            private boolean authorizationRejected = false;
+            private List<ReferencedResource> references = List.of();
+
+            private Builder(ObjectNode data) {
+                this.data = data;
+            }
+
+            public Builder images(List<PostImagesTool.Image> images) {
+                this.images = images;
+                return this;
+            }
+
+            public Builder terminalAnswer(String terminalAnswer) {
+                this.terminalAnswer = terminalAnswer;
+                return this;
+            }
+
+            public Builder authorizationRejected(boolean authorizationRejected) {
+                this.authorizationRejected = authorizationRejected;
+                return this;
+            }
+
+            public Builder references(List<ReferencedResource> references) {
+                this.references = references;
+                return this;
+            }
+
+            public Observation build() {
+                return new Observation(data, images, terminalAnswer, authorizationRejected, references);
+            }
         }
     }
 }

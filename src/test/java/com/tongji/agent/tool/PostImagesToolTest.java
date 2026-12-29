@@ -52,11 +52,11 @@ class PostImagesToolTest {
         when(knowPostMapper.findById(44L)).thenReturn(null);
 
         PostImagesTool.Observation privatePost = tool.execute(new PostImagesTool.Arguments(42L, null),
-                new ToolInvocationContext(7L, true));
+                ToolInvocationContext.builder(7L, true).build());
         PostImagesTool.Observation draft = tool.execute(new PostImagesTool.Arguments(43L, null),
-                new ToolInvocationContext(7L, true));
+                ToolInvocationContext.builder(7L, true).build());
         PostImagesTool.Observation missing = tool.execute(new PostImagesTool.Arguments(44L, null),
-                new ToolInvocationContext(7L, true));
+                ToolInvocationContext.builder(7L, true).build());
 
         assertThat(privatePost.status()).isEqualTo("unavailable");
         assertThat(draft.status()).isEqualTo("unavailable");
@@ -75,7 +75,7 @@ class PostImagesToolTest {
         when(knowPostMapper.findById(9L)).thenReturn(post("published", "public", json));
 
         PostImagesTool.Observation observation = tool.execute(new PostImagesTool.Arguments(9L, null),
-                new ToolInvocationContext(7L, true));
+                ToolInvocationContext.builder(7L, true).build());
 
         assertThat(observation.status()).isEqualTo("partial");
         assertThat(observation.totalImages()).isEqualTo(3);
@@ -94,13 +94,13 @@ class PostImagesToolTest {
                 objectMapper.writeValueAsString(List.of(first, second))));
 
         var selected = tool.execute(new PostImagesTool.Arguments(9L, List.of(2, 1)),
-                new ToolInvocationContext(7L, true));
+                ToolInvocationContext.builder(7L, true).build());
         assertThat(selected.images()).containsExactly(new PostImagesTool.Image(1, first),
                 new PostImagesTool.Image(2, second));
         assertThat(selected.status()).isEqualTo("ok");
 
         var missing = tool.execute(new PostImagesTool.Arguments(9L, List.of(3, 2)),
-                new ToolInvocationContext(7L, true));
+                ToolInvocationContext.builder(7L, true).build());
         assertThat(missing.images()).containsExactly(new PostImagesTool.Image(2, second));
         assertThat(missing.unavailableIndexes()).containsExactly(3);
         assertThat(missing.status()).isEqualTo("partial");
@@ -124,7 +124,7 @@ class PostImagesToolTest {
                 objectMapper.writeValueAsString(List.of(urls))));
 
         var observation = tool.execute(new PostImagesTool.Arguments(9L, null),
-                new ToolInvocationContext(7L, true));
+                ToolInvocationContext.builder(7L, true).build());
 
         assertThat(observation.status()).isEqualTo("unavailable");
         assertThat(observation.availableIndexes()).isEmpty();
@@ -137,9 +137,9 @@ class PostImagesToolTest {
         when(knowPostMapper.findById(2L)).thenReturn(post("published", "public", "not-json"));
         when(knowPostMapper.findById(3L)).thenReturn(post("published", "public", null));
 
-        var empty = tool.execute(new PostImagesTool.Arguments(1L, null), new ToolInvocationContext(7L, true));
-        var malformed = tool.execute(new PostImagesTool.Arguments(2L, null), new ToolInvocationContext(7L, true));
-        var nullable = tool.execute(new PostImagesTool.Arguments(3L, null), new ToolInvocationContext(7L, true));
+        var empty = tool.execute(new PostImagesTool.Arguments(1L, null), ToolInvocationContext.builder(7L, true).build());
+        var malformed = tool.execute(new PostImagesTool.Arguments(2L, null), ToolInvocationContext.builder(7L, true).build());
+        var nullable = tool.execute(new PostImagesTool.Arguments(3L, null), ToolInvocationContext.builder(7L, true).build());
 
         assertThat(empty.status()).isEqualTo("no_images");
         assertThat(malformed.status()).isEqualTo("invalid_images");

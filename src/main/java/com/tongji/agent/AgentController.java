@@ -50,10 +50,12 @@ public class AgentController {
         UUID conversation = request.id();
         if (request.runId() == null) {
             if (conversation != null) {
-                var result = agentLoop.run(request.message(), userId, null, conversation, request.shift());
+                var result = agentLoop.runSync(AgentLoop.SyncRunRequest.builder(request.message(), userId)
+                        .conversationId(conversation)
+                        .newTopic(request.shift()).build());
                 return ResponseEntity.ok(new ChatResponse(result.status(), result.answer(), conversation));
             }
-            return ResponseEntity.ok(agentLoop.run(request.message(), userId));
+            return ResponseEntity.ok(agentLoop.runSync(AgentLoop.SyncRunRequest.builder(request.message(), userId).build()));
         }
 
         UUID runId = UUID.fromString(request.runId());
@@ -64,8 +66,9 @@ public class AgentController {
 
         AgentRunRegistry.Run run = activeRun.get();
         try {
-            AgentLoop.Result result = conversation == null ? agentLoop.run(request.message(), userId, run)
-                    : agentLoop.run(request.message(), userId, run, conversation, request.shift());
+            var sync = AgentLoop.SyncRunRequest.builder(request.message(), userId).activeRun(run);
+            if (conversation != null) sync.conversationId(conversation).newTopic(request.shift());
+            AgentLoop.Result result = agentLoop.runSync(sync.build());
             return ResponseEntity.ok(new TrackedChatResponse(result.status(), result.answer(), runId, run.finish(), conversation));
         } finally {
             run.finish();

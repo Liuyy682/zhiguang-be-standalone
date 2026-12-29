@@ -14,32 +14,6 @@ public record AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> histor
                               FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot,
                               @JsonInclude(JsonInclude.Include.NON_NULL) PendingApproval pendingApproval,
                               @JsonInclude(JsonInclude.Include.NON_NULL) ProactiveContext proactiveContext) {
-    public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history,
-                              PendingToolCall pendingToolCall, List<String> activatedSkills,
-                              Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,
-                              ConversationAnchor conversationAnchor, List<ReferencedResource> referencedResources,
-                              FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot,
-                              @JsonInclude(JsonInclude.Include.NON_NULL) PendingApproval pendingApproval) {
-        this(traceId, history, pendingToolCall, activatedSkills, businessToolCallCount, skillLoadCount,
-                allowedTools, conversationAnchor, referencedResources, feedbackReportMeta, memorySnapshot, pendingApproval, null);
-    }
-    public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history,
-                           PendingToolCall pendingToolCall, List<String> activatedSkills,
-                           Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,
-                           ConversationAnchor conversationAnchor, List<ReferencedResource> referencedResources,
-                           FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot) {
-        this(traceId, history, pendingToolCall, activatedSkills, businessToolCallCount, skillLoadCount,
-                allowedTools, conversationAnchor, referencedResources, feedbackReportMeta, memorySnapshot, null);
-    }
-
-    public AgentCheckpoint(UUID id, List<AgentModel.HistoryEntry> history, PendingToolCall pending,
-                           List<String> skills, Integer calls, Integer loads, List<String> allowed) {
-        this(id, history, pending, skills, calls, loads, allowed, null, List.of(), null, null, null);
-    }
-
-    public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history, PendingToolCall pendingToolCall) {
-        this(traceId, history, pendingToolCall, List.of(), null, null, null);
-    }
 
     public AgentCheckpoint {
         if (traceId == null || history == null || history.stream().anyMatch(entry -> entry == null)) {
@@ -61,6 +35,92 @@ public record AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> histor
                 throw new IllegalArgumentException("允许的工具名称无效");
             }
             allowedTools = allowedTools.stream().distinct().toList();
+        }
+    }
+
+    public static Builder builder(UUID traceId, List<AgentModel.HistoryEntry> history) {
+        return new Builder(traceId, history);
+    }
+
+    public static final class Builder {
+        private final UUID traceId;
+        private final List<AgentModel.HistoryEntry> history;
+        private PendingToolCall pendingToolCall = null;
+        private List<String> activatedSkills = List.of();
+        private Integer businessToolCallCount = null;
+        private Integer skillLoadCount = null;
+        private List<String> allowedTools = null;
+        private ConversationAnchor conversationAnchor = null;
+        private List<ReferencedResource> referencedResources = List.of();
+        private FeedbackReportMeta feedbackReportMeta = null;
+        private MemorySnapshot memorySnapshot = null;
+        private PendingApproval pendingApproval = null;
+        private ProactiveContext proactiveContext = null;
+
+        private Builder(UUID traceId, List<AgentModel.HistoryEntry> history) {
+            this.traceId = traceId;
+            this.history = history;
+        }
+
+        public Builder pendingToolCall(PendingToolCall pendingToolCall) {
+            this.pendingToolCall = pendingToolCall;
+            return this;
+        }
+
+        public Builder activatedSkills(List<String> activatedSkills) {
+            this.activatedSkills = activatedSkills;
+            return this;
+        }
+
+        public Builder businessToolCallCount(Integer businessToolCallCount) {
+            this.businessToolCallCount = businessToolCallCount;
+            return this;
+        }
+
+        public Builder skillLoadCount(Integer skillLoadCount) {
+            this.skillLoadCount = skillLoadCount;
+            return this;
+        }
+
+        public Builder allowedTools(List<String> allowedTools) {
+            this.allowedTools = allowedTools;
+            return this;
+        }
+
+        public Builder conversationAnchor(ConversationAnchor conversationAnchor) {
+            this.conversationAnchor = conversationAnchor;
+            return this;
+        }
+
+        public Builder referencedResources(List<ReferencedResource> referencedResources) {
+            this.referencedResources = referencedResources;
+            return this;
+        }
+
+        public Builder feedbackReportMeta(FeedbackReportMeta feedbackReportMeta) {
+            this.feedbackReportMeta = feedbackReportMeta;
+            return this;
+        }
+
+        public Builder memorySnapshot(MemorySnapshot memorySnapshot) {
+            this.memorySnapshot = memorySnapshot;
+            return this;
+        }
+
+        public Builder pendingApproval(PendingApproval pendingApproval) {
+            this.pendingApproval = pendingApproval;
+            return this;
+        }
+
+        public Builder proactiveContext(ProactiveContext proactiveContext) {
+            this.proactiveContext = proactiveContext;
+            return this;
+        }
+
+        public AgentCheckpoint build() {
+            return new AgentCheckpoint(traceId, history, pendingToolCall, activatedSkills,
+                    businessToolCallCount, skillLoadCount, allowedTools, conversationAnchor,
+                    referencedResources, feedbackReportMeta, memorySnapshot, pendingApproval, proactiveContext);
         }
     }
 

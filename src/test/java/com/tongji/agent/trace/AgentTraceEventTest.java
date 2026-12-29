@@ -21,10 +21,9 @@ class AgentTraceEventTest {
 
     @Test
     void contextBuiltReportsOrderedCompactPayloadByteSizesAndImageCount() throws Exception {
-        var observation = new ToolRegistry.Observation(
-                new ObjectMapper().createObjectNode().put("text", "观察"),
-                List.of(new PostImagesTool.Image(2, "https://example.test/a.png"),
-                        new PostImagesTool.Image(1, "https://example.test/b.png")));
+        var observation = ToolRegistry.Observation.builder(new ObjectMapper().createObjectNode().put("text", "观察"))
+                .images(List.of(new PostImagesTool.Image(2, "https://example.test/a.png"),
+                        new PostImagesTool.Image(1, "https://example.test/b.png"))).build();
         var history = List.<AgentModel.HistoryEntry>of(new AgentModel.UserGuidance("补充"), new AgentModel.ToolExchange(
                 new AgentModel.ToolCall("read_post", new ObjectMapper().createObjectNode()), observation));
         var envelope = envelope(history);
@@ -69,7 +68,10 @@ class AgentTraceEventTest {
     private int size(String body, String id, List<PostImagesTool.Image> images, String answer, boolean rejected) {
         var mapper = new ObjectMapper();
         var call = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", id));
-        var observation = new ToolRegistry.Observation(mapper.createObjectNode().put("body", body), images, answer, rejected);
+        var observation = ToolRegistry.Observation.builder(mapper.createObjectNode().put("body", body))
+                .images(images)
+                .terminalAnswer(answer)
+                .authorizationRejected(rejected).build();
         var context = envelope(List.of(new AgentModel.ToolExchange(call, observation)));
         var event = AgentTraceEvent.contextBuilt(UUID.randomUUID(), UUID.randomUUID(), 2, context);
         assertEquals(images.size(), event.imageCount());
@@ -77,7 +79,8 @@ class AgentTraceEventTest {
     }
 
     private ContextEnvelope envelope(List<AgentModel.HistoryEntry> history) {
-        return new ContextEnvelope(new SystemPrompt("系统"), null, new CurrentContext("问题", history),
-                new RuntimeState(2, 3, 2, AgentRunState.Status.RUNNING), new OutputContract(Mode.FINAL_ONLY));
+        return ContextEnvelope.builder(new SystemPrompt("系统"), CurrentContext.of("问题", history),
+                RuntimeState.builder(2, 3, 2, AgentRunState.Status.RUNNING).build(),
+                new OutputContract(Mode.FINAL_ONLY)).build();
     }
 }

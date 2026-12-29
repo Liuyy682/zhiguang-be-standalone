@@ -130,7 +130,7 @@ class AgentChatTest {
         beans.stream().filter(t -> !t.definition().name().equals("identity_echo")).forEach(production::add);
         production.add(new com.tongji.agent.tool.ReadHistoryTool(objectMapper));
         var registry = new ToolRegistry(production,objectMapper);
-        var state = new AgentRunState("追问", USER_ID, null);
+        var state = AgentRunState.syncBuilder("追问", USER_ID).build();
         for (var skills : List.of(SkillRegistry.empty(),new SkillRegistry())) {
             var budget = AgentRunState.ExecutionBudget.remaining(state,skills.enabled());
             state.conversation(null,false).anchor(null);
@@ -150,7 +150,7 @@ class AgentChatTest {
                 objectMapper);
         var projector = new ContextProjector(objectMapper);
         var manager = new ContextBudgetManager(ContextBudgetProperties.defaults(), projector);
-        var state = new AgentRunState("比较我的两篇露营帖的收藏数", USER_ID, null);
+        var state = AgentRunState.syncBuilder("比较我的两篇露营帖的收藏数", USER_ID).build();
         var full = new AgentContextBuilder(tools, manager).build(state);
         var dynamic = new AgentContextBuilder(tools, manager, new SkillRegistry()).build(state);
         assertThat(full.toolDefinitions()).hasSize(10);
@@ -181,7 +181,7 @@ class AgentChatTest {
         var projector = new ContextProjector(objectMapper);
         var builder = new AgentContextBuilder(tools);
         var model = new AgentModel(new AgentCompletionClient(visionTransport.client(), reportClient), objectMapper, projector);
-        var state = new AgentRunState("图文", USER_ID, null);
+        var state = AgentRunState.syncBuilder("图文", USER_ID).build();
         var captured = new java.util.ArrayList<JsonNode>();
         for (int i = 0; i < 2; i++) {
             visionTransport.server().expect(requestTo(DEEPSEEK_COMPLETIONS)).andExpect(request -> {
@@ -228,7 +228,8 @@ class AgentChatTest {
             }
             if (i == 0) state.addHistoryEntry(new AgentModel.ToolExchange(
                     new AgentModel.ToolCall("img", "get_post_images", objectMapper.createObjectNode()),
-                    new ToolRegistry.Observation(objectMapper.createObjectNode(), List.of(new PostImagesTool.Image(2, "https://test/2")))));
+                    ToolRegistry.Observation.builder(objectMapper.createObjectNode())
+                            .images(List.of(new PostImagesTool.Image(2, "https://test/2"))).build()));
         }
         assertThat(captured.getFirst().get("tools").toString()).isEqualTo(captured.getLast().get("tools").toString());
         visionTransport.server().verify();
@@ -293,13 +294,13 @@ class AgentChatTest {
                 .andExpect(jsonPath("$.runId").value(RUN_ID.toString()));
         org.mockito.Mockito.doThrow(new org.springframework.dao.DuplicateKeyException("duplicate"))
                 .when(runs).create(any());
-        var state = AgentRunState.queued("生成反馈", USER_ID, RUN_ID);
+        var state = AgentRunState.queuedBuilder("生成反馈", USER_ID, RUN_ID).build();
         when(runs.load(USER_ID, RUN_ID)).thenReturn(Optional.of(state));
         mvc.perform(post(path).with(owner).contentType(APPLICATION_JSON).content(body))
                 .andExpect(status().isAccepted()).andExpect(jsonPath("$.runId").value(RUN_ID.toString()));
         mvc.perform(post(path).with(owner).contentType(APPLICATION_JSON).content(body.replace("生成反馈", "其他")))
                 .andExpect(status().isConflict());
-        when(runs.load(USER_ID, RUN_ID)).thenReturn(Optional.of(new AgentRunState("生成反馈", USER_ID, null)));
+        when(runs.load(USER_ID, RUN_ID)).thenReturn(Optional.of(AgentRunState.syncBuilder("生成反馈", USER_ID).build()));
         mvc.perform(post(path).with(owner).contentType(APPLICATION_JSON).content(body))
                 .andExpect(status().isConflict());
         verifyNoInteractions(model);
@@ -313,8 +314,9 @@ class AgentChatTest {
         guidance(RUN_ID, id, "补充").andExpect(status().isAccepted());
         var task = new AgentRunRepository.TaskView(UUID.randomUUID(), "succeeded",
                 objectMapper.createObjectNode().put("report", "报告"), null);
-        when(runs.getSnapshot(USER_ID, RUN_ID)).thenReturn(Optional.of(new AgentRunRepository.Snapshot(
-                RUN_ID, "waiting_task", null, null, task, List.of(id))));
+        when(runs.getSnapshot(USER_ID, RUN_ID)).thenReturn(Optional.of(AgentRunRepository.Snapshot.builder(RUN_ID, "waiting_task")
+                .task(task)
+                .unappliedGuidanceIds(List.of(id)).build()));
         mvc.perform(get(path)).andExpect(status().isUnauthorized());
         mvc.perform(get(path).with(jwt().jwt(token -> token.claim("uid", 123L)))).andExpect(status().isNotFound());
         mvc.perform(get(path).with(jwt().jwt(token -> token.claim("uid", USER_ID))))
@@ -328,10 +330,8 @@ class AgentChatTest {
     void runQueryReturnsBackfillAndTerminalStatesForOriginalId() throws Exception {
         String path = "/api/v1/agent/runs/" + RUN_ID;
         when(runs.getSnapshot(USER_ID, RUN_ID))
-                .thenReturn(Optional.of(new AgentRunRepository.Snapshot(
-                        RUN_ID, "resume_pending", null, null, null, List.of())))
-                .thenReturn(Optional.of(new AgentRunRepository.Snapshot(
-                        RUN_ID, "completed", "报告已生成", null, null, List.of())));
+                .thenReturn(Optional.of(AgentRunRepository.Snapshot.builder(RUN_ID, "resume_pending").build()))
+                .thenReturn(Optional.of(AgentRunRepository.Snapshot.builder(RUN_ID, "completed").answer("报告已生成").build()));
         mvc.perform(get(path).with(jwt().jwt(token -> token.claim("uid", USER_ID))))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("resume_pending"))
                 .andExpect(jsonPath("$.answer").value(nullValue()));
@@ -664,7 +664,7 @@ class AgentChatTest {
                         .value(containsString("沿河向北")))
                 .andRespond(completion(answer("沿河向北")));
 
-        assertThat(loop.run("帖子 123 的路线怎么走？", USER_ID))
+        assertThat(loop.runSync(AgentLoop.SyncRunRequest.builder("帖子 123 的路线怎么走？", USER_ID).build()))
                 .isEqualTo(new AgentLoop.Result("completed", "沿河向北"));
         server.verify();
     }

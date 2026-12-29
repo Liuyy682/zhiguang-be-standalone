@@ -17,6 +17,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import javax.sql.DataSource;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 import static com.tongji.agent.trace.AgentTraceEvent.Type.*;
 import static org.assertj.core.api.Assertions.*;
@@ -28,7 +29,7 @@ class AgentBudgetFailureTest {
     private final AgentModel model = mock(AgentModel.class);
     private final ToolRegistry tools = new ToolRegistry(List.of(new ReadResultTool()), mapper);
     private final AgentRunRepository repository = mock(AgentRunRepository.class);
-    private final AgentRunState state = new AgentRunState("敏感问题", 9, null);
+    private final AgentRunState state = AgentRunState.syncBuilder("敏感问题", 9).build();
 
     static AgentContextBuilder tinyBuilder(ToolRegistry registry) {
         return new AgentContextBuilder(registry, new ContextBudgetManager(
@@ -81,8 +82,8 @@ class AgentBudgetFailureTest {
         try {
             var tracer = new LoggingAgentTracer();
             state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post",
-                    mapper.createObjectNode().put("cursor", "privateCursor")), new ToolRegistry.Observation(
-                    mapper.createObjectNode().put("content", "敏感内容"), List.of(new PostImagesTool.Image(1, "https://secret")))));
+                    mapper.createObjectNode().put("cursor", "privateCursor")), ToolRegistry.Observation.builder(mapper.createObjectNode().put("content", "敏感内容"))
+                            .images(List.of(new PostImagesTool.Image(1, "https://secret"))).build()));
             var envelope = new AgentContextBuilder(tools).build(state);
             var built = AgentTraceEvent.contextBuilt(state.traceId(), state.runId(), 1, envelope);
             assertThat(built.budgetSummary()).isSameAs(envelope.budgetSummary());
@@ -112,7 +113,7 @@ class AgentBudgetFailureTest {
                 .thenReturn(0, 1);
         assertThatIllegalArgumentException().isThrownBy(() -> runs.failSyncRun(state, " "));
         assertThatIllegalArgumentException().isThrownBy(() ->
-                runs.failSyncRun(AgentRunState.queued("问题", 9, state.runId()), "超限"));
+                runs.failSyncRun(AgentRunState.queuedBuilder("问题", 9, state.runId()).build(), "超限"));
         assertThrows(OptimisticLockingFailureException.class, () -> runs.failSyncRun(state, "超限"));
         assertThat(state.status()).isEqualTo(AgentRunState.Status.RUNNING);
         assertThat(state.version()).isZero();
@@ -120,5 +121,22 @@ class AgentBudgetFailureTest {
         assertThat(state.status()).isEqualTo(AgentRunState.Status.FAILED);
         assertThat(state.version()).isOne();
         assertThatIllegalStateException().isThrownBy(state::fail);
+    }
+
+    @Test
+    void syncConversationBudgetFailureIsNotCleanedUpTwiceAfterAbort() {
+        var loop = new AgentLoop(model, tools, event -> {}, repository, tinyBuilder(tools));
+        doAnswer(invocation -> {
+            invocation.<AgentRunState>getArgument(0).abortSync();
+            return null;
+        }).when(repository).failSyncRun(any(), eq("上下文超出限制"));
+        var request = AgentLoop.SyncRunRequest.builder("问题", 9).conversationId(UUID.randomUUID()).build();
+
+        assertThrows(ContextBudgetExceededException.class, () -> loop.runSync(request));
+
+        verify(repository).create(any());
+        verify(repository).failSyncRun(any(), eq("上下文超出限制"));
+        verifyNoMoreInteractions(repository);
+        verifyNoInteractions(model);
     }
 }

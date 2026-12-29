@@ -94,7 +94,7 @@ class AgentMemoryIntegrationTest {
     }
 
     AgentRunState start(String question) {
-        var state = new AgentRunState(question,user,null).conversation(id,false);
+        var state = AgentRunState.syncBuilder(question, user).conversation(id,false).build();
         repo.create(state);
         return state;
     }
@@ -164,7 +164,7 @@ class AgentMemoryIntegrationTest {
         memories.create(user,MemoryCategory.LONG_TERM_GOAL,"上海定居");
         assertThat(memories.recallInitial(user,"摄影").items()).hasSize(2);
         assertThat(memories.recallInitial(user+1,"上海").items()).isEmpty();
-        var state = AgentRunState.queued("上海",user,UUID.randomUUID());
+        var state = AgentRunState.queuedBuilder("上海", user, UUID.randomUUID()).build();
         repo.create(state);
         assertThat(state.memorySnapshot().items()).hasSize(5);
         memories.create(user,MemoryCategory.USER_PREFERENCE,"新增偏好");
@@ -195,7 +195,7 @@ class AgentMemoryIntegrationTest {
     }
 
     private AgentRunState single() {
-        var state = new AgentRunState("简明回答",user,null);
+        var state = AgentRunState.syncBuilder("简明回答", user).build();
         repo.create(state);
         return state;
     }
@@ -211,7 +211,7 @@ class AgentMemoryIntegrationTest {
         repo.failSyncRun(single(),"失败");
         assertThat(jobField("COUNT(*)")).isEqualTo("0");
         var preference = memories.create(user,MemoryCategory.USER_PREFERENCE,"旧版本");
-        var queued = AgentRunState.queued("反馈",user,UUID.randomUUID()).conversation(id,false);
+        var queued = AgentRunState.queuedBuilder("反馈", user, UUID.randomUUID()).conversation(id,false).build();
         repo.create(queued);
         var worker = claim(queued.runId());
         var call = new AgentModel.ToolCall("generate_feedback_report",mapper.createObjectNode().put("postId","123"));
@@ -246,7 +246,7 @@ class AgentMemoryIntegrationTest {
         var item = memories.list(user,null,null).memories().getFirst();
         assertThat(item.sourceConversationId()).isEqualTo(id.toString());
         id = create();
-        var queued = AgentRunState.queued("新话题",user,UUID.randomUUID()).conversation(id,false);
+        var queued = AgentRunState.queuedBuilder("新话题", user, UUID.randomUUID()).conversation(id,false).build();
         repo.create(queued);
         var next = claim(queued.runId());
         assertThat(builder.build(next).memoryContext()).isNotNull();
@@ -405,7 +405,7 @@ class AgentMemoryIntegrationTest {
     }
 
     @Test void appliedGuidanceOnly() {
-        var state = AgentRunState.queued("常规请求",user,UUID.randomUUID());
+        var state = AgentRunState.queuedBuilder("常规请求", user, UUID.randomUUID()).build();
         repo.create(state);
         var worker = claim(state.runId());
         var guidance = UUID.randomUUID();
@@ -422,11 +422,11 @@ class AgentMemoryIntegrationTest {
     }
 
     @Test void synchronousGuidanceFromCheckpoint() {
-        var run = new AgentRunState("问题",user,null);
+        var run = AgentRunState.syncBuilder("问题", user).build();
         repo.create(run);
         run.addHistoryEntry(new AgentModel.UserGuidance("请简明回答"));
         run.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("custom",mapper.createObjectNode()),
-                new ToolRegistry.Observation(mapper.createObjectNode().put("message","工具秘密"),List.of())));
+                ToolRegistry.Observation.builder(mapper.createObjectNode().put("message","工具秘密")).build()));
         finish(run,"答案");
         when(transport.completeWithin(anyList(),any())).thenReturn(RESULT);
         jobs.process(jobs.claim());
@@ -480,7 +480,7 @@ class AgentMemoryIntegrationTest {
     void proactiveLifecycle(boolean direct) {
         var ticket = new ProactiveContext(UUID.randomUUID(),123L,"已分析");
         var run = UUID.randomUUID();
-        var queued = AgentRunState.queuedProactive("任务",user,run,ticket,null);
+        var queued = AgentRunState.queuedBuilder("任务", user, run).proactiveContext(ticket).build();
         repo.create(queued);
         verify(memories).recallInitial(user,"任务",true);
         assertThat(repo.getSnapshot(user,run)).isEmpty();

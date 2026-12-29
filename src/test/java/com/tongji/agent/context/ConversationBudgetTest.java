@@ -14,7 +14,7 @@ class ConversationBudgetTest {
 
     private AgentModel.ToolExchange tool(String value) {
         return new AgentModel.ToolExchange(new AgentModel.ToolCall("search_posts",mapper.createObjectNode()),
-                new ToolRegistry.Observation(mapper.createObjectNode().put("text",value),List.of()));
+                ToolRegistry.Observation.builder(mapper.createObjectNode().put("text",value)).build());
     }
 
     private ContextEnvelope input(int summarySize) {
@@ -26,10 +26,12 @@ class ConversationBudgetTest {
         }
         var current = new CurrentContext("当前",List.of(tool("t".repeat(9000)),
                 new AgentModel.UserGuidance("补充"),tool("最新证据")),messages);
-        return new ContextEnvelope(new SystemPrompt("策略"),null,null,current,
-                new RuntimeState(3,1,0,AgentRunState.Status.RUNNING), new OutputContract(Mode.FINAL_ONLY),
-                new FocusContext("焦点",false),new ConversationSummaryPayload(1,2,
-                mapper.createObjectNode().put("summary","s".repeat(summarySize))),null);
+        return ContextEnvelope.builder(new SystemPrompt("策略"), current,
+                RuntimeState.builder(3, 1, 0, AgentRunState.Status.RUNNING).build(),
+                new OutputContract(Mode.FINAL_ONLY))
+                .focus(new FocusContext("焦点",false))
+                .reference(new ConversationSummaryPayload(1,2,
+                mapper.createObjectNode().put("summary","s".repeat(summarySize)))).build();
     }
 
     ContextEnvelope fit(ContextEnvelope initial,int history) {
@@ -53,5 +55,33 @@ class ConversationBudgetTest {
         assertThat(noSummary.priorMessages()).isEmpty();
         assertThat(projector.project(noSummary).input().toString()).contains("焦点","当前","补充","最新证据","runtime_context");
         assertThatThrownBy(() -> fit(initial,10)).isInstanceOf(ContextBudgetExceededException.class);
+    }
+
+    @Test
+    void refitKeepsEarlierPruningAndReplacesStaleSummary() {
+        var previous = fit(input(50), 6000);
+        var original = input(50);
+        var memory = new MemoryContextPayload(List.of(new MemoryEntry("偏好", "m".repeat(20000))));
+        var initial = original.toBuilder().memoryContext(memory).budgetSummary(previous.budgetSummary()).build();
+        assertThat(initial.toBuilder().build().parts()).isEqualTo(initial.parts());
+        var changed = initial.toBuilder().current(CurrentContext.of("新问题", List.of()))
+                .focus(null).reference(null).memoryContext(null).budgetSummary(null).build();
+        assertThat(changed.question()).isEqualTo("新问题");
+        assertThat(changed.focus()).isNull();
+        assertThat(changed.reference()).isNull();
+        assertThat(changed.memoryContext()).isNull();
+        assertThat(changed.budgetSummary()).isNull();
+
+        var result = fit(initial, 6000);
+        assertThat(result.budgetSummary()).isNotSameAs(previous.budgetSummary());
+        assertThat(result.budgetSummary().pruningReasons()).containsSubsequence(
+                "COMPACT_LARGE_TOOL_RESULTS", "TRIM_CONVERSATION_HISTORY", "TRIM_MEMORY_CONTEXT");
+        assertThat(result.priorMessages()).isEmpty();
+        assertThat(result.reference()).isNull();
+        assertThat(result.memoryContext()).isNull();
+        assertThat(result.focus()).isEqualTo(original.focus());
+        assertThat(result.history().toString()).contains("补充", "最新证据").doesNotContain("t".repeat(9000));
+        assertThat(initial.memoryContext()).isSameAs(memory);
+        assertThat(initial.budgetSummary()).isSameAs(previous.budgetSummary());
     }
 }

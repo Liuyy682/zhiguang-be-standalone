@@ -56,7 +56,7 @@ class CreatePostDraftToolTest {
     @Test
     void buildsPreviewAndExecutesDraftCreation() {
         var args = new CreatePostDraftTool.Arguments("新标题", "简要说明", List.of("咖啡", "生活"), "private");
-        var ctx = new ToolInvocationContext(42L, true);
+        var ctx = ToolInvocationContext.builder(42L, true).build();
         assertThat(tool.authorizationRejection(args, ctx)).isEmpty();
 
         var preview = tool.approvalPreview(args, ctx, mapper);

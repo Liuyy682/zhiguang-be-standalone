@@ -16,17 +16,22 @@ import static org.assertj.core.api.Assertions.*;
 class ReadResultToolTest {
     private final ObjectMapper mapper = new ObjectMapper();
     private final ReadResultTool tool = new ReadResultTool();
-    private final AgentRunState state = new AgentRunState("问题", 7, null);
+    private final AgentRunState state = AgentRunState.syncBuilder("问题", 7).build();
     private final ObjectNode args = mapper.createObjectNode().put("resultId", "result_01");
 
     private AgentModel.ToolExchange exchange(String name, ObjectNode data, boolean rejected) {
         return new AgentModel.ToolExchange(new AgentModel.ToolCall(name, mapper.createObjectNode()),
-                new ToolRegistry.Observation(data, List.of(new PostImagesTool.Image(5, "https://private")), null, rejected));
+                ToolRegistry.Observation.builder(data)
+                        .images(List.of(new PostImagesTool.Image(5, "https://private")))
+                        .authorizationRejected(rejected).build());
     }
 
     static ToolInvocationContext context(AgentRunState state) {
-        return new ToolInvocationContext(state.userId(), true, state.mode(), ReportDeadline.unlimited(),
-                state.runId(), RunEvidenceAccess.forRun(state));
+        return ToolInvocationContext.builder(state.userId(), true)
+                .mode(state.mode())
+                .deadline(ReportDeadline.unlimited())
+                .runId(state.runId())
+                .evidenceAccess(RunEvidenceAccess.forRun(state)).build();
     }
 
     @Test
@@ -74,10 +79,21 @@ class ReadResultToolTest {
         assertThat(RunEvidenceAccess.indexHistory(java.util.Collections.nCopies(100, source)).get(99))
                 .isEqualTo("result_100");
         var registry = new ToolRegistry(List.of(tool), mapper);
-        for (var ctx : List.of(new ToolInvocationContext(7, true),
-                new ToolInvocationContext(7, true, state.mode(), ReportDeadline.unlimited(), null, access),
-                new ToolInvocationContext(8, true, state.mode(), ReportDeadline.unlimited(), state.runId(), access),
-                new ToolInvocationContext(7, true, state.mode(), ReportDeadline.unlimited(), UUID.randomUUID(), access),
+        for (var ctx : List.of(ToolInvocationContext.builder(7, true).build(),
+                ToolInvocationContext.builder(7, true)
+                        .mode(state.mode())
+                        .deadline(ReportDeadline.unlimited())
+                        .evidenceAccess(access).build(),
+                ToolInvocationContext.builder(8, true)
+                        .mode(state.mode())
+                        .deadline(ReportDeadline.unlimited())
+                        .runId(state.runId())
+                        .evidenceAccess(access).build(),
+                ToolInvocationContext.builder(7, true)
+                        .mode(state.mode())
+                        .deadline(ReportDeadline.unlimited())
+                        .runId(UUID.randomUUID())
+                        .evidenceAccess(access).build(),
                 context(state))) {
             args.put("resultId", ctx.runId() == state.runId() && ctx.userId() == 7 ? "result_03" : "result_01");
             var result = (ToolResult.Completed) registry.invoke("read_result", args, ctx).orElseThrow();

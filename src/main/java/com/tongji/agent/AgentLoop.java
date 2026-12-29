@@ -4,7 +4,6 @@ import com.tongji.agent.context.ContextBudgetExceededException;
 import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.tool.ToolInvocationContext;
-import com.tongji.agent.tool.RunEvidenceAccess;
 import com.tongji.agent.tool.ReadSkillTool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,11 +16,11 @@ import com.tongji.agent.trace.AgentTracer;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
-import java.time.Instant;
-import java.util.List;
+import java.util.UUID;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
+/** 驱动模型决策、工具执行和每步状态持久化。 */
 @Service
 public class AgentLoop {
     private static final Logger log = LoggerFactory.getLogger(AgentLoop.class);
@@ -30,7 +29,6 @@ public class AgentLoop {
     private final AgentModel model;
     private final ToolRegistry toolRegistry;
     private final AgentTracer tracer;
-
     private final AgentRunRepository repository;
 
     public AgentLoop(AgentModel model, ToolRegistry toolRegistry, AgentTracer tracer,
@@ -42,16 +40,58 @@ public class AgentLoop {
         this.tracer = tracer;
     }
 
-    public Result run(String message, long userId) {
-        return run(message, userId, null);
+    public record SyncRunRequest(String message, long userId, AgentRunRegistry.Run activeRun,
+                                 UUID conversationId, boolean newTopic) {
+        public static Builder builder(String message, long userId) {
+            return new Builder(message, userId);
+        }
+
+        public static final class Builder {
+            private final String message;
+            private final long userId;
+            private AgentRunRegistry.Run activeRun = null;
+            private UUID conversationId = null;
+            private boolean newTopic = false;
+
+            private Builder(String message, long userId) {
+                this.message = message;
+                this.userId = userId;
+            }
+
+            public Builder activeRun(AgentRunRegistry.Run activeRun) {
+                this.activeRun = activeRun;
+                return this;
+            }
+
+            public Builder conversationId(UUID conversationId) {
+                this.conversationId = conversationId;
+                return this;
+            }
+
+            public Builder newTopic(boolean newTopic) {
+                this.newTopic = newTopic;
+                return this;
+            }
+
+            public SyncRunRequest build() {
+                return new SyncRunRequest(message, userId, activeRun, conversationId, newTopic);
+            }
+        }
     }
 
-    public Result run(String message, long userId, AgentRunRegistry.Run run) {
-        return run(message, userId, run, null, false);
+    public record Result(String status, String answer) {
     }
 
-    public Result run(String message, long userId, AgentRunRegistry.Run run, java.util.UUID conversation, boolean shift) {
-        AgentRunState state = new AgentRunState(message, userId, run).conversation(conversation, shift);
+    static final class RunAlreadyExistsException extends RuntimeException {
+        RunAlreadyExistsException(DuplicateKeyException cause) {
+            super("该 Agent 运行已存在", cause);
+        }
+    }
+
+    public Result runSync(SyncRunRequest request) {
+        var run = request.activeRun();
+        var state = AgentRunState.syncBuilder(request.message(), request.userId())
+                .run(run).conversation(request.conversationId(), request.newTopic()).build();
         try {
             repository.create(state);
         } catch (DuplicateKeyException conflict) {
@@ -64,19 +104,13 @@ public class AgentLoop {
             finished = true;
             return result;
         } finally {
-            if (!finished && conversation != null && state.status() != AgentRunState.Status.FAILED) {
+            if (!finished && request.conversationId() != null && state.status() != AgentRunState.Status.FAILED) {
                 try {
                     repository.failSyncRun(state, "同步会话运行异常");
                 } catch (RuntimeException failure) {
                     log.error("同步运行失败状态写入失败 runId={} errorType={}", state.runId(), failure.getClass().getSimpleName());
                 }
             }
-        }
-    }
-
-    static final class RunAlreadyExistsException extends RuntimeException {
-        RunAlreadyExistsException(DuplicateKeyException cause) {
-            super("该 Agent 运行已存在", cause);
         }
     }
 
@@ -107,9 +141,9 @@ public class AgentLoop {
         repository.requireRunLease(state.lease());
         state.startIfNeeded();
         int step = state.decisionCount();
-        emit(state, step, Type.RUN_RESUMED, null, null, null, null, null);
-        emit(state, step, Type.TOOL_COMPLETED, null, exchange.toolCall().name(),
-                toolOutcome(exchange.observation()), null, null);
+        recordEvent(event(state, step, Type.RUN_RESUMED).build());
+        recordEvent(event(state, step, Type.TOOL_COMPLETED)
+                .toolName(exchange.toolCall().name()).outcome(toolOutcome(exchange.observation())).build());
         if (exchange.observation().terminalAnswer() != null
                 && !exchange.observation().authorizationRejected() && contextBuilder.allowed(state, exchange)) {
             boolean completed;
@@ -121,7 +155,7 @@ public class AgentLoop {
                 throw failure;
             }
             if (!completed) return run(state);
-            emit(state, step, Type.RUN_COMPLETED, elapsed(state.startedAtNanos()), null, null, null, null);
+            recordEvent(event(state, step, Type.RUN_COMPLETED).durationMs(elapsed(state.startedAtNanos())).build());
             return new Result("completed", state.answer());
         }
         return run(state);
@@ -133,7 +167,7 @@ public class AgentLoop {
             return;
         }
         if (state.startIfNeeded()) {
-            emit(state, 0, Type.RUN_STARTED, null, null, null, null, null);
+            recordEvent(event(state, 0, Type.RUN_STARTED).build());
         }
         int step = state.decisionCount() + 1;
         try {
@@ -142,14 +176,7 @@ public class AgentLoop {
             } else {
                 advance(state, step);
             }
-            switch (state.status()) {
-                case WAITING_TASK -> repository.suspendWithTask(state);
-                case WAITING_APPROVAL -> repository.suspendWithApproval(state);
-                case RUNNING -> repository.saveCheckpoint(state);
-                case COMPLETED, STEP_LIMIT -> repository.complete(state);
-                default -> throw new IllegalStateException("Agent 步骤结束状态无效");
-            }
-            state.clearAppliedGuidanceIds();
+            persistStepState(state);
         } catch (RuntimeException failure) {
             traceRunFailure(state, step, failure);
             throw failure;
@@ -162,11 +189,30 @@ public class AgentLoop {
                 case WAITING_APPROVAL -> Type.RUN_WAITING_APPROVAL;
                 default -> throw new IllegalStateException("Agent 步骤结束状态无效");
             };
-            emit(state, step, type, elapsed(state.startedAtNanos()), null, null, null, null);
+            recordEvent(event(state, step, type).durationMs(elapsed(state.startedAtNanos())).build());
         }
     }
 
+    // 持久化成功后才能清除本步已应用的指令。
+    private void persistStepState(AgentRunState state) {
+        switch (state.status()) {
+            case WAITING_TASK -> repository.suspendWithTask(state);
+            case WAITING_APPROVAL -> repository.suspendWithApproval(state);
+            case RUNNING -> repository.saveCheckpoint(state);
+            case COMPLETED, STEP_LIMIT -> repository.complete(state);
+            default -> throw new IllegalStateException("Agent 步骤结束状态无效");
+        }
+        state.clearAppliedGuidanceIds();
+    }
+
     private void advance(AgentRunState state, int step) {
+        applyPendingGuidance(state, step);
+        if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
+        var turn = buildTurn(state, step);
+        decideNextAction(state, step, turn);
+    }
+
+    private void applyPendingGuidance(AgentRunState state, int step) {
         if (state.triggerSource() == AgentRunState.TriggerSource.USER_CHAT
                 && (state.mode() == AgentRunState.Mode.ASYNC || state.run() != null)) {
             var pending = state.mode() == AgentRunState.Mode.ASYNC
@@ -179,11 +225,13 @@ public class AgentLoop {
                 state.setAppliedGuidanceIds(pending.stream().map(AgentRunRegistry.Guidance::messageId).toList());
             }
             if (!pending.isEmpty()) {
-                emit(state, step, Type.GUIDANCE_APPLIED, null, null, null, pending.size(), null);
+                recordEvent(event(state, step, Type.GUIDANCE_APPLIED).guidanceCount(pending.size()).build());
             }
         }
+    }
 
-        if (state.mode() == AgentRunState.Mode.ASYNC) repository.requireRunLease(state.lease());
+    // 预算异常仍归属上下文构建阶段。
+    private AgentContextBuilder.Turn buildTurn(AgentRunState state, int step) {
         AgentContextBuilder.Turn turn;
         try {
             turn = contextBuilder.buildTurn(state);
@@ -208,7 +256,12 @@ public class AgentLoop {
         } catch (RuntimeException ignored) {
             // 统计或输出 Trace 失败不能影响本轮决策。
         }
-        emit(state, step, Type.MODEL_STARTED, null, null, null, null, null);
+        return turn;
+    }
+
+    private void decideNextAction(AgentRunState state, int step, AgentContextBuilder.Turn turn) {
+        var context = turn.context();
+        recordEvent(event(state, step, Type.MODEL_STARTED).build());
         long started = System.nanoTime();
         AgentModel.Decision decision;
         AgentModel.UsageMetrics usage;
@@ -227,7 +280,8 @@ public class AgentLoop {
                 throw new IllegalStateException("模型返回了无效的 Agent 决策");
             }
         } catch (RuntimeException failure) {
-            emit(state, step, Type.MODEL_FAILED, elapsed(started), null, null, null, failure);
+            recordEvent(event(state, step, Type.MODEL_FAILED)
+                    .durationMs(elapsed(started)).errorType(failure.getClass().getSimpleName()).build());
             throw failure;
         }
         if (decision instanceof AgentModel.FinalAnswer finalAnswer) {
@@ -251,42 +305,54 @@ public class AgentLoop {
         boolean loading = ReadSkillTool.NAME.equals(call.name());
         if (loading) state.incrementSkillLoadCount();
         else state.incrementBusinessToolCallCount();
-        emit(state, step, Type.TOOL_STARTED, null, call.name(), null, null, null);
+        recordEvent(event(state, step, Type.TOOL_STARTED).toolName(call.name()).build());
         long started = System.nanoTime();
         Optional<ToolResult> result;
         try {
-            ToolInvocationContext context = new ToolInvocationContext(
-                    state.userId(), turn.context().outputContract().mode() == ContextEnvelope.Mode.ACTION_OR_FINAL,
-                    state.mode(), ReportDeadline.unlimited(),
-                    state.runId(), contextBuilder.evidence(state), turn.policy().access(), contextBuilder.historyAccess(state),
-                    state.triggerSource());
+            ToolInvocationContext context = ToolInvocationContext.builder(state.userId(),
+                    turn.context().outputContract().mode() == ContextEnvelope.Mode.ACTION_OR_FINAL)
+                    .mode(state.mode())
+                    .runId(state.runId())
+                    .evidenceAccess(contextBuilder.evidence(state))
+                    .skillAccess(turn.policy().access())
+                    .historyAccess(contextBuilder.historyAccess(state))
+                    .triggerSource(state.triggerSource()).build();
             if (state.mode() == AgentRunState.Mode.ASYNC) {
                 result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context, state.history());
             } else {
                 result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context);
             }
         } catch (RuntimeException failure) {
-            emit(state, step, Type.TOOL_FAILED, elapsed(started), call.name(), null, null, failure);
+            recordEvent(event(state, step, Type.TOOL_FAILED)
+                    .durationMs(elapsed(started)).toolName(call.name()).errorType(failure.getClass().getSimpleName()).build());
             throw failure;
         }
 
+        handleToolResult(state, step, call, loading, started, result);
+    }
+
+    // 执行成功后的状态变化不计入工具调用失败。
+    private void handleToolResult(AgentRunState state, int step, AgentModel.ToolCall call,
+                                  boolean loading, long started, Optional<ToolResult> result) {
         if (result.isEmpty()) {
-            emit(state, step, Type.TOOL_COMPLETED, elapsed(started), call.name(), Outcome.STEP_LIMIT, null, null);
+            traceToolResult(state, step, Type.TOOL_COMPLETED, elapsed(started), call.name(), Outcome.STEP_LIMIT);
             state.markStepLimit();
             return;
         }
         switch (result.get()) {
             case ToolResult.Pending pending -> {
                 state.suspend(call, pending.operationId());
-                emit(state, step, Type.TOOL_PENDING, elapsed(started), call.name(), Outcome.PENDING, null, null);
+                traceToolResult(state, step, Type.TOOL_PENDING, elapsed(started), call.name(), Outcome.PENDING);
             }
             case ToolResult.ApprovalRequired approval -> {
                 state.suspendForApproval(call, approval.approvalId(), approval.preview());
-                emit(state, step, Type.TOOL_APPROVAL_REQUIRED, elapsed(started), call.name(), Outcome.APPROVAL_REQUIRED, null, null);
+                traceToolResult(state, step, Type.TOOL_APPROVAL_REQUIRED, elapsed(started),
+                        call.name(), Outcome.APPROVAL_REQUIRED);
             }
             case ToolResult.Completed completed -> {
                 var observation = completed.observation();
-                emit(state, step, Type.TOOL_COMPLETED, elapsed(started), call.name(), toolOutcome(observation), null, null);
+                traceToolResult(state, step, Type.TOOL_COMPLETED, elapsed(started),
+                        call.name(), toolOutcome(observation));
                 if (loading && !observation.authorizationRejected() && "ok".equals(observation.data().path("status").textValue())) {
                     state.activateSkill(call.arguments().path("skill").textValue());
                 }
@@ -302,10 +368,16 @@ public class AgentLoop {
         }
     }
 
+    private void traceToolResult(AgentRunState state, int step, Type type, long durationMs,
+                                 String toolName, Outcome outcome) {
+        recordEvent(event(state, step, type).durationMs(durationMs).toolName(toolName).outcome(outcome).build());
+    }
+
     private void traceRunFailure(AgentRunState state, int step, RuntimeException failure) {
         // 失去执行权时，原 Run 仍可由新执行者继续。
         if (!(failure instanceof AgentRunRepository.LeaseLostException)) {
-            emit(state, step, Type.RUN_FAILED, elapsed(state.startedAtNanos()), null, null, null, failure);
+            recordEvent(event(state, step, Type.RUN_FAILED)
+                    .durationMs(elapsed(state.startedAtNanos())).errorType(failure.getClass().getSimpleName()).build());
         }
     }
 
@@ -322,16 +394,14 @@ public class AgentLoop {
 
     private void modelCompleted(AgentRunState state, int step, long duration, Outcome outcome,
                                 AgentModel.UsageMetrics usage) {
-        recordEvent(new AgentTraceEvent(state.traceId(), state.runId(), step, Type.MODEL_COMPLETED, Instant.now(),
-                duration, null, outcome, null, null, List.of(), null, null, null,
-                usage.promptTokens(), usage.completionTokens(), usage.cachedPromptTokens()));
+        recordEvent(event(state, step, Type.MODEL_COMPLETED)
+                .durationMs(duration).outcome(outcome)
+                .promptTokens(usage.promptTokens()).completionTokens(usage.completionTokens())
+                .cachedPromptTokens(usage.cachedPromptTokens()).build());
     }
 
-    private void emit(AgentRunState state, int step, Type type, Long durationMs, String toolName,
-                      Outcome outcome, Integer guidanceCount, RuntimeException failure) {
-        var event = new AgentTraceEvent(state.traceId(), state.runId(), step, type, Instant.now(),
-                durationMs, toolName, outcome, guidanceCount, failure == null ? null : failure.getClass().getSimpleName());
-        recordEvent(event);
+    private static AgentTraceEvent.Builder event(AgentRunState state, int step, Type type) {
+        return AgentTraceEvent.builder(state.traceId(), state.runId(), step, type);
     }
 
     private void recordEvent(AgentTraceEvent event) {
@@ -340,8 +410,5 @@ public class AgentLoop {
         } catch (RuntimeException ignored) {
             // 追踪输出失败时继续执行，保留原有业务结果或异常。
         }
-    }
-
-    public record Result(String status, String answer) {
     }
 }

@@ -63,11 +63,11 @@ class AgentMemoryTest {
         var service = mock(AgentMemoryService.class);
         var history = mock(ConversationHistory.class);
         var ref = new ReferencedResource(99,AccessScope.PUBLIC_POST,null);
-        var state = new AgentRunState("请求",1,null).conversation(UUID.randomUUID(),false);
+        var state = AgentRunState.syncBuilder("请求", 1).conversation(UUID.randomUUID(),false).build();
         state.anchor(new ConversationAnchor(2,0,null,false));
         for (int size : List.of(3000,1)) {
             state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("custom",mapper.createObjectNode()),
-                    new ToolRegistry.Observation(mapper.createObjectNode().put("description","文".repeat(size)),List.of())));
+                    ToolRegistry.Observation.builder(mapper.createObjectNode().put("description","文".repeat(size))).build()));
         }
         var prior = new ConversationHistory.Message(1,UUID.randomUUID(),"USER","旧问".repeat(500),List.of(),null,false);
         when(history.load(eq(state),any())).thenReturn(new ConversationHistory.Layers(null,List.of(prior)));

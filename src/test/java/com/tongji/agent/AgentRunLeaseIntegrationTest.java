@@ -120,7 +120,7 @@ class AgentRunLeaseIntegrationTest {
         var state = repository.claimRun(candidate(runId), OWNER_TWO).orElseThrow().state();
         state.addHistoryEntry(new AgentModel.ToolExchange(
                 new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17")),
-                new ToolRegistry.Observation(mapper.createObjectNode().put("title", "已读"), List.of())));
+                ToolRegistry.Observation.builder(mapper.createObjectNode().put("title", "已读")).build()));
         state.incrementDecisionCount();
         repository.saveCheckpoint(state);
 
@@ -140,7 +140,7 @@ class AgentRunLeaseIntegrationTest {
     private UUID createRun(String message) {
         UUID runId = UUID.randomUUID();
         runIds.add(runId);
-        repository.create(AgentRunState.queued(message, USER_ID, runId));
+        repository.create(AgentRunState.queuedBuilder(message, USER_ID, runId).build());
         return runId;
     }
 

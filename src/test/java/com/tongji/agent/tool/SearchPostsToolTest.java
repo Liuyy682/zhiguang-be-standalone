@@ -38,7 +38,7 @@ class SearchPostsToolTest {
         when(knowPostMapper.findById(314L)).thenReturn(post("published", "public"));
 
         SearchPostsTool.Arguments arguments = tool.parseArguments(queryArguments("  上野咖啡馆  ")).orElseThrow();
-        SearchPostsTool.Observation observation = tool.execute(arguments, new ToolInvocationContext(31L, true));
+        SearchPostsTool.Observation observation = tool.execute(arguments, ToolInvocationContext.builder(31L, true).build());
 
         assertThat(arguments).isEqualTo(new SearchPostsTool.Arguments("上野咖啡馆"));
         assertThat(observation.items()).containsExactly(
@@ -71,7 +71,7 @@ class SearchPostsToolTest {
         when(searchService.search("咖啡", 5, null, null, null)).thenReturn(new SearchResponse(List.of(), null, false));
 
         SearchPostsTool.Observation observation = tool.execute(new SearchPostsTool.Arguments("咖啡"),
-                new ToolInvocationContext(31L, true));
+                ToolInvocationContext.builder(31L, true).build());
 
         assertThat(observation.items()).isEmpty();
         verify(searchService).search("咖啡", 5, null, null, null);
@@ -93,7 +93,7 @@ class SearchPostsToolTest {
         when(knowPostMapper.findById(5L)).thenReturn(post("published", "public"));
 
         SearchPostsTool.Observation observation = tool.execute(new SearchPostsTool.Arguments("路线"),
-                new ToolInvocationContext(31L, true));
+                ToolInvocationContext.builder(31L, true).build());
 
         assertThat(observation.items()).containsExactly(
                 new SearchPostsTool.Item("1", "公开帖子一", "片段一", List.of("路线")),
@@ -106,7 +106,7 @@ class SearchPostsToolTest {
                 item("9", "已不存在帖子", "过期片段", List.of("路线"))), null, false));
 
         SearchPostsTool.Observation observation = tool.execute(new SearchPostsTool.Arguments("路线"),
-                new ToolInvocationContext(31L, true));
+                ToolInvocationContext.builder(31L, true).build());
 
         assertThat(observation.items()).isEmpty();
     }

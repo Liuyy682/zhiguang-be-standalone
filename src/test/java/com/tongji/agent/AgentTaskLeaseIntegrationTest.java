@@ -197,7 +197,7 @@ class AgentTaskLeaseIntegrationTest {
         UUID runId = UUID.randomUUID();
         UUID taskId = UUID.randomUUID();
         runIds.add(runId);
-        repository.create(AgentRunState.queued("lease integration", USER_ID, runId));
+        repository.create(AgentRunState.queuedBuilder("lease integration", USER_ID, runId).build());
         var candidate = repository.runnableRuns(10).stream()
                 .filter(run -> run.runId().equals(runId)).findFirst().orElseThrow();
         var state = repository.claimRun(candidate, OWNER_ONE).orElseThrow().state();

@@ -15,6 +15,11 @@ import com.tongji.agent.trace.AgentTraceEvent.Type;
 import com.tongji.agent.trace.AgentTracer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DuplicateKeyException;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -43,8 +48,7 @@ class AgentLoopTest {
     private final AgentRunRepository runs = mock(AgentRunRepository.class);
     private final AgentLoop loop = new AgentLoop(model, tools, events::add, runs, new AgentContextBuilder(tools));
     private final AgentModel.ToolCall action = new AgentModel.ToolCall("search", JsonNodeFactory.instance.objectNode());
-    private final ToolRegistry.Observation observation = new ToolRegistry.Observation(
-            JsonNodeFactory.instance.objectNode().put("count", 2), List.of());
+    private final ToolRegistry.Observation observation = ToolRegistry.Observation.builder(JsonNodeFactory.instance.objectNode().put("count", 2)).build();
     private final AgentModel.ToolExchange exchange = new AgentModel.ToolExchange(action, observation);
 
     @Test
@@ -53,7 +57,7 @@ class AgentLoopTest {
         var failure = new IllegalStateException("写入失败");
         org.mockito.Mockito.doThrow(failure).when(runs).saveCheckpoint(org.mockito.ArgumentMatchers.any());
 
-        assertThat(catchThrowable(() -> loop.run(REQUEST, USER_ID))).isSameAs(failure);
+        assertThat(catchThrowable(() -> loop.runSync(AgentLoop.SyncRunRequest.builder(REQUEST, USER_ID).build()))).isSameAs(failure);
         var state = org.mockito.ArgumentCaptor.forClass(AgentRunState.class);
         verify(runs).create(state.capture());
         assertThat(state.getValue().runId()).isNotNull();
@@ -76,7 +80,7 @@ class AgentLoopTest {
         UUID runId = UUID.randomUUID();
         AgentRunRegistry.Run run = registry.open(USER_ID, runId).orElseThrow();
         run.activate();
-        AgentRunState state = new AgentRunState(REQUEST, USER_ID, run);
+        AgentRunState state = AgentRunState.syncBuilder(REQUEST, USER_ID).run(run).build();
         List<List<AgentModel.HistoryEntry>> histories = new ArrayList<>();
         when(model.decide(matchingContext(REQUEST))).thenAnswer(invocation -> {
             ContextEnvelope context = invocation.getArgument(0);
@@ -133,7 +137,7 @@ class AgentLoopTest {
 
     @Test
     void resumingDoesNotResetDecisionLimit() {
-        AgentRunState state = new AgentRunState(REQUEST, USER_ID, null);
+        AgentRunState state = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
         List<ContextEnvelope> contexts = new ArrayList<>();
         when(model.decide(matchingContext(REQUEST))).thenAnswer(invocation -> {
             contexts.add(invocation.getArgument(0));
@@ -177,7 +181,7 @@ class AgentLoopTest {
     @Test
     void buildFailureDoesNotStartModel() {
         when(tools.definitions()).thenReturn(null);
-        var state = new AgentRunState(REQUEST, USER_ID, null);
+        var state = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
         assertThat(catchThrowable(() -> loop.step(state))).isInstanceOf(IllegalArgumentException.class);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(Type.RUN_STARTED, Type.RUN_FAILED);
         assertThat(state.decisionCount()).isZero();
@@ -188,7 +192,7 @@ class AgentLoopTest {
     void emptyCatalogAllowsImmediateAnswer() {
         when(tools.definitions()).thenReturn(List.of());
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(new AgentModel.FinalAnswer("完成")));
-        var state = new AgentRunState(REQUEST, USER_ID, null);
+        var state = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
         assertThat(loop.run(state)).isEqualTo(new AgentLoop.Result("completed", "完成"));
         assertThat(state.decisionCount()).isOne();
         verify(tools).definitions();
@@ -199,7 +203,7 @@ class AgentLoopTest {
     void emptyCatalogActionFailsBeforeCountingDecision() {
         when(tools.definitions()).thenReturn(List.of());
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(action));
-        var state = new AgentRunState(REQUEST, USER_ID, null);
+        var state = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
         assertThat(catchThrowable(() -> loop.step(state))).isInstanceOf(IllegalStateException.class)
                 .hasMessage("模型返回了无效的 Agent 决策");
         assertThat(state.decisionCount()).isZero();
@@ -213,7 +217,7 @@ class AgentLoopTest {
     @Test
     void measurementFailureStillAllowsDecision() {
         var builder = mock(AgentContextBuilder.class);
-        var state = new AgentRunState(REQUEST, USER_ID, null);
+        var state = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
         var context = mock(ContextEnvelope.class);
         when(builder.budget(state)).thenReturn(AgentRunState.ExecutionBudget.remaining(state, false));
         when(builder.buildTurn(state)).thenReturn(new AgentContextBuilder.Turn(context, null));
@@ -228,7 +232,7 @@ class AgentLoopTest {
     @Test
     void directFinalAnswerCompletesOnceWithoutToolEvents() {
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(new AgentModel.FinalAnswer("直接回答")));
-        AgentRunState state = new AgentRunState(REQUEST, USER_ID, null);
+        AgentRunState state = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
 
         assertThat(loop.run(state)).isEqualTo(new AgentLoop.Result("completed", "直接回答"));
         loop.step(state);
@@ -241,9 +245,9 @@ class AgentLoopTest {
 
     @Test
     void authorizationRejectionIsRecordedAndLoopCanContinue() {
-        AgentRunState rejected = new AgentRunState(REQUEST, USER_ID, null);
-        ToolRegistry.Observation rejection = new ToolRegistry.Observation(
-                JsonNodeFactory.instance.objectNode(), List.of(), null, true);
+        AgentRunState rejected = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
+        ToolRegistry.Observation rejection = ToolRegistry.Observation.builder(JsonNodeFactory.instance.objectNode())
+                .authorizationRejected(true).build();
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(action)).thenAnswer(invocation -> {
             ContextEnvelope next = invocation.getArgument(0);
             assertThat(next.runtimeState().remainingToolCalls()).isEqualTo(2);
@@ -264,9 +268,10 @@ class AgentLoopTest {
     @Test
     void terminalToolAnswerCompletesOnce() {
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(action));
-        AgentRunState terminal = new AgentRunState(REQUEST, USER_ID, null);
-        ToolRegistry.Observation terminalObservation = new ToolRegistry.Observation(
-                JsonNodeFactory.instance.objectNode(), List.of(), "终态答案", false);
+        AgentRunState terminal = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
+        ToolRegistry.Observation terminalObservation = ToolRegistry.Observation.builder(JsonNodeFactory.instance.objectNode())
+                .terminalAnswer("终态答案")
+                .authorizationRejected(false).build();
         when(tools.invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(terminalObservation)));
         assertThat(loop.run(terminal)).isEqualTo(new AgentLoop.Result("completed", "终态答案"));
@@ -281,7 +286,7 @@ class AgentLoopTest {
     void modelFailureIsTracedAndRethrownUnchanged() {
         IllegalArgumentException modelFailure = new IllegalArgumentException("model detail");
         when(model.decide(matchingContext(REQUEST))).thenThrow(modelFailure);
-        assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
+        assertThat(catchThrowable(() -> loop.run(AgentRunState.syncBuilder(REQUEST, USER_ID).build())))
                 .isSameAs(modelFailure);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
                 Type.RUN_STARTED, Type.CONTEXT_BUILT, Type.MODEL_STARTED,
@@ -294,7 +299,7 @@ class AgentLoopTest {
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(action));
         IllegalStateException toolFailure = new IllegalStateException("tool detail");
         when(tools.invoke(eq(action.name()), eq(action.arguments()), allowed(USER_ID, null, AgentRunState.Mode.SYNC))).thenThrow(toolFailure);
-        assertThat(catchThrowable(() -> loop.run(new AgentRunState(REQUEST, USER_ID, null))))
+        assertThat(catchThrowable(() -> loop.run(AgentRunState.syncBuilder(REQUEST, USER_ID).build())))
                 .isSameAs(toolFailure);
         assertThat(events).extracting(AgentTraceEvent::type).containsExactly(
                 Type.RUN_STARTED, Type.CONTEXT_BUILT, Type.MODEL_STARTED,
@@ -309,14 +314,15 @@ class AgentLoopTest {
         AgentLoop resilientLoop = new AgentLoop(model, tools, brokenTracer, runs, new AgentContextBuilder(tools));
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(new AgentModel.FinalAnswer("完成")));
 
-        assertThat(resilientLoop.run(REQUEST, USER_ID)).isEqualTo(new AgentLoop.Result("completed", "完成"));
+        assertThat(resilientLoop.runSync(AgentLoop.SyncRunRequest.builder(REQUEST, USER_ID).build())).isEqualTo(new AgentLoop.Result("completed", "完成"));
     }
 
     @Test
     void asyncBackgroundToolSuspendsWithCheckpointAndPendingTrace() {
         UUID runId = UUID.randomUUID();
-        AgentRunState state = AgentRunState.restore(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING,
-                0, null, 1, AgentRunState.queued(REQUEST, USER_ID, runId).checkpoint(), AgentRunState.Mode.ASYNC);
+        AgentRunState state = AgentRunState.restoreBuilder(runId, USER_ID, REQUEST, AgentRunState.Status.RUNNING, 0, 1,
+                AgentRunState.queuedBuilder(REQUEST, USER_ID, runId).build().checkpoint(),
+                AgentRunState.Mode.ASYNC).build();
         state.attachLease(new AgentRunRepository.RunLease(USER_ID, runId, "test", 1));
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(action));
         when(tools.invoke(eq(action.name()), eq(action.arguments()),
@@ -338,11 +344,13 @@ class AgentLoopTest {
     }
 
     private AgentRunState resumedReport() {
-        var report = new ToolRegistry.Observation(
-                JsonNodeFactory.instance.objectNode().put("report", "报告"), List.of(), "报告", false);
-        var checkpoint = new AgentCheckpoint(UUID.randomUUID(), List.of(new AgentModel.ToolExchange(action, report)), null);
-        var state = AgentRunState.restore(UUID.randomUUID(), USER_ID, REQUEST, AgentRunState.Status.RUNNING,
-                1, null, 2, checkpoint, AgentRunState.Mode.ASYNC);
+        var report = ToolRegistry.Observation.builder(JsonNodeFactory.instance.objectNode().put("report", "报告"))
+                .terminalAnswer("报告")
+                .authorizationRejected(false).build();
+        var checkpoint = AgentCheckpoint.builder(UUID.randomUUID(),
+                List.of(new AgentModel.ToolExchange(action, report))).build();
+        var state = AgentRunState.restoreBuilder(UUID.randomUUID(), USER_ID, REQUEST, AgentRunState.Status.RUNNING,
+                1, 2, checkpoint, AgentRunState.Mode.ASYNC).build();
         state.attachLease(new AgentRunRepository.RunLease(USER_ID, state.runId(), "test", 1));
         return state;
     }
@@ -382,9 +390,9 @@ class AgentLoopTest {
 
     @Test
     void nonTerminalObservationContinuesWithOriginalHistory() {
-        var state = AgentRunState.restore(UUID.randomUUID(), USER_ID, REQUEST, AgentRunState.Status.RUNNING,
-                1, null, 3, new AgentCheckpoint(UUID.randomUUID(), List.of(exchange), null),
-                AgentRunState.Mode.ASYNC);
+        var state = AgentRunState.restoreBuilder(UUID.randomUUID(), USER_ID, REQUEST, AgentRunState.Status.RUNNING,
+                1, 3, AgentCheckpoint.builder(UUID.randomUUID(), List.of(exchange)).build(),
+                AgentRunState.Mode.ASYNC).build();
         state.attachLease(new AgentRunRepository.RunLease(USER_ID, state.runId(), "test", 1));
         when(model.decide(matchingContext(REQUEST, List.of(exchange)))).thenReturn(outcome(new AgentModel.FinalAnswer("已完成比较")));
 
@@ -416,5 +424,32 @@ class AgentLoopTest {
                 Type.RUN_RESUMED, Type.TOOL_COMPLETED, Type.GUIDANCE_APPLIED,
                 Type.MODEL_STARTED, Type.RUN_COMPLETED);
         assertThat(events.stream().filter(event -> event.type() == Type.RUN_STARTED)).isEmpty();
+    }
+
+    @Test
+    void creationConflictDoesNotCleanUpTheExistingRun() {
+        var conflict = new DuplicateKeyException("duplicate");
+        doThrow(conflict).when(runs).create(any());
+        var request = AgentLoop.SyncRunRequest.builder(REQUEST, USER_ID).conversationId(UUID.randomUUID()).build();
+        assertThat(catchThrowable(() -> loop.runSync(request)))
+                .isInstanceOf(AgentLoop.RunAlreadyExistsException.class).hasCause(conflict);
+        verify(runs).create(any());
+        verifyNoMoreInteractions(runs);
+        verifyNoInteractions(model);
+        assertThat(events).isEmpty();
+    }
+
+    @Test
+    void persistenceFailureAfterToolSuccessBelongsOnlyToRun() {
+        var state = AgentRunState.syncBuilder(REQUEST, USER_ID).build();
+        when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(action));
+        var failure = new IllegalStateException("写入失败");
+        doThrow(failure).when(runs).saveCheckpoint(state);
+        assertThat(catchThrowable(() -> loop.step(state))).isSameAs(failure);
+        assertThat(state.decisionCount()).isOne();
+        assertThat(state.businessToolCallCount()).isOne();
+        assertThat(events).extracting(AgentTraceEvent::type).containsExactly(Type.RUN_STARTED,
+                Type.CONTEXT_BUILT, Type.MODEL_STARTED, Type.MODEL_COMPLETED, Type.TOOL_STARTED,
+                Type.TOOL_COMPLETED, Type.RUN_FAILED);
     }
 }

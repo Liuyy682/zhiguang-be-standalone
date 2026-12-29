@@ -91,12 +91,12 @@ class NativeDecisionTest {
     }
 
     private ToolRegistry.Observation observation(boolean vision) {
-        return new ToolRegistry.Observation(mapper.createObjectNode().put("status", "ok"),
-                vision ? List.of(new PostImagesTool.Image(7, "https://test/7")) : List.of());
+        return ToolRegistry.Observation.builder(mapper.createObjectNode().put("status", "ok"))
+                .images(vision ? List.of(new PostImagesTool.Image(7, "https://test/7")) : List.of()).build();
     }
 
     private AgentRunState state(boolean vision) {
-        var state = new AgentRunState("私密测试请求", 1, null);
+        var state = AgentRunState.syncBuilder("私密测试请求", 1).build();
         if (vision) state.addHistoryEntry(exchange("image", true));
         return state;
     }
@@ -341,8 +341,8 @@ class NativeDecisionTest {
         }
         var checkpoint = mapper.readValue(json.toString(), AgentCheckpoint.class);
         assertThat(checkpoint.pendingToolCall().call().callId()).isEqualTo(legacy ? null : "pending");
-        var restored = AgentRunState.restore(state.runId(), 1, state.message(), AgentRunState.Status.WAITING_TASK,
-                2, null, 1, checkpoint, AgentRunState.Mode.ASYNC);
+        var restored = AgentRunState.restoreBuilder(state.runId(), 1, state.message(),
+                AgentRunState.Status.WAITING_TASK, 2, 1, checkpoint, AgentRunState.Mode.ASYNC).build();
         restored.applyTaskResult(task, observation(false));
         var context = new AgentContextBuilder(registry).build(restored);
         expect(response("stop", "完成"));
@@ -395,7 +395,7 @@ class NativeDecisionTest {
     void finalOnlyRejectsUnauthorizedCallOrStopsAtExhaustedBudget() {
         expect(action("id", "read_post", "{}"));
         expect(action("id", "read_post", "{}"));
-        var blocked = new AgentRunState("问题", 1, null, Set.of());
+        var blocked = AgentRunState.syncBuilder("问题", 1).allowedTools(Set.of()).build();
         assertThatIllegalStateException().isThrownBy(() -> loop.step(blocked)).withMessage("模型返回了无效的 Agent 决策");
         var exhausted = state(false);
         for (int i = 0; i < 3; i++) {

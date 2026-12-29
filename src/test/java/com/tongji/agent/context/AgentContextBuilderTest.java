@@ -40,7 +40,7 @@ class AgentContextBuilderTest {
     void buildsFieldsAndPreservesInterleavedHistory() {
         AgentRunState state = state(List.of(new AgentModel.UserGuidance("补充指示"), new AgentModel.ToolExchange(
                 new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", 12)),
-                new ToolRegistry.Observation(mapper.createObjectNode().put("body", "正文"), List.of()))), 1);
+                ToolRegistry.Observation.builder(mapper.createObjectNode().put("body", "正文")).build())), 1);
 
         ContextEnvelope context = builder.build(state);
 
@@ -62,7 +62,10 @@ class AgentContextBuilderTest {
         ObjectNode data = mapper.createObjectNode().put("body", "原文");
         var images = new ArrayList<>(List.of(new Image(2, "https://example.org/2.png")));
         var state = state(List.of(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post", arguments),
-                new ToolRegistry.Observation(data, images, "报告", false))), 1);
+                ToolRegistry.Observation.builder(data)
+                        .images(images)
+                        .terminalAnswer("报告")
+                        .authorizationRejected(false).build())), 1);
 
         ContextEnvelope context = builder.build(state);
         images.clear();
@@ -111,8 +114,8 @@ class AgentContextBuilderTest {
         for (int count = 0; count < 4; count++) {
             var context = builder.build(state(List.of(), count));
             assertEquals("1.0", context.schemaVersion());
-            assertEquals(new ContextEnvelope.RuntimeState(count + 1, 4 - count, 3 - count,
-                    AgentRunState.Status.RUNNING), context.runtimeState());
+            assertEquals(ContextEnvelope.RuntimeState.builder(count + 1, 4 - count, 3 - count,
+                    AgentRunState.Status.RUNNING).build(), context.runtimeState());
             boolean last = count == 3;
             assertEquals(last ? ContextEnvelope.Mode.FINAL_ONLY : ContextEnvelope.Mode.ACTION_OR_FINAL,
                     context.outputContract().mode());
@@ -182,16 +185,16 @@ class AgentContextBuilderTest {
     void rejectsInvalidFieldsBeforeCopyingCollections() {
         for (String invalid : Arrays.asList(null, "", "  ")) {
             assertThrows(IllegalArgumentException.class, () -> new SystemPrompt(invalid));
-            assertThrows(IllegalArgumentException.class, () -> new CurrentContext(invalid, List.of()));
+            assertThrows(IllegalArgumentException.class, () -> CurrentContext.of(invalid, List.of()));
             assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(List.of(tool), Collections.singletonList(invalid)));
         }
-        assertThrows(IllegalArgumentException.class, () -> new CurrentContext("问题", null));
-        assertThrows(IllegalArgumentException.class, () -> new CurrentContext("问题", Collections.singletonList(null)));
-        assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(null));
-        assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(Arrays.asList(tool, null)));
+        assertThrows(IllegalArgumentException.class, () -> CurrentContext.of("问题", null));
+        assertThrows(IllegalArgumentException.class, () -> CurrentContext.of("问题", Collections.singletonList(null)));
+        assertThrows(IllegalArgumentException.class, () -> ToolCatalog.of(null));
+        assertThrows(IllegalArgumentException.class, () -> ToolCatalog.of(Arrays.asList(tool, null)));
         assertThrows(IllegalArgumentException.class, () -> new ToolCatalog(List.of(tool), null));
         assertThrows(IllegalArgumentException.class, () -> new OutputContract(null));
-        assertEquals(List.of(), new ToolCatalog(List.of(tool)).guidelines());
+        assertEquals(List.of(), ToolCatalog.of(List.of(tool)).guidelines());
         var lines = new ArrayList<>(List.of("指引"));
         var catalog = new ToolCatalog(List.of(tool), lines);
         lines.clear();
@@ -202,35 +205,38 @@ class AgentContextBuilderTest {
     @Test
     void validatesBudgetsAndModeAgainstCatalog() {
         var status = AgentRunState.Status.RUNNING;
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(0, 1, 0, status));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 0, 0, status));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, -1, status));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 2, status));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 1, null));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 1, -1, status));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 1, 2, status));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 0, 1, status));
-        assertThrows(IllegalArgumentException.class, () -> new RuntimeState(1, 2, 0, 0, status));
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(0, 1, 0, status).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 0, 0, status).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 2, -1, status).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 2, 2, status).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 2, 1, null).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 2, 1, status).remainingSkillLoads(-1).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 2, 1, status).remainingSkillLoads(2).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 2, 0, status).remainingSkillLoads(1).build());
+        assertThrows(IllegalArgumentException.class, () -> RuntimeState.builder(1, 2, 0, status).remainingSkillLoads(0).build());
         var prompt = new SystemPrompt("系统");
-        var current = new CurrentContext("问题", List.of());
-        var catalog = new ToolCatalog(List.of(tool));
-        var runtime = new RuntimeState(1, 4, 1, status);
-        var exhausted = new RuntimeState(4, 1, 0, status);
+        var current = CurrentContext.of("问题", List.of());
+        var catalog = ToolCatalog.of(List.of(tool));
+        var runtime = RuntimeState.builder(1, 4, 1, status).build();
+        var exhausted = RuntimeState.builder(4, 1, 0, status).build();
         var action = new OutputContract(Mode.ACTION_OR_FINAL);
         var answer = new OutputContract(Mode.FINAL_ONLY);
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(null, catalog, current, runtime, action));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, null, runtime, action));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, null, action));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, runtime, null));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, null, current, runtime, action));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, new ToolCatalog(List.of()), current, runtime, action));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, exhausted, action));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, catalog, current, runtime, answer));
-        assertThrows(IllegalArgumentException.class, () -> new ContextEnvelope(prompt, new ToolCatalog(List.of()), current, exhausted, answer));
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(null, current, runtime, action).catalog(catalog).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, null, runtime, action).catalog(catalog).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, current, null, action).catalog(catalog).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, current, runtime, null).catalog(catalog).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, current, runtime, action).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, current, runtime, action)
+                .catalog(ToolCatalog.of(List.of())).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, current, exhausted, action).catalog(catalog).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, current, runtime, answer).catalog(catalog).build());
+        assertThrows(IllegalArgumentException.class, () -> ContextEnvelope.builder(prompt, current, exhausted, answer)
+                .catalog(ToolCatalog.of(List.of())).build());
     }
 
     static AgentRunState state(List<AgentModel.HistoryEntry> history, int decisions) {
-        return AgentRunState.restore(UUID.randomUUID(), 7, "问题", AgentRunState.Status.RUNNING, decisions,
-                null, 0, new AgentCheckpoint(UUID.randomUUID(), history, null), AgentRunState.Mode.SYNC);
+        return AgentRunState.restoreBuilder(UUID.randomUUID(), 7, "问题", AgentRunState.Status.RUNNING,
+                decisions, 0, AgentCheckpoint.builder(UUID.randomUUID(), history).build(),
+                AgentRunState.Mode.SYNC).build();
     }
 }

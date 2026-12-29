@@ -58,7 +58,7 @@ class AgentCheckpointRecoveryTest {
 
     private AgentRunState create(String message) {
         var run = new AgentRunRegistry().open(USER_ID, runId).orElseThrow();
-        var state = new AgentRunState(message, USER_ID, run);
+        var state = AgentRunState.syncBuilder(message, USER_ID).run(run).build();
         repository.create(state);
         return state;
     }
@@ -68,8 +68,8 @@ class AgentCheckpointRecoveryTest {
         var state = create("分析帖子");
         var post = new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "1"));
         var comments = new AgentModel.ToolCall("list_post_comments", post.arguments());
-        var body = new ToolRegistry.Observation(mapper.createObjectNode().put("title", "正文"), List.of());
-        var replies = new ToolRegistry.Observation(mapper.createObjectNode().put("text", "评论"), List.of());
+        var body = ToolRegistry.Observation.builder(mapper.createObjectNode().put("title", "正文")).build();
+        var replies = ToolRegistry.Observation.builder(mapper.createObjectNode().put("text", "评论")).build();
         var tools = mock(ToolRegistry.class);
         when(tools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("read_post", "读取", List.of()),
                 new com.tongji.agent.tool.ToolDefinition("list_post_comments", "评论", List.of())));
@@ -139,8 +139,8 @@ class AgentCheckpointRecoveryTest {
         var stale = repository.load(USER_ID, runId).orElseThrow();
         state.addHistoryEntry(new AgentModel.UserGuidance("优先检查第1张图片"));
         state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("get_post_images",
-                mapper.createObjectNode().put("postId", "1")), new ToolRegistry.Observation(
-                mapper.createObjectNode(), List.of(new PostImagesTool.Image(1, "https://cdn.example/1.jpg")))));
+                mapper.createObjectNode().put("postId", "1")), ToolRegistry.Observation.builder(mapper.createObjectNode())
+                        .images(List.of(new PostImagesTool.Image(1, "https://cdn.example/1.jpg"))).build()));
         state.incrementDecisionCount();
         repository.saveCheckpoint(state);
         assertThat(state.version()).isOne();
@@ -159,7 +159,7 @@ class AgentCheckpointRecoveryTest {
         when(tools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("probe", "探测", List.of())));
         when(tools.invoke(eq(call.name()), eq(call.arguments()), allowed(USER_ID, runId, AgentRunState.Mode.SYNC)))
                 .thenReturn(Optional.of(new ToolResult.Completed(
-                        new ToolRegistry.Observation(JsonNodeFactory.instance.objectNode(), List.of()))));
+                        ToolRegistry.Observation.builder(JsonNodeFactory.instance.objectNode()).build())));
 
         var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
         loop.step(state);
@@ -201,7 +201,7 @@ class AgentCheckpointRecoveryTest {
         var data = mapper.createObjectNode().put("z", "中文🙂");
         data.putArray("a").addObject().put("longKey", "尾").put("b", "开头");
         state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post", mapper.createObjectNode()),
-                new ToolRegistry.Observation(data, List.of())));
+                ToolRegistry.Observation.builder(data).build()));
         var tool = new com.tongji.agent.tool.ReadResultTool();
         var args = mapper.createObjectNode().put("resultId", "result_01").put("limit", 9);
         var original = ReadResultToolTest.context(state);
@@ -209,7 +209,7 @@ class AgentCheckpointRecoveryTest {
         assertThat(first.nextCursor()).isNotNull();
         state.incrementDecisionCount();
         state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_result", args.deepCopy()),
-                new ToolRegistry.Observation(mapper.valueToTree(first), List.of())));
+                ToolRegistry.Observation.builder(mapper.valueToTree(first)).build()));
         state.incrementDecisionCount();
         repository.saveCheckpoint(state);
         assertThat(repository.load(USER_ID + 1, runId)).isEmpty();

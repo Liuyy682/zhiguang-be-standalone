@@ -71,16 +71,17 @@ public class ContextBudgetManager {
                     }
                     case COMPACT_REMAINING_HISTORY -> { /* 仅保留引用 */ }
                 }
-                var replacement = new ToolExchange(exchange.toolCall(), new ToolRegistry.Observation(
-                        ref, List.of(), null, observation.authorizationRejected()));
+                var replacement = new ToolExchange(exchange.toolCall(), ToolRegistry.Observation.builder(ref)
+                        .authorizationRejected(observation.authorizationRejected()).build());
                 if (!images && effectiveBytes(replacement) >= before) continue;
                 history.set(i, replacement);
                 compacted.set(i);
                 reasons.add(stage.name());
                 if (images) reasons.add("PRUNE_HISTORICAL_IMAGES");
-                candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), withGuidance(initial), initial.skillCatalog(),
-                        new CurrentContext(initial.question(), history, initial.priorMessages()), initial.runtimeState(),
-                        initial.outputContract(), initial.focus(), initial.reference(), initial.memoryContext(), initial.executionContext(), null);
+                candidate = candidate.toBuilder()
+                        .catalog(withGuidance(initial))
+                        .current(new CurrentContext(initial.question(), history, initial.priorMessages()))
+                        .budgetSummary(null).build();
                 current = measure(candidate);
             }
         }
@@ -92,16 +93,18 @@ public class ContextBudgetManager {
                 prior = prior.stream().filter(m -> !m.runId().equals(oldest)).toList();
             } else reference = null;
             reasons.add("TRIM_CONVERSATION_HISTORY");
-            candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), historyHint(candidate.catalog()),
-                    initial.skillCatalog(), new CurrentContext(initial.question(), history, prior), initial.runtimeState(),
-                    initial.outputContract(), initial.focus(), reference, initial.memoryContext(), initial.executionContext(), null);
+            candidate = candidate.toBuilder()
+                    .catalog(historyHint(candidate.catalog()))
+                    .current(new CurrentContext(initial.question(), history, prior))
+                    .reference(reference)
+                    .budgetSummary(null).build();
             current = measure(candidate);
         }
         if (!current.exceeded().isEmpty() && candidate.memoryContext() != null) {
             reasons.add("TRIM_MEMORY_CONTEXT");
-            candidate = new ContextEnvelope(new SystemPrompt(initial.systemPrompt()), candidate.catalog(),
-                    initial.skillCatalog(), candidate.current(), initial.runtimeState(), initial.outputContract(),
-                    initial.focus(), reference, null, initial.executionContext(), null);
+            candidate = candidate.toBuilder()
+                    .memoryContext(null)
+                    .budgetSummary(null).build();
             current = measure(candidate);
         }
         var summary = new BudgetSummary(original.payload(), original.input(), current.payload(), current.input(),

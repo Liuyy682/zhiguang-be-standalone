@@ -22,7 +22,7 @@ public class AgentRunService {
     }
 
     public Submission submit(long userId, UUID runId, String message, UUID conversation, boolean shift) {
-        var state = AgentRunState.queued(message, userId, runId).conversation(conversation, shift);
+        var state = AgentRunState.queuedBuilder(message, userId, runId).conversation(conversation, shift).build();
         try {
             repository.create(state);
         } catch (DuplicateKeyException conflict) {

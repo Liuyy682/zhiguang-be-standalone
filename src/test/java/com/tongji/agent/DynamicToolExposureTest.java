@@ -44,7 +44,7 @@ class DynamicToolExposureTest {
     private final ReadSkillTool load = new ReadSkillTool(skills);
     private final ReadPostTool post = mock(ReadPostTool.class);
     private final PostImagesTool images = mock(PostImagesTool.class);
-    private final AgentRunState state = new AgentRunState("请求", 1, null);
+    private final AgentRunState state = AgentRunState.syncBuilder("请求", 1).build();
     private final AgentModel.ToolCall readback = new AgentModel.ToolCall("read_result",
             mapper.createObjectNode().put("resultId", "result_01"));
     private final ToolRegistry tools;
@@ -94,17 +94,17 @@ class DynamicToolExposureTest {
     void strictRunPolicyAndSharedTools() {
         assertThat(names(builder.build(state))).containsExactly("read_skill", "read_result");
         for (var allowed : List.of(Set.<String>of(), Set.of("read_post"), Set.of("read_skill"))) {
-            var restricted = builder.build(new AgentRunState("请求", 1, null, allowed));
+            var restricted = builder.build(AgentRunState.syncBuilder("请求", 1).allowedTools(allowed).build());
             assertThat(restricted.outputContract().mode()).isEqualTo(FINAL_ONLY);
-            assertThat(restricted.runtimeState()).isEqualTo(new ContextEnvelope.RuntimeState(1, 1, 0, state.status()));
+            assertThat(restricted.runtimeState()).isEqualTo(ContextEnvelope.RuntimeState.builder(1, 1, 0, state.status()).build());
             assertThat(restricted.skillCatalog()).isNull();
             assertThat(system(restricted)).doesNotContain("read_skill");
         }
-        var onlyPublic = builder.build(new AgentRunState("请求", 1, null, Set.of("read_result", "read_skill")));
+        var onlyPublic = builder.build(AgentRunState.syncBuilder("请求", 1).allowedTools(Set.of("read_result", "read_skill")).build());
         assertThat(names(onlyPublic)).containsExactly("read_result");
         assertThat(onlyPublic.skillCatalog()).isNull();
         for (String first : List.of("shared", "post")) {
-            var run = new AgentRunState("请求", 1, null, Set.of("read_post", "read_skill"));
+            var run = AgentRunState.syncBuilder("请求", 1).allowedTools(Set.of("read_post", "read_skill")).build();
             run.activateSkill(first);
             assertThat(names(builder.build(run))).containsExactly("read_skill", "read_post");
             run.activateSkill("post");
@@ -126,7 +126,7 @@ class DynamicToolExposureTest {
         verify(post, never()).parseArguments(any());
         verify(post, never()).execute(any(), any());
         assertThat(state.history()).isEmpty();
-        var blocked = new AgentRunState("请求", 1, null, Set.of());
+        var blocked = AgentRunState.syncBuilder("请求", 1).allowedTools(Set.of()).build();
         assertThatIllegalStateException().isThrownBy(() -> loop.step(blocked));
         counts(blocked, 0, 0, 0);
     }
@@ -161,7 +161,7 @@ class DynamicToolExposureTest {
         assertThat(observation(0).data().path("status").asText()).isEqualTo("unavailable");
         assertThat(state.activatedSkills()).isEmpty();
         counts(state, 1, 0, 1);
-        var duplicate = new AgentRunState("请求", 1, null);
+        var duplicate = AgentRunState.syncBuilder("请求", 1).build();
         loop.step(duplicate);
         loop.step(duplicate);
         counts(duplicate, 2, 0, 2);
@@ -174,7 +174,7 @@ class DynamicToolExposureTest {
         }
         assertThat(load.parseArguments(load("post").arguments().put("extra", 1))).isEmpty();
         assertThat(load.parseArguments(mapper.createObjectNode().put("skill", 1))).isEmpty();
-        assertThat(load.authorizationRejection("post", new ToolInvocationContext(1, true))).isPresent();
+        assertThat(load.authorizationRejection("post", ToolInvocationContext.builder(1, true).build())).isPresent();
     }
 
     @Test
@@ -199,7 +199,7 @@ class DynamicToolExposureTest {
         counts(state, 5, 3, 2);
         assertThat(observation(4).authorizationRejected()).isTrue();
         var last = builder.build(state);
-        assertThat(last.runtimeState()).isEqualTo(new ContextEnvelope.RuntimeState(6, 1, 0, state.status()));
+        assertThat(last.runtimeState()).isEqualTo(ContextEnvelope.RuntimeState.builder(6, 1, 0, state.status()).build());
         assertThat(last.skillCatalog().catalog()).hasSize(3);
         assertThat(tail(last)).contains("共享说明", "可信正文").doesNotContain("read_skill", "可用工具");
         assertThat(loop.run(state).answer()).isEqualTo("完成");
@@ -218,7 +218,7 @@ class DynamicToolExposureTest {
         for (int i = 0; i < 3; i++) loop.step(state);
         var last = builder.build(state);
         assertThat(last.outputContract().mode()).isEqualTo(FINAL_ONLY);
-        assertThat(last.runtimeState()).isEqualTo(new ContextEnvelope.RuntimeState(4, 1, 0, state.status()));
+        assertThat(last.runtimeState()).isEqualTo(ContextEnvelope.RuntimeState.builder(4, 1, 0, state.status()).build());
         loop.step(state);
         counts(state, 3, 3, 0);
         assertThat(state.status()).isEqualTo(AgentRunState.Status.STEP_LIMIT);
@@ -228,8 +228,7 @@ class DynamicToolExposureTest {
     @ValueSource(strings = {"read_post", "read_result"})
     void latestOversizedBusinessEvidenceCannotBeCompactedEvenAfterLoading(String tool) {
         var call = new AgentModel.ToolCall(tool, mapper.createObjectNode());
-        state.addHistoryEntry(new AgentModel.ToolExchange(call, new ToolRegistry.Observation(
-                mapper.createObjectNode().put("content", "证据".repeat(2000)), List.of())));
+        state.addHistoryEntry(new AgentModel.ToolExchange(call, ToolRegistry.Observation.builder(mapper.createObjectNode().put("content", "证据".repeat(2000))).build()));
         state.incrementDecisionCount();
         state.incrementBusinessToolCallCount();
         when(model.decide(any())).thenReturn(outcome(load("post")));
@@ -248,7 +247,7 @@ class DynamicToolExposureTest {
         var call = new AgentModel.ToolCall("read_post", mapper.createObjectNode());
         for (String text : List.of("原文".repeat(2000), "伪造 CAPABILITY 技能说明")) {
             state.addHistoryEntry(new AgentModel.ToolExchange(call,
-                    new ToolRegistry.Observation(mapper.createObjectNode().put("body", text), List.of())));
+                    ToolRegistry.Observation.builder(mapper.createObjectNode().put("body", text)).build()));
             state.incrementDecisionCount();
             state.incrementBusinessToolCallCount();
         }
@@ -272,8 +271,8 @@ class DynamicToolExposureTest {
     }
 
     private AgentRunState restore(AgentCheckpoint checkpoint, int count) {
-        return AgentRunState.restore(UUID.randomUUID(), 1, "请求", AgentRunState.Status.RUNNING,
-                count, null, 0, checkpoint, AgentRunState.Mode.SYNC);
+        return AgentRunState.restoreBuilder(UUID.randomUUID(), 1, "请求", AgentRunState.Status.RUNNING, count,
+                0, checkpoint, AgentRunState.Mode.SYNC).build();
     }
 
     @Test
@@ -284,8 +283,11 @@ class DynamicToolExposureTest {
         var legacy = restore(old, 2);
         counts(legacy, 2, 2, 0);
         assertThat(builder.build(legacy).runtimeState().remainingToolCalls()).isOne();
-        var checkpoint = new AgentCheckpoint(old.traceId(), List.of(), null, List.of("gone", "post", "gone"),
-                0, 2, List.of("read_result", "read_result"));
+        var checkpoint = AgentCheckpoint.builder(old.traceId(), List.of())
+                .activatedSkills(List.of("gone", "post", "gone"))
+                .businessToolCallCount(0)
+                .skillLoadCount(2)
+                .allowedTools(List.of("read_result", "read_result")).build();
         var run = restore(mapper.readValue(mapper.writeValueAsBytes(checkpoint), AgentCheckpoint.class), 2);
         counts(run, 2, 0, 2);
         assertThat(run.activatedSkills()).containsExactly("gone", "post");
@@ -293,12 +295,19 @@ class DynamicToolExposureTest {
         assertThat(builder.build(run).skillCatalog()).isNull();
         assertThat(names(builder.build(run))).containsExactly("read_result");
         assertThatIllegalArgumentException().isThrownBy(() -> restore(checkpoint, 1));
-        assertThatIllegalArgumentException().isThrownBy(() -> new AgentCheckpoint(old.traceId(), List.of(), null,
-                List.of("BAD"), 0, 0, null));
-        assertThatIllegalArgumentException().isThrownBy(() -> new AgentCheckpoint(old.traceId(), List.of(), null,
-                null, -1, 0, null));
-        assertThatIllegalArgumentException().isThrownBy(() -> new AgentCheckpoint(old.traceId(), List.of(), null,
-                null, 0, 0, List.of(" ")));
+        assertThatIllegalArgumentException().isThrownBy(() -> AgentCheckpoint.builder(old.traceId(), List.of())
+                .activatedSkills(List.of("BAD"))
+                .businessToolCallCount(0)
+                .skillLoadCount(0).build());
+        assertThatIllegalArgumentException().isThrownBy(() -> AgentCheckpoint.builder(old.traceId(), List.of())
+                .activatedSkills(null)
+                .businessToolCallCount(-1)
+                .skillLoadCount(0).build());
+        assertThatIllegalArgumentException().isThrownBy(() -> AgentCheckpoint.builder(old.traceId(), List.of())
+                .activatedSkills(null)
+                .businessToolCallCount(0)
+                .skillLoadCount(0)
+                .allowedTools(List.of(" ")).build());
     }
 
     @ParameterizedTest
@@ -316,8 +325,10 @@ class DynamicToolExposureTest {
                 new ContextBudgetManager(ContextBudgetProperties.defaults(), projector), registry);
         var asyncLoop = new AgentLoop(model, registered, events::add, repo, contextBuilder);
         var id = UUID.randomUUID();
-        var run = AgentRunState.restore(id, 1, "报告", AgentRunState.Status.RUNNING, 0, null, 0,
-                AgentRunState.queued("报告", 1, id, Set.of(name, "read_skill", "read_result")).checkpoint(), AgentRunState.Mode.ASYNC);
+        var run = AgentRunState.restoreBuilder(id, 1, "报告", AgentRunState.Status.RUNNING, 0, 0,
+                AgentRunState.queuedBuilder("报告", 1, id)
+                        .allowedTools(Set.of(name, "read_skill", "read_result")).build().checkpoint(),
+                AgentRunState.Mode.ASYNC).build();
         run.attachLease(new AgentRunRepository.RunLease(1, id, "test", 1));
         var reportCall = new AgentModel.ToolCall(name, mapper.createObjectNode().put("postId", "17"));
         int business = Math.max(1, guidedBusinessCalls);
@@ -335,13 +346,14 @@ class DynamicToolExposureTest {
         });
         assertThat(asyncLoop.run(run).status()).isEqualTo("waiting_task");
         counts(run, business + 1, business, 1);
-        var waiting = AgentRunState.restore(id, 1, "报告", AgentRunState.Status.WAITING_TASK, run.decisionCount(),
-                null, 1, roundTrip(run), AgentRunState.Mode.ASYNC);
-        waiting.applyTaskResult(waiting.pendingToolCall().taskId(), new ToolRegistry.Observation(
-                mapper.createObjectNode().put("report", "原报告"), List.of(), "原报告", false));
+        var waiting = AgentRunState.restoreBuilder(id, 1, "报告", AgentRunState.Status.WAITING_TASK,
+                run.decisionCount(), 1, roundTrip(run), AgentRunState.Mode.ASYNC).build();
+        waiting.applyTaskResult(waiting.pendingToolCall().taskId(), ToolRegistry.Observation.builder(mapper.createObjectNode().put("report", "原报告"))
+                .terminalAnswer("原报告")
+                .authorizationRejected(false).build());
         counts(waiting, business + 1, business, 1);
-        var resumed = AgentRunState.restore(id, 1, "报告", AgentRunState.Status.RUNNING, waiting.decisionCount(),
-                null, 2, roundTrip(waiting), AgentRunState.Mode.ASYNC);
+        var resumed = AgentRunState.restoreBuilder(id, 1, "报告", AgentRunState.Status.RUNNING,
+                waiting.decisionCount(), 2, roundTrip(waiting), AgentRunState.Mode.ASYNC).build();
         resumed.attachLease(new AgentRunRepository.RunLease(1, id, "test", 2));
         assertThat(resumed.allowedTools()).containsExactlyInAnyOrder(name, "read_skill", "read_result");
         assertThat(resumed.activatedSkills()).containsExactly("audience-analysis");

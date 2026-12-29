@@ -16,7 +16,7 @@ class ConversationPolicyTest {
 
     @Test void anchoredRunWithoutHistoryProviderUsesEmptyLayers() {
         var builder = new AgentContextBuilder(new ToolRegistry(List.of(), mapper));
-        var state = new AgentRunState("追问", 1, null).conversation(UUID.randomUUID(), false);
+        var state = AgentRunState.syncBuilder("追问", 1).conversation(UUID.randomUUID(), false).build();
         state.anchor(new ConversationAnchor(4, 0, null, false));
         assertThat(state.hasReadableHistory()).isTrue();
         assertThat(builder.historyAccess(state)).isNull();
@@ -34,7 +34,8 @@ class ConversationPolicyTest {
         var original = new IllegalStateException("模型异常");
         when(model.decide(any())).thenThrow(original);
         doThrow(new IllegalStateException("清理异常")).when(repo).failSyncRun(any(), anyString());
-        assertThatThrownBy(() -> loop.run("提问", 1, null, UUID.randomUUID(), false)).isSameAs(original);
+        assertThatThrownBy(() -> loop.runSync(AgentLoop.SyncRunRequest.builder("提问", 1)
+                .conversationId(UUID.randomUUID()).build())).isSameAs(original);
         verify(repo).failSyncRun(any(), eq("同步会话运行异常"));
     }
 
@@ -80,7 +81,7 @@ class ConversationPolicyTest {
         var items = node.putArray("items");
         items.addObject().put("postId","2").put("commentId","7");
         items.addObject().put("postId","3").put("commentId","8").put("status","unavailable");
-        var obs = new ToolRegistry.Observation(node,List.of());
+        var obs = ToolRegistry.Observation.builder(node).build();
         Map.of("read_post",READ_POST,"search_post_context",PUBLIC_POST,"get_post_images",PUBLIC_POST,
                 "get_post_metrics",OWNER_PUBLISHED,"list_my_posts",OWNER_PUBLISHED,"search_posts",PUBLIC_POST)
                 .forEach((tool,scope) -> assertThat(ResourceReferenceExtractor.extract(tool,obs))
@@ -104,7 +105,7 @@ class ConversationPolicyTest {
         assertThat(old.conversationAnchor()).isNull();
         assertThat(old.referencedResources()).isEmpty();
         var registry = new ToolRegistry(List.of(tool),mapper);
-        var state = new AgentRunState("继续",1,null);
+        var state = AgentRunState.syncBuilder("继续", 1).build();
         assertThat(new AgentContextBuilder(registry).build(state).toolDefinitions()).isEmpty();
         state.conversation(UUID.randomUUID(),false).anchor(new ConversationAnchor(0,0,null,false));
         assertThat(new AgentContextBuilder(registry).build(state).toolDefinitions()).isEmpty();

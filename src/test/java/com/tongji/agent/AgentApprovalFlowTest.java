@@ -50,7 +50,7 @@ class AgentApprovalFlowTest {
 
     @Test
     void syncModeHidesAndBlocksApprovalTools() {
-        AgentRunState syncState = new AgentRunState("帮我建草稿", 10L, null);
+        AgentRunState syncState = AgentRunState.syncBuilder("帮我建草稿", 10L).build();
         var budget = AgentRunState.ExecutionBudget.remaining(syncState, true);
         var policy = SkillPolicy.resolve(skills, tools.definitions(), syncState, true, budget);
         assertThat(policy.catalog()).isNull();
@@ -58,7 +58,7 @@ class AgentApprovalFlowTest {
 
         // 即使绕过 SkillPolicy 直接调用 ToolRegistry，同步模式也会拒绝执行
         ObjectNode args = mapper.createObjectNode().put("title", "同步草稿");
-        var result = tools.invoke("create_post_draft", args, new ToolInvocationContext(10L, true, AgentRunState.Mode.SYNC));
+        var result = tools.invoke("create_post_draft", args, ToolInvocationContext.builder(10L, true).mode(AgentRunState.Mode.SYNC).build());
         assertThat(result).isPresent();
         assertThat(result.get()).isInstanceOf(com.tongji.agent.tool.ToolResult.Completed.class);
         var completed = (com.tongji.agent.tool.ToolResult.Completed) result.get();
@@ -77,9 +77,9 @@ class AgentApprovalFlowTest {
         AgentLoop loop = new AgentLoop(model, tools, events::add, repository, builder);
 
         UUID runId = UUID.randomUUID();
-        AgentRunState running = AgentRunState.restore(runId, 10L, "帮我新建一篇咖啡草稿",
-                AgentRunState.Status.RUNNING, 0, null, 1,
-                new AgentCheckpoint(UUID.randomUUID(), List.of(), null), AgentRunState.Mode.ASYNC);
+        AgentRunState running = AgentRunState.restoreBuilder(runId, 10L, "帮我新建一篇咖啡草稿", AgentRunState.Status.RUNNING, 0, 1,
+                AgentCheckpoint.builder(UUID.randomUUID(), List.of()).build(),
+                AgentRunState.Mode.ASYNC).build();
         running.attachLease(new AgentRunRepository.RunLease(10L, runId, "worker-1", 1L));
 
         ObjectNode callArgs = mapper.createObjectNode().put("title", "手冲咖啡入门").put("description", "新手必看");
@@ -100,8 +100,8 @@ class AgentApprovalFlowTest {
                 .contains(AgentTraceEvent.Type.TOOL_APPROVAL_REQUIRED, AgentTraceEvent.Type.RUN_WAITING_APPROVAL);
 
         // 检查点序列化/反序列化对称性
-        AgentRunState restored = AgentRunState.restore(runId, 10L, "帮我新建一篇咖啡草稿",
-                running.status(), running.decisionCount(), null, 2, running.checkpoint(), AgentRunState.Mode.ASYNC);
+        AgentRunState restored = AgentRunState.restoreBuilder(runId, 10L, "帮我新建一篇咖啡草稿", running.status(),
+                running.decisionCount(), 2, running.checkpoint(), AgentRunState.Mode.ASYNC).build();
         assertThat(restored.pendingApproval().approvalId()).isEqualTo(running.pendingApproval().approvalId());
     }
 
@@ -114,7 +114,7 @@ class AgentApprovalFlowTest {
         KnowPost mine = KnowPost.builder().id(77L).creatorId(10L).status("draft").title("旧标题").build();
         when(knowPostMapper.findById(77L)).thenReturn(mine);
 
-        var ctx = new ToolInvocationContext(10L, true, AgentRunState.Mode.ASYNC);
+        var ctx = ToolInvocationContext.builder(10L, true).mode(AgentRunState.Mode.ASYNC).build();
         // 不允许通过修改参数切换目标帖子
         assertThatThrownBy(() -> tools.executeApproved("update_post_metadata", originalArgs, otherPostArgs, ctx))
                 .isInstanceOf(ToolRegistry.InvalidApprovalArgumentsException.class);
@@ -134,11 +134,13 @@ class AgentApprovalFlowTest {
         UUID runId = UUID.randomUUID();
         UUID approvalId = UUID.randomUUID();
         var originalCall = new AgentModel.ToolCall("call-2", "update_post_metadata", originalArgs);
-        var state = AgentRunState.restore(runId, 10L, "改标题", AgentRunState.Status.WAITING_APPROVAL, 2, null, 2,
-                new AgentCheckpoint(UUID.randomUUID(), List.of(), null, List.of("content-creation"), 1, 1, null,
-                        null, List.of(), null, null,
-                        new AgentCheckpoint.PendingApproval(approvalId, originalCall, mapper.createObjectNode())),
-                AgentRunState.Mode.ASYNC);
+        var state = AgentRunState.restoreBuilder(runId, 10L, "改标题", AgentRunState.Status.WAITING_APPROVAL, 2, 2,
+                AgentCheckpoint.builder(UUID.randomUUID(), List.of())
+                        .activatedSkills(List.of("content-creation"))
+                        .businessToolCallCount(1)
+                        .skillLoadCount(1)
+                        .pendingApproval(new AgentCheckpoint.PendingApproval(approvalId, originalCall, mapper.createObjectNode())).build(),
+                AgentRunState.Mode.ASYNC).build();
         state.applyApprovalOutcome(approvalId, exec.observation());
         assertThat(state.status()).isEqualTo(AgentRunState.Status.RESUME_PENDING);
         assertThat(state.pendingApproval()).isNull();
@@ -153,7 +155,7 @@ class AgentApprovalFlowTest {
         when(knowPostMapper.findById(77L)).thenReturn(
                 KnowPost.builder().id(77L).creatorId(10L).status("deleted").build());
         var exec = tools.executeApproved("update_post_metadata", args, null,
-                new ToolInvocationContext(10L, true, AgentRunState.Mode.ASYNC));
+                ToolInvocationContext.builder(10L, true).mode(AgentRunState.Mode.ASYNC).build());
         assertThat(exec.executed()).isFalse();
         assertThat(exec.observation().authorizationRejected()).isTrue();
         assertThat(exec.failureMessage()).isEqualTo("执行前权限复查未通过");

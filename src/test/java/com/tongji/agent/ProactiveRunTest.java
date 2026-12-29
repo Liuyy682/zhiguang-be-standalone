@@ -23,22 +23,28 @@ class ProactiveRunTest {
     final UUID id = UUID.randomUUID();
     final ProactiveContext ticket = new ProactiveContext(id, 5L, "进度");
     final AgentModel.ToolCall call = new AgentModel.ToolCall("lookup", mapper.createObjectNode());
-    final AgentRunState queued = AgentRunState.queuedProactive("任务", 1, id, ticket, null);
+    final AgentRunState queued = AgentRunState.queuedBuilder("任务", 1, id).proactiveContext(ticket).build();
 
     AgentRunState running() {
-        return AgentRunState.restore(id, 1, "任务", RUNNING, 0, null, 1, queued.checkpoint(), ASYNC, PROACTIVE_TICKET);
+        return AgentRunState.restoreBuilder(id, 1, "任务", RUNNING, 0, 1, queued.checkpoint(), ASYNC)
+                .triggerSource(PROACTIVE_TICKET).build();
     }
 
     @ParameterizedTest
     @ValueSource(strings={"sync","anchor","guidance","approval","waiting","missing","chat","null"})
     void corruptRestore(String fault) {
         var approval = new AgentCheckpoint.PendingApproval(id, call, mapper.createObjectNode());
-        var cp = new AgentCheckpoint(id, fault.equals("guidance") ? List.of(new AgentModel.UserGuidance("追加")) : List.of(),
-                null, List.of(), 0, 0, null, fault.equals("anchor") ? new ConversationAnchor(1,0,null,false) : null,
-                List.of(), null, null, fault.equals("approval") ? approval : null, fault.equals("missing") ? null : ticket);
-        assertThatIllegalArgumentException().isThrownBy(() -> AgentRunState.restore(id, 1, "任务",
-                Set.of("waiting","approval").contains(fault) ? WAITING_APPROVAL : RUNNING, 0, null, 1, cp,
-                fault.equals("sync") ? SYNC : ASYNC, fault.equals("chat") ? USER_CHAT : fault.equals("null") ? null : PROACTIVE_TICKET));
+        var cp = AgentCheckpoint.builder(id,
+                fault.equals("guidance") ? List.of(new AgentModel.UserGuidance("追加")) : List.of())
+                .businessToolCallCount(0)
+                .skillLoadCount(0)
+                .conversationAnchor(fault.equals("anchor") ? new ConversationAnchor(1,0,null,false) : null)
+                .pendingApproval(fault.equals("approval") ? approval : null)
+                .proactiveContext(fault.equals("missing") ? null : ticket).build();
+        assertThatIllegalArgumentException().isThrownBy(() -> AgentRunState.restoreBuilder(id, 1, "任务",
+                Set.of("waiting","approval").contains(fault) ? WAITING_APPROVAL : RUNNING, 0,
+                1, cp, fault.equals("sync") ? SYNC : ASYNC)
+                .triggerSource(fault.equals("chat") ? USER_CHAT : fault.equals("null") ? null : PROACTIVE_TICKET).build());
     }
 
     @Test void guards() {
@@ -49,17 +55,20 @@ class ProactiveRunTest {
         assertThatIllegalArgumentException().isThrownBy(() -> s.anchor(new ConversationAnchor(1,0,null,false)));
         assertThatIllegalStateException().isThrownBy(() -> s.suspendForApproval(call,id,mapper.createObjectNode()));
         assertThatIllegalArgumentException().isThrownBy(() -> s.addHistoryEntry(new AgentModel.UserGuidance("追加")));
-        assertThatIllegalArgumentException().isThrownBy(() -> AgentRunState.queuedProactive("任务",1,id,null,null));
+        assertThatIllegalArgumentException().isThrownBy(() -> AgentRunState.queuedBuilder("任务", 1, id).proactiveContext(null).build());
         assertThatIllegalArgumentException().isThrownBy(() -> new ProactiveContext(null,1L,null));
         for (Long post : Arrays.asList(null,0L,-1L))
             assertThatIllegalArgumentException().isThrownBy(() -> new ProactiveContext(id,post,null));
         assertThat(new ProactiveContext(id,1L,"  ").progressSummary()).isNull();
         assertThat(new ProactiveContext(id,1L,"a".repeat(2000)).progressSummary()).hasSize(2000);
         assertThatIllegalArgumentException().isThrownBy(() -> new ProactiveContext(id,1L,"a".repeat(2001)));
-        assertThatIllegalArgumentException().isThrownBy(() -> new ToolInvocationContext(1,true,ASYNC,
-                ReportDeadline.unlimited(),id,null,null,null,null));
-        assertThatIllegalArgumentException().isThrownBy(() -> new AgentRunRepository.Task(id,1,id,"lookup",
-                call.arguments(),"owner",1,1,ReportDeadline.unlimited(),null));
+        assertThatIllegalArgumentException().isThrownBy(() -> ToolInvocationContext.builder(1, true)
+                .mode(ASYNC)
+                .deadline(ReportDeadline.unlimited())
+                .runId(id)
+                .triggerSource(null).build());
+        assertThatIllegalArgumentException().isThrownBy(() -> AgentRunRepository.Task.builder(id, 1, id, "lookup", call.arguments(), "owner", 1, 1,
+                ReportDeadline.unlimited()).triggerSource(null).build());
     }
 
     @Test void checkpointCompatibility() throws Exception {
@@ -82,7 +91,9 @@ class ProactiveRunTest {
         var definitions = List.of(new ToolDefinition(writes.getFirst(),"新增",List.of(),true),
                 new ToolDefinition(writes.getLast(),"更新",List.of(),true),
                 new ToolDefinition("read_skill","加载",List.of()),new ToolDefinition("read_post","读取",List.of()));
-        for (var state : List.of(running(), AgentRunState.queuedProactive("任务",1,id,ticket,Set.of()))) {
+        for (var state : List.of(running(), AgentRunState.queuedBuilder("任务", 1, id)
+                .proactiveContext(ticket)
+                .allowedTools(Set.of()).build())) {
             var policy = SkillPolicy.resolve(skills,definitions,state,true,AgentRunState.ExecutionBudget.remaining(state,true));
             assertThat(policy.access()).isEmpty();
             assertThat(policy.catalog() == null || policy.catalog().catalog().isEmpty()).isTrue();
@@ -99,7 +110,11 @@ class ProactiveRunTest {
         when(tool.supportsBackgroundExecution()).thenReturn(background);
         when(tool.parseArguments(any())).thenReturn(Optional.of(new GenerateFeedbackReportTool.Arguments(5L,null)));
         var registry = new ToolRegistry(List.of(tool),mapper);
-        var context = new ToolInvocationContext(1,true,ASYNC,ReportDeadline.unlimited(),id,null,null,null,PROACTIVE_TICKET);
+        var context = ToolInvocationContext.builder(1, true)
+                .mode(ASYNC)
+                .deadline(ReportDeadline.unlimited())
+                .runId(id)
+                .triggerSource(PROACTIVE_TICKET).build();
         var result = (ToolResult.Completed) registry.invoke("write",call.arguments(),context).orElseThrow();
         assertThat(result.observation().authorizationRejected()).isTrue();
         verify(tool,never()).authorizationRejection(any(),any());
@@ -126,8 +141,7 @@ class ProactiveRunTest {
     void projectionAndBudget(int limit) throws Exception {
         var state = running();
         for (int size : List.of(12000,1))
-            state.addHistoryEntry(new AgentModel.ToolExchange(call,new ToolRegistry.Observation(
-                    mapper.createObjectNode().put("description","x".repeat(size)),List.of())));
+            state.addHistoryEntry(new AgentModel.ToolExchange(call,ToolRegistry.Observation.builder(mapper.createObjectNode().put("description","x".repeat(size))).build()));
         var projector = new ContextProjector(mapper);
         var budget = new ContextBudgetProperties(limit+1,1,limit,limit,512,0,0,100);
         var builder = new AgentContextBuilder(new ToolRegistry(List.of(),mapper),new ContextBudgetManager(budget,projector));

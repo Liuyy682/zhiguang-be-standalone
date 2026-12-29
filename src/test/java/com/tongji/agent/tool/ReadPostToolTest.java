@@ -50,7 +50,7 @@ class ReadPostToolTest {
         when(storage.readPostContent("posts/9/content.md"))
                 .thenReturn(new PostContent(PostContentStatus.OK, content, VERSION_1));
 
-        var first = tool.execute(new ReadPostTool.Arguments(9L, null), new ToolInvocationContext(21L, true));
+        var first = tool.execute(new ReadPostTool.Arguments(9L, null), ToolInvocationContext.builder(21L, true).build());
         assertThat(first.status()).isEqualTo("ok");
         assertThat(first.title()).isEqualTo("标题");
         assertThat(first.content()).isEqualTo("🙂".repeat(8000));
@@ -60,7 +60,7 @@ class ReadPostToolTest {
 
         ObjectNode nextArgs = args("9").put("cursor", first.nextCursor());
         var parsed = tool.parseArguments(nextArgs).orElseThrow();
-        var second = tool.execute(parsed, new ToolInvocationContext(21L, true));
+        var second = tool.execute(parsed, ToolInvocationContext.builder(21L, true).build());
         assertThat(second.content()).isEqualTo("é尾");
         assertThat(second.startOffset()).isEqualTo(8000);
         assertThat(second.endOffset()).isEqualTo(8003);
@@ -80,7 +80,7 @@ class ReadPostToolTest {
             long ownerId, String status, String visible, String key, String expectedStatus) {
         when(knowPostMapper.findById(1L)).thenReturn(post(ownerId, status, visible, key));
 
-        var result = tool.execute(new ReadPostTool.Arguments(1L, null), new ToolInvocationContext(21L, true));
+        var result = tool.execute(new ReadPostTool.Arguments(1L, null), ToolInvocationContext.builder(21L, true).build());
 
         assertThat(result.status()).isEqualTo(expectedStatus);
         assertNullContent(result);
@@ -95,7 +95,7 @@ class ReadPostToolTest {
         when(storage.readPostContent("posts/9/content")).thenReturn(
                 new PostContent(PostContentStatus.OK, "原正文".repeat(3000), VERSION_1),
                 new PostContent(PostContentStatus.OK, "正文已改", VERSION_2));
-        var reader = new ToolInvocationContext(21L, true);
+        var reader = ToolInvocationContext.builder(21L, true).build();
         var first = tool.execute(new ReadPostTool.Arguments(9L, null), reader);
         var cursorArgs = tool.parseArguments(args("9").put("cursor", first.nextCursor())).orElseThrow();
 
@@ -105,7 +105,7 @@ class ReadPostToolTest {
         verify(storage).readPostContent("posts/9/content");
         verifyNoMoreInteractions(storage);
 
-        var changed = tool.execute(cursorArgs, new ToolInvocationContext(9L, true));
+        var changed = tool.execute(cursorArgs, ToolInvocationContext.builder(9L, true).build());
         assertThat(changed.status()).isEqualTo("content_changed");
         assertNullContent(changed);
     }
@@ -117,7 +117,7 @@ class ReadPostToolTest {
         when(knowPostMapper.findById(9L)).thenReturn(post(9L, "published", "public", "posts/9/content"));
         when(storage.readPostContent("posts/9/content")).thenReturn(new PostContent(storageStatus, null, null));
 
-        var observation = tool.execute(new ReadPostTool.Arguments(9L, null), new ToolInvocationContext(9L, true));
+        var observation = tool.execute(new ReadPostTool.Arguments(9L, null), ToolInvocationContext.builder(9L, true).build());
 
         assertThat(observation.status()).isEqualTo(expectedStatus);
         assertNullContent(observation);
@@ -130,7 +130,7 @@ class ReadPostToolTest {
                 new PostContent(PostContentStatus.OK, "x", VERSION_1));
 
         var observation = tool.execute(tool.parseArguments(args("9").put("cursor", cursor(9, VERSION_1, 8000))).orElseThrow(),
-                new ToolInvocationContext(9L, true));
+                ToolInvocationContext.builder(9L, true).build());
 
         assertThat(observation.status()).isEqualTo("invalid_cursor");
         assertNullContent(observation);

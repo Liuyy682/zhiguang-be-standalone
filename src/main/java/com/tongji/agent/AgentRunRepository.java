@@ -119,27 +119,110 @@ public interface AgentRunRepository {
     record FinishedTask(long userId, UUID runId, long version, UUID taskId, String toolName,
                         String status, ObjectNode result, boolean timedOut) {}
 
+    /** 已领取的后台任务，携带执行期限与原运行来源。 */
     record Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
                 String leaseOwner, long fence, int attempts, ReportDeadline deadline, AgentRunState.TriggerSource triggerSource) {
         public Task { if (triggerSource == null) throw new IllegalArgumentException("运行来源不能为空"); }
 
-        public Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
-                    String leaseOwner, long fence, int attempts, ReportDeadline deadline) {
-            this(taskId, userId, runId, toolName, input, leaseOwner, fence, attempts, deadline,
-                    AgentRunState.TriggerSource.USER_CHAT);
+        public static Builder builder(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
+                                      String leaseOwner, long fence, int attempts, ReportDeadline deadline) {
+            return new Builder(taskId, userId, runId, toolName, input, leaseOwner, fence, attempts, deadline);
+        }
+
+        public static final class Builder {
+            private final UUID taskId;
+            private final long userId;
+            private final UUID runId;
+            private final String toolName;
+            private final ObjectNode input;
+            private final String leaseOwner;
+            private final long fence;
+            private final int attempts;
+            private final ReportDeadline deadline;
+            private AgentRunState.TriggerSource triggerSource = AgentRunState.TriggerSource.USER_CHAT;
+
+            private Builder(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
+                                      String leaseOwner, long fence, int attempts, ReportDeadline deadline) {
+                this.taskId = taskId;
+                this.userId = userId;
+                this.runId = runId;
+                this.toolName = toolName;
+                this.input = input;
+                this.leaseOwner = leaseOwner;
+                this.fence = fence;
+                this.attempts = attempts;
+                this.deadline = deadline;
+            }
+
+            public Builder triggerSource(AgentRunState.TriggerSource triggerSource) {
+                this.triggerSource = triggerSource;
+                return this;
+            }
+
+            public Task build() {
+                return new Task(taskId, userId, runId, toolName, input, leaseOwner, fence, attempts, deadline, triggerSource);
+            }
         }
     }
 
+    /** 对外查询的运行快照，保留历史响应字段。 */
     record Snapshot(UUID runId, String status, String answer, String errorMessage,
                     TaskView task, List<UUID> unappliedGuidanceIds,
                     @JsonInclude(JsonInclude.Include.NON_NULL) UUID conversationId,
                     @JsonInclude(JsonInclude.Include.NON_NULL) ApprovalView approval) {
-        public Snapshot(UUID id, String status, String answer, String error, TaskView task, List<UUID> ids) {
-            this(id, status, answer, error, task, ids, null, null);
+
+        public static Builder builder(UUID runId, String status) {
+            return new Builder(runId, status);
         }
-        public Snapshot(UUID id, String status, String answer, String error, TaskView task, List<UUID> ids,
-                        UUID conversationId) {
-            this(id, status, answer, error, task, ids, conversationId, null);
+
+        public static final class Builder {
+            private final UUID runId;
+            private final String status;
+            private String answer = null;
+            private String errorMessage = null;
+            private TaskView task = null;
+            private List<UUID> unappliedGuidanceIds = List.of();
+            private UUID conversationId = null;
+            private ApprovalView approval = null;
+
+            private Builder(UUID runId, String status) {
+                this.runId = runId;
+                this.status = status;
+            }
+
+            public Builder answer(String answer) {
+                this.answer = answer;
+                return this;
+            }
+
+            public Builder errorMessage(String errorMessage) {
+                this.errorMessage = errorMessage;
+                return this;
+            }
+
+            public Builder task(TaskView task) {
+                this.task = task;
+                return this;
+            }
+
+            public Builder unappliedGuidanceIds(List<UUID> unappliedGuidanceIds) {
+                this.unappliedGuidanceIds = unappliedGuidanceIds;
+                return this;
+            }
+
+            public Builder conversationId(UUID conversationId) {
+                this.conversationId = conversationId;
+                return this;
+            }
+
+            public Builder approval(ApprovalView approval) {
+                this.approval = approval;
+                return this;
+            }
+
+            public Snapshot build() {
+                return new Snapshot(runId, status, answer, errorMessage, task, unappliedGuidanceIds, conversationId, approval);
+            }
         }
     }
 

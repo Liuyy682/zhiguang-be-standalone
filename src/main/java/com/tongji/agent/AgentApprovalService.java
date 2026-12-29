@@ -46,8 +46,10 @@ public class AgentApprovalService {
             throw new IllegalArgumentException("拒绝审批时不能指定 modifiedArguments");
         }
         String normalizedReason = normalizeReason(reason);
-        ToolInvocationContext context = new ToolInvocationContext(
-                userId, true, AgentRunState.Mode.ASYNC, ReportDeadline.unlimited(), runId, null);
+        ToolInvocationContext context = ToolInvocationContext.builder(userId, true)
+                .mode(AgentRunState.Mode.ASYNC)
+                .deadline(ReportDeadline.unlimited())
+                .runId(runId).build();
         return repository.resolveApproval(
                 userId, runId, approvalId, decision, normalizedReason, modifiedArguments,
                 (toolName, originalArgs, modifiedArgs) ->

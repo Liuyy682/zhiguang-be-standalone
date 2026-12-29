@@ -19,7 +19,7 @@ class ContextBudgetManagerTest {
     private final ObjectMapper mapper = new ObjectMapper();
     private final ContextProjector projector = new ContextProjector(mapper);
     private final ToolRegistry tools = new ToolRegistry(List.of(new ReadResultTool()), mapper);
-    private final AgentRunState state = new AgentRunState("问题", 1, null);
+    private final AgentRunState state = AgentRunState.syncBuilder("问题", 1).build();
 
     private ContextEnvelope build(long total, long history, long results, int images, int threshold) {
         var budget = new ContextBudgetProperties(total + 1, 1, history, results, threshold, images, 100, 1);
@@ -32,7 +32,7 @@ class ContextBudgetManagerTest {
 
     private ToolExchange exchange(String tool, String content, Image... images) {
         var data = mapper.createObjectNode().put("status", "ok").put("content", content);
-        return new ToolExchange(new ToolCall(tool, mapper.createObjectNode()), new ToolRegistry.Observation(data, List.of(images)));
+        return new ToolExchange(new ToolCall(tool, mapper.createObjectNode()), ToolRegistry.Observation.builder(data).images(List.of(images)).build());
     }
 
     private ObjectNode data(ContextEnvelope context, int i) {
@@ -75,8 +75,9 @@ class ContextBudgetManagerTest {
         state.addHistoryEntry(original);
         state.addHistoryEntry(exchange("read_post", "b".repeat(900), image));
         state.addHistoryEntry(exchange("read_post", "a".repeat(900), new Image(1, "https://b")));
-        state.addHistoryEntry(new ToolExchange(original.toolCall(), new ToolRegistry.Observation(
-                original.observation().data(), List.of(image), null, true)));
+        state.addHistoryEntry(new ToolExchange(original.toolCall(), ToolRegistry.Observation.builder(original.observation().data())
+                .images(List.of(image))
+                .authorizationRejected(true).build()));
         state.addHistoryEntry(new ToolExchange(new ToolCall("read_post", mapper.createObjectNode().put("id", 1)),
                 original.observation()));
         state.addHistoryEntry(new UserGuidance("重新查询"));

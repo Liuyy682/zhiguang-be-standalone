@@ -113,7 +113,7 @@ class ConversationIntegrationTest {
     }
 
     AgentRunState start(String question) {
-        var state = new AgentRunState(question,user,null).conversation(id,false);
+        var state = AgentRunState.syncBuilder(question, user).conversation(id,false).build();
         repo.create(state);
         return state;
     }
@@ -170,7 +170,7 @@ class ConversationIntegrationTest {
         repo.complete(limit);
         assertThat(messages()).containsExactly("历史","仅A可见");
         doThrow(new IllegalStateException("决策失败")).when(model).decide(any());
-        assertThatThrownBy(() -> loop.run("异常",user,null,id,false)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> loop.runSync(AgentLoop.SyncRunRequest.builder("异常", user).conversationId(id).build())).isInstanceOf(IllegalStateException.class);
         assertThat(column("active_run_id")).isNull();
         verifyNoInteractions(client);
     }
@@ -231,7 +231,11 @@ class ConversationIntegrationTest {
     }
 
     ToolRegistry.Observation invoke(AgentRunState s,long uid,ObjectNode args) {
-        var ctx = new ToolInvocationContext(uid,true,s.mode(),ReportDeadline.unlimited(),s.runId(),null,null,builder.historyAccess(s));
+        var ctx = ToolInvocationContext.builder(uid, true)
+                .mode(s.mode())
+                .deadline(ReportDeadline.unlimited())
+                .runId(s.runId())
+                .historyAccess(builder.historyAccess(s)).build();
         return ((ToolResult.Completed)tools.invoke("read_history",args,ctx).orElseThrow()).observation();
     }
 
@@ -319,7 +323,7 @@ class ConversationIntegrationTest {
         assertThat(messages()).isEmpty();
         assertThat(column("active_run_id")).isEqualTo(s.runId().toString());
         repo.failSyncRun(s,"回滚");
-        var queued = AgentRunState.queued("过期",user,UUID.randomUUID()).conversation(id,false);
+        var queued = AgentRunState.queuedBuilder("过期", user, UUID.randomUUID()).conversation(id,false).build();
         repo.create(queued);
         var worker = claim(queued.runId());
         jdbc.update("UPDATE agent_run SET lease_until=NOW(3) WHERE user_id=? AND run_id=?",user,worker.runId().toString());
@@ -356,7 +360,7 @@ class ConversationIntegrationTest {
     }
 
     private void resumeReport(boolean revoke, boolean revokeAfterCheck) {
-        var queued = AgentRunState.queued("反馈",user,UUID.randomUUID()).conversation(id,false);
+        var queued = AgentRunState.queuedBuilder("反馈", user, UUID.randomUUID()).conversation(id,false).build();
         repo.create(queued);
         var worker = claim(queued.runId());
         var call = new AgentModel.ToolCall("generate_feedback_report",mapper.createObjectNode().put("postId","123"));
@@ -426,14 +430,19 @@ class ConversationIntegrationTest {
         post.setCreatorId(user+1);
         var a = start("内容");
         var data = mapper.createObjectNode().put("postId","123").put("content","不可泄露").put("status","ok");
-        var observation = new ToolRegistry.Observation(data,List.of(new PostImagesTool.Image(1,"https://test.invalid/p.jpg")));
+        var observation = ToolRegistry.Observation.builder(data)
+                .images(List.of(new PostImagesTool.Image(1,"https://test.invalid/p.jpg"))).build();
         var exchange = new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post",mapper.createObjectNode()),observation);
         a.observe("read_post",observation);
         a.addHistoryEntry(exchange);
         repo.saveCheckpoint(a);
         var persisted = repo.load(user,a.runId()).orElseThrow();
         var evidence = builder.evidence(persisted);
-        var ctx = new ToolInvocationContext(user,true,a.mode(),ReportDeadline.unlimited(),a.runId(),evidence);
+        var ctx = ToolInvocationContext.builder(user, true)
+                .mode(a.mode())
+                .deadline(ReportDeadline.unlimited())
+                .runId(a.runId())
+                .evidenceAccess(evidence).build();
         var args = mapper.createObjectNode().put("resultId","result_01");
         var read = ((ToolResult.Completed)tools.invoke("read_result",args,ctx).orElseThrow()).observation();
         assertThat(read.data().toString()).contains("不可泄露");
