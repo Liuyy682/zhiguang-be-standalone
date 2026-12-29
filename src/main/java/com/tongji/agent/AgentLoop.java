@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentModel;
 import com.tongji.agent.context.ContextBudgetExceededException;
 import com.tongji.agent.context.AgentContextBuilder;
 import com.tongji.agent.context.ContextEnvelope;

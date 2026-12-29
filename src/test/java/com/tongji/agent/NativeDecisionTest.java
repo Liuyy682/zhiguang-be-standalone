@@ -1,5 +1,9 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentCompletionClient;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.model.AgentReportClient;
+import com.tongji.agent.model.AgentVisionClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -54,7 +58,7 @@ class NativeDecisionTest {
                 beans.getBeanProvider(RestClient.Builder.class), new DefaultResponseErrorHandler());
         model = new AgentModel(new AgentCompletionClient(client, mock(AgentReportClient.class)), mapper, projector);
         when(registry.definitions()).thenReturn(List.of(new ToolDefinition("read_post", "读取", List.of())));
-        loop = loop(new AgentContextBuilder(registry));
+        loop = loop(AgentContextBuilder.builder(registry).build());
     }
 
     private AgentLoop loop(AgentContextBuilder builder) {
@@ -208,7 +212,8 @@ class NativeDecisionTest {
                 new ToolDefinition("read_post", "读取", List.of()), new ToolDefinition("get_post_images", "图片", List.of())));
         when(registry.invoke(any(), any(), any())).thenAnswer(invocation -> Optional.of(new ToolResult.Completed(
                 observation("get_post_images".equals(invocation.getArgument(0))))));
-        var builder = new AgentContextBuilder(registry, new ContextBudgetManager(ContextBudgetProperties.defaults(), projector), skills);
+        var builder = AgentContextBuilder.builder(registry)
+                .budgetManager(new ContextBudgetManager(ContextBudgetProperties.defaults(), projector)).skills(skills).build();
         expect(action("load1", "read_skill", "{\"skill\":\"post\"}"));
         expect(action("load2", "read_skill", "{\"skill\":\"body\"}"));
         expect(action("first", "read_post", "{}"));
@@ -298,11 +303,12 @@ class NativeDecisionTest {
         var state = state(false);
         state.addHistoryEntry(exchange("prefix", false));
         state.addHistoryEntry(exchange("picture", true));
-        var builder = new AgentContextBuilder(registry);
+        var builder = AgentContextBuilder.builder(registry).build();
         var before = builder.build(state);
         state.addHistoryEntry(exchange("latest", false));
-        var tight = new AgentContextBuilder(registry, new ContextBudgetManager(
-                new ContextBudgetProperties(60000, 1, 40000, 30000, 500, 0, 0, 100), projector));
+        var tight = AgentContextBuilder.builder(registry)
+                .budgetManager(new ContextBudgetManager(
+                new ContextBudgetProperties(60000, 1, 40000, 30000, 500, 0, 0, 100), projector)).build();
         var after = tight.build(state);
         assertThat(after.budgetSummary().pruningReasons()).contains("PRUNE_HISTORICAL_IMAGES");
         assertThat(after.imageCount()).isZero();
@@ -344,7 +350,7 @@ class NativeDecisionTest {
         var restored = AgentRunState.restoreBuilder(state.runId(), 1, state.message(),
                 AgentRunState.Status.WAITING_TASK, 2, 1, checkpoint, AgentRunState.Mode.ASYNC).build();
         restored.applyTaskResult(task, observation(false));
-        var context = new AgentContextBuilder(registry).build(restored);
+        var context = AgentContextBuilder.builder(registry).build().build(restored);
         expect(response("stop", "完成"));
         model.decide(context);
         server.verify();
@@ -360,7 +366,7 @@ class NativeDecisionTest {
         state.addHistoryEntry(exchange(null, false));
         state.addHistoryEntry(exchange("legacy_call_01", false));
         state.addHistoryEntry(exchange("legacy_call_01_1", false));
-        var builder = new AgentContextBuilder(registry);
+        var builder = AgentContextBuilder.builder(registry).build();
         for (int i = 0; i < 2; i++) {
             assertThat(projector.project(builder.build(state)).input().findValuesAsText("tool_call_id"))
                     .containsExactly("legacy_call_01_2", "legacy_call_01", "legacy_call_01_1");
@@ -377,8 +383,9 @@ class NativeDecisionTest {
             exchange.observation().data().put("content", "正文".repeat(500));
             state.addHistoryEntry(exchange);
         }
-        var tight = new AgentContextBuilder(registry, new ContextBudgetManager(
-                new ContextBudgetProperties(60000, 1, 40000, 4000, 500, 20, 100, 100), projector));
+        var tight = AgentContextBuilder.builder(registry)
+                .budgetManager(new ContextBudgetManager(
+                new ContextBudgetProperties(60000, 1, 40000, 4000, 500, 20, 100, 100), projector)).build();
         var compact = tight.build(state);
         assertThat(compact.budgetSummary().pruningReasons()).containsExactly("DEDUP_TOOL_RESULTS");
         expect(response("stop", "完成"));

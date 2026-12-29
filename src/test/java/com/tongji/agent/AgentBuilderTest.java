@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentModel;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.tool.ToolInvocationContext;
 import com.tongji.agent.tool.ToolRegistry;

@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentModel;
+
 import static com.tongji.agent.DecisionFixtures.outcome;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -44,7 +46,7 @@ class AgentCheckpointRecoveryTest {
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        repository = new JdbcAgentRunRepository(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5));
+        repository = JdbcAgentRunRepository.builder(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5)).build();
     }
 
     private final UUID runId = UUID.randomUUID();
@@ -80,11 +82,11 @@ class AgentCheckpointRecoveryTest {
         var model = mock(AgentModel.class);
         when(model.decide(matchingContext(state.message()))).thenReturn(outcome(post), outcome(comments))
                 .thenThrow(new IllegalStateException("模型不可用"));
-        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
+        var loop = new AgentLoop(model, tools, event -> { }, repository, AgentContextBuilder.builder(tools).build());
         assertThatThrownBy(() -> loop.run(state)).hasMessage("模型不可用");
 
-        var fresh = new JdbcAgentRunRepository(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper(),
-                new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5));
+        var fresh = JdbcAgentRunRepository.builder(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper(),
+                new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5)).build();
         var restored = fresh.load(USER_ID, runId).orElseThrow();
         assertThat(restored.run()).isNull();
         assertThat(restored.traceId()).isEqualTo(state.traceId());
@@ -94,7 +96,7 @@ class AgentCheckpointRecoveryTest {
                 new AgentModel.ToolExchange(comments, replies));
         var next = mock(AgentModel.class);
         when(next.decide(matchingContext("分析帖子", history))).thenReturn(outcome(new AgentModel.FinalAnswer("分析完成")));
-        var resumed = new AgentLoop(next, tools, event -> { }, fresh, new AgentContextBuilder(tools));
+        var resumed = new AgentLoop(next, tools, event -> { }, fresh, AgentContextBuilder.builder(tools).build());
         var result = resumed.run(restored);
         var completed = fresh.load(USER_ID, runId).orElseThrow();
         assertThat(completed.status()).isEqualTo(AgentRunState.Status.COMPLETED);
@@ -161,7 +163,7 @@ class AgentCheckpointRecoveryTest {
                 .thenReturn(Optional.of(new ToolResult.Completed(
                         ToolRegistry.Observation.builder(JsonNodeFactory.instance.objectNode()).build())));
 
-        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
+        var loop = new AgentLoop(model, tools, event -> { }, repository, AgentContextBuilder.builder(tools).build());
         loop.step(state);
         loop.run(repository.load(USER_ID, runId).orElseThrow());
 
@@ -186,7 +188,7 @@ class AgentCheckpointRecoveryTest {
         ToolRegistry checkpointTools = mock(ToolRegistry.class);
         when(checkpointTools.definitions()).thenReturn(List.of(new com.tongji.agent.tool.ToolDefinition("read_post", "读取", List.of())));
         when(model.decide(matchingContext("终态"))).thenReturn(outcome(new AgentModel.FinalAnswer("结束")));
-        new AgentLoop(model, checkpointTools, event -> { }, repository, new AgentContextBuilder(checkpointTools)).step(state);
+        new AgentLoop(model, checkpointTools, event -> { }, repository, AgentContextBuilder.builder(checkpointTools).build()).step(state);
         AgentRunState completed = repository.load(USER_ID, runId).orElseThrow();
         assertThat(completed.status()).isEqualTo(AgentRunState.Status.COMPLETED);
         assertThat(completed.answer()).isEqualTo("结束");

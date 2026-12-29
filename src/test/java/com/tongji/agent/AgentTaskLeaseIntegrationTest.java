@@ -1,5 +1,6 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentModel;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.tool.ToolRegistry;
 import org.junit.jupiter.api.AfterEach;
@@ -31,8 +32,8 @@ class AgentTaskLeaseIntegrationTest {
     void connectWhenConfigured() {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
-        repository = new JdbcAgentRunRepository(jdbc, mapper,
-                new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5));
+        repository = JdbcAgentRunRepository.builder(jdbc, mapper,
+                new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5)).build();
     }
 
     @AfterEach

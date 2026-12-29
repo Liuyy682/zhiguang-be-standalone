@@ -1,13 +1,14 @@
 package com.tongji.agent.tool;
 
+import com.tongji.agent.model.AgentModel;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.AgentCompletionClient;
-import com.tongji.agent.AgentCompletionClient.FeedbackCompletion;
+import com.tongji.agent.model.AgentCompletionClient;
+import com.tongji.agent.model.AgentCompletionClient.FeedbackCompletion;
 import com.tongji.knowpost.comment.PostCommentService;
 import com.tongji.knowpost.comment.PostCommentService.Comment;
 import com.tongji.knowpost.comment.PostCommentService.PageRequest;
@@ -490,4 +491,44 @@ public class GenerateFeedbackReportTool implements AgentTool<GenerateFeedbackRep
     private record Draft(String commentId, String text) { }
 
     private record StructuredReport(List<Topic> topics, List<Suggestion> suggestions, List<Draft> drafts) { }
+
+    @Override
+    public Optional<ToolRegistry.Observation> findReusableObservation(
+            Arguments requested, List<AgentModel.HistoryEntry> history) {
+        String postId = Long.toString(requested.postId());
+        for (var entry : history) {
+            if (!(entry instanceof AgentModel.ToolExchange exchange)
+                    || !"generate_feedback_report".equals(exchange.toolCall().name())) continue;
+            var observation = exchange.observation();
+            var data = observation.data();
+            String status = data.path("status").textValue();
+            if (!observation.authorizationRejected() && postId.equals(data.path("postId").textValue())
+                    && ("ok".equals(status) || "degraded".equals(status))) {
+                // 复用时交还模型结合新指令推理，不直接交付旧报告。
+                return Optional.of(ToolRegistry.Observation.builder(data.deepCopy())
+                        .images(observation.images()).build());
+            }
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<RestoredBackgroundObservation<Observation>> restoreBackgroundObservation(ObjectNode result) {
+        String postId = result.path("postId").textValue();
+        String status = result.path("status").textValue();
+        String report = result.path("report").textValue();
+        if (postId == null || !postId.matches("[1-9][0-9]{0,18}")
+                || !("ok".equals(status) || "degraded".equals(status) || "unavailable".equals(status))
+                || report == null || report.isBlank()) {
+            return Optional.empty();
+        }
+        if (result.has("commentIds") && !result.get("commentIds").isArray()) return Optional.empty();
+        var ids = new ArrayList<String>();
+        for (var id : result.path("commentIds")) {
+            if (!id.asText().matches("[1-9][0-9]{0,18}") || id.asLong() <= 0) return Optional.empty();
+            ids.add(id.asText());
+        }
+        var observation = new Observation(postId, status, report, ids);
+        return Optional.of(new RestoredBackgroundObservation<>(observation, "unavailable".equals(status)));
+    }
 }

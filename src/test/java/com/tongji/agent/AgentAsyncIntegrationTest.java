@@ -1,5 +1,8 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentCompletionClient;
+import com.tongji.agent.model.AgentModel;
+
 import static com.tongji.agent.DecisionFixtures.outcome;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -71,7 +74,7 @@ class AgentAsyncIntegrationTest {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
         taskProperties = new AgentTaskProperties(3, 1, 3, 10, 3, 1, 3, 300, 90, 5);
-        repository = new JdbcAgentRunRepository(jdbc, mapper, taskProperties);
+        repository = JdbcAgentRunRepository.builder(jdbc, mapper, taskProperties).build();
         runExecutor = executor("agent-run-test-");
         taskExecutor = executor("agent-task-test-");
         leaseScheduler = new ThreadPoolTaskScheduler();
@@ -150,7 +153,8 @@ class AgentAsyncIntegrationTest {
                 List.of(call.name()), "生成反馈报告")), java.util.Set.of("read_skill"));
         var tools = new ToolRegistry(List.of(report, new ReadSkillTool(skills)), mapper);
         var manager = new ContextBudgetManager(ContextBudgetProperties.defaults(), new ContextProjector(mapper));
-        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools, manager, skills));
+        var loop = new AgentLoop(model, tools, event -> { }, repository, AgentContextBuilder.builder(tools)
+                .budgetManager(manager).skills(skills).build());
         var scheduler = scheduler(repository, loop, report);
         var resumeScheduler = new AgentResumeScheduler(repository, tools);
 
@@ -264,7 +268,7 @@ class AgentAsyncIntegrationTest {
         when(model.decide(matchingContext("普通请求", history))).thenReturn(outcome(new AgentModel.FinalAnswer("完成")));
         var candidate = fresh.runnableRuns(10).stream().filter(run -> run.runId().equals(id)).findFirst().orElseThrow();
         var state = fresh.claimRun(candidate, "history-test-worker").orElseThrow().state();
-        new AgentLoop(model, freshTools, event -> {}, fresh, new AgentContextBuilder(freshTools)).run(state);
+        new AgentLoop(model, freshTools, event -> {}, fresh, AgentContextBuilder.builder(freshTools).build()).run(state);
         assertThat(snapshot(id).unappliedGuidanceIds()).isEmpty();
         assertThat(repository.load(USER_ID, id).orElseThrow().history()).isEqualTo(history);
     }
@@ -430,7 +434,7 @@ class AgentAsyncIntegrationTest {
         // 模拟新调度器领取后宕机，租约过期后由运行调度器直接交付后台结果。
         expireRunLease(claimedRunId);
         var model = mock(AgentModel.class);
-        var loop = new AgentLoop(model, tools, event -> { }, afterBackfillRestart, new AgentContextBuilder(tools));
+        var loop = new AgentLoop(model, tools, event -> { }, afterBackfillRestart, AgentContextBuilder.builder(tools).build());
         var scheduler = scheduler(afterBackfillRestart, loop, report);
         await(() -> {
             scheduler.pollRuns();
@@ -457,7 +461,7 @@ class AgentAsyncIntegrationTest {
             expireRunLease(id);
             return outcome(new AgentModel.ToolCall("read_post", mapper.createObjectNode().put("postId", "17")));
         }).thenReturn(outcome(new AgentModel.FinalAnswer("已恢复")));
-        var scheduler = scheduler(repository, new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools)),
+        var scheduler = scheduler(repository, new AgentLoop(model, tools, event -> { }, repository, AgentContextBuilder.builder(tools).build()),
                 mock(GenerateFeedbackReportTool.class));
         scheduler.pollRuns();
         await(() -> "running".equals(snapshot(id).status()) && runExecutor.getActiveCount() == 0);
@@ -493,7 +497,7 @@ class AgentAsyncIntegrationTest {
         when(tools.definitions()).thenReturn(List.of(new ToolDefinition("read_post", "读取正文", List.of())));
         when(tools.invoke(eq(call.name()), any(), any(), anyList())).thenReturn(Optional.of(
                 new ToolResult.Completed(ToolRegistry.Observation.builder(mapper.createObjectNode().put("title", "正文")).build())));
-        var loop = new AgentLoop(model, tools, event -> { }, repository, new AgentContextBuilder(tools));
+        var loop = new AgentLoop(model, tools, event -> { }, repository, AgentContextBuilder.builder(tools).build());
 
         assertThatThrownBy(() -> loop.resume(claimed.state())).hasMessage("模拟保存新进度后中断");
         expireRunLease(runId);
@@ -527,7 +531,7 @@ class AgentAsyncIntegrationTest {
                 return super.update(sql, args);
             }
         };
-        return new JdbcAgentRunRepository(controlled, mapper, taskProperties);
+        return JdbcAgentRunRepository.builder(controlled, mapper, taskProperties).build();
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -582,7 +586,7 @@ class AgentAsyncIntegrationTest {
             var model = mock(AgentModel.class);
             when(model.decide(matchingContext("生成报告"))).thenReturn(outcome(new AgentModel.FinalAnswer("已应用追加要求")));
             var tools = mock(ToolRegistry.class);
-            var loop = new AgentLoop(model, tools, event -> {}, repository, new AgentContextBuilder(tools));
+            var loop = new AgentLoop(model, tools, event -> {}, repository, AgentContextBuilder.builder(tools).build());
             assertThat(loop.run(state).answer()).isEqualTo("已应用追加要求");
             assertThat(repository.load(USER_ID, id).orElseThrow().history()).endsWith(new AgentModel.UserGuidance("追加要求"));
         } else {
@@ -635,6 +639,8 @@ class AgentAsyncIntegrationTest {
 
     private GenerateFeedbackReportTool reportWithTerminalAnswer() {
         var report = mock(GenerateFeedbackReportTool.class);
+        when(report.restoreBackgroundObservation(any())).thenCallRealMethod();
+        when(report.findReusableObservation(any(), anyList())).thenCallRealMethod();
         when(report.definition()).thenReturn(new ToolDefinition(
                 "generate_feedback_report", "生成报告", List.of()));
         when(report.terminalAnswer(any())).thenAnswer(invocation ->
@@ -687,7 +693,7 @@ class AgentAsyncIntegrationTest {
         var report = reportWithTerminalAnswer();
         var tools = new ToolRegistry(List.of(report), mapper);
         var loop = new AgentLoop(mock(AgentModel.class), tools, event -> { }, afterRestart,
-                new AgentContextBuilder(tools));
+                AgentContextBuilder.builder(tools).build());
         scheduler(afterRestart, loop, report).pollRuns();
         await(() -> "completed".equals(snapshot(id).status()));
         assertThat(snapshot(id).answer()).isEqualTo("后台报告直接交付");
@@ -714,8 +720,8 @@ class AgentAsyncIntegrationTest {
     }
 
     private JdbcAgentRunRepository freshRepository() {
-        return new JdbcAgentRunRepository(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper(),
-                taskProperties);
+        return JdbcAgentRunRepository.builder(new JdbcTemplate(new DriverManagerDataSource(URL)), new ObjectMapper(),
+                taskProperties).build();
     }
 
     private AgentScheduler scheduler(AgentRunRepository runs, AgentLoop loop, GenerateFeedbackReportTool report) {

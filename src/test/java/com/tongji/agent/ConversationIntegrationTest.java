@@ -1,5 +1,19 @@
 package com.tongji.agent;
 
+import com.tongji.agent.conversation.SummaryTestAccess;
+import com.tongji.agent.conversation.AgentConversationController;
+import com.tongji.agent.conversation.AgentConversationProperties;
+import com.tongji.agent.conversation.AgentSummaryClient;
+import com.tongji.agent.conversation.AgentSummaryScheduler;
+import com.tongji.agent.conversation.AgentSummaryService;
+import com.tongji.agent.conversation.ConversationBusyException;
+import com.tongji.agent.conversation.ConversationHistory;
+import com.tongji.agent.model.AgentCompletionClient;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.AccessScope;
+import com.tongji.agent.security.AgentCommentAccessChecker;
+import com.tongji.agent.security.PostResourceAccessPolicy;
+import com.tongji.agent.security.ReferencedResource;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.context.*;
@@ -87,7 +101,7 @@ class ConversationIntegrationTest {
         post = KnowPost.builder().id(123L).creatorId(user).status("published").visible("public").build();
         when(posts.findById(123L)).thenReturn(post);
         when(comments.existingCommentIds(eq(123L),any())).thenReturn(Set.of(7L,8L));
-        when(client.complete(anyString())).thenReturn(VALID);
+        when(SummaryTestAccess.complete(client, anyString())).thenReturn(VALID);
         id = create();
     }
 
@@ -201,7 +215,7 @@ class ConversationIntegrationTest {
                 .containsExactly("生成","报告秘密");
         loop.run(follow);
         verifyNoInteractions(client);
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         var third = start("那我下一篇应该怎么改？");
         var context = builder.build(third);
         assertThat(context.reference().coveredUntilSeq()).isEqualTo(2);
@@ -226,7 +240,7 @@ class ConversationIntegrationTest {
         assertThat(invoke(next,user+1,mapper.createObjectNode()).authorizationRejected()).isTrue();
         var all = invoke(next,user,mapper.createObjectNode());
         assertThat(all.data().toString()).doesNotContain("报告秘密","报告细节","改进建议");
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         assertThat(column("active_summary_id")).isNotNull();
     }
 
@@ -245,17 +259,17 @@ class ConversationIntegrationTest {
         first.addHistoryEntry(new AgentModel.UserGuidance("补充2"));
         finish(first,"答一");
         for (int i=2;i<=4;i++) finish(start("问题"+i),"答"+i);
-        var stale = summaries.claim();
+        var stale = SummaryTestAccess.claim(summaries);
         jdbc.update("UPDATE agent_conversation SET summary_lease_until=NOW(3) WHERE conversation_id=?",id.toString());
-        var current = summaries.claim();
+        var current = SummaryTestAccess.claim(summaries);
         assertThat(current.fence()).isGreaterThan(stale.fence());
-        summaries.process(stale);
-        summaries.fail(stale,"迟到");
+        SummaryTestAccess.process(summaries, stale);
+        SummaryTestAccess.fail(summaries, stale,"迟到");
         assertThat(column("summary_status")).isEqualTo("RUNNING");
         assertThat(column("active_summary_id")).isNull();
-        summaries.process(current);
-        summaries.process(summaries.claim());
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, current);
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         assertThat(jdbc.queryForList("SELECT covered_until_seq FROM agent_summary WHERE conversation_id=? ORDER BY version",
                 Long.class,id.toString())).containsExactly(4L,6L,8L);
         assertThat(column("summary_status")).isEqualTo("IDLE");
@@ -264,9 +278,9 @@ class ConversationIntegrationTest {
         assertThat(context.priorMessages()).extracting(ConversationHistory.Message::seq).containsExactly(9L,10L);
         assertThat(context.reference().coveredFromSeq()).isOne();
         finish(active,"答五");
-        var oldTopic = summaries.claim();
+        var oldTopic = SummaryTestAccess.claim(summaries);
         finish(start("换个话题"),"新答");
-        summaries.process(oldTopic);
+        SummaryTestAccess.process(summaries, oldTopic);
         assertThat(column("topic_boundary_seq")).isEqualTo("12");
         assertThat(column("active_summary_id")).isNull();
     }
@@ -278,8 +292,8 @@ class ConversationIntegrationTest {
         doThrow(new java.util.concurrent.RejectedExecutionException()).when(pool).execute(any(Runnable.class));
         new AgentSummaryScheduler(summaries,pool).poll();
         assertThat(column("summary_status")).isEqualTo("PENDING");
-        when(client.complete(anyString())).thenReturn("invalid");
-        summaries.process(summaries.claim());
+        when(SummaryTestAccess.complete(client, anyString())).thenReturn("invalid");
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         assertThat(column("summary_status")).isEqualTo("FAILED");
         var active = start("追问");
         var page = invoke(active,user,mapper.createObjectNode().put("beforeSeq",9999).put("limit",10));
@@ -308,8 +322,8 @@ class ConversationIntegrationTest {
             }
         }
         finish(active,"仍可交付");
-        when(client.complete(anyString())).thenThrow(new org.springframework.web.client.RestClientException("敏感词"));
-        summaries.process(summaries.claim());
+        when(SummaryTestAccess.complete(client, anyString())).thenThrow(new org.springframework.web.client.RestClientException("敏感词"));
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         assertThat(column("summary_error")).doesNotContain("敏感词");
         assertThat(messages().getLast()).isEqualTo("仍可交付");
     }
@@ -459,7 +473,7 @@ class ConversationIntegrationTest {
         var b = start("继续");
         assertThat(builder.build(b).priorMessages().getLast().content()).isEqualTo("原始秘密");
         finish(b,"二次转述");
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         post.setStatus("deleted");
         var c = start("再问");
         assertThat(builder.build(c).reference()).isNull();
@@ -504,26 +518,26 @@ class ConversationIntegrationTest {
         first.inherit(List.of(new ReferencedResource(123,AccessScope.PUBLIC_POST,null)));
         finish(first,"不可见正文");
         finish(start("第二问"),"无关联回复");
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         finish(start("第三问"),"没有依赖");
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         String base = column("active_summary_id");
         assertThat(jdbc.queryForObject("SELECT referenced_resources_json FROM agent_summary WHERE id=?",
                 String.class,base)).contains("123");
         finish(start("第四问"),"仍无依赖");
-        var obsolete = summaries.claim();
+        var obsolete = SummaryTestAccess.claim(summaries);
         post.setVisible("private");
         jdbc.update("UPDATE agent_conversation SET summary_lease_until=NOW(3) WHERE conversation_id=?",id.toString());
-        var current = summaries.claim();
-        summaries.process(obsolete);
+        var current = SummaryTestAccess.claim(summaries);
+        SummaryTestAccess.process(summaries, obsolete);
         assertThat(column("active_summary_id")).isEqualTo(base);
-        summaries.process(current);
+        SummaryTestAccess.process(summaries, current);
         assertThat(column("summary_status")).isEqualTo("PENDING");
         assertThat(column("active_summary_id")).isNull();
         assertThat(jdbc.queryForObject("SELECT status FROM agent_summary WHERE id=?",String.class,base)).isEqualTo("INVALIDATED");
         clearInvocations(client);
-        summaries.process(summaries.claim());
-        verify(client).complete(argThat(input -> input.contains(PostResourceAccessPolicy.REDACTED)
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
+        SummaryTestAccess.complete(verify(client), argThat(input -> input.contains(PostResourceAccessPolicy.REDACTED)
                 && !input.contains("不可见正文") && !input.contains("previous")));
         assertThat(column("active_summary_id")).isNotNull();
     }
@@ -531,21 +545,21 @@ class ConversationIntegrationTest {
     @Test void summaryCommitRequiresSameBaseAndBoundedStrictJson() throws Exception {
         finish(start("一"),"答");
         finish(start("二"),"答");
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         finish(start("三"),"答");
-        var job = summaries.claim();
-        when(client.complete(anyString())).thenAnswer(i -> {
+        var job = SummaryTestAccess.claim(summaries);
+        when(SummaryTestAccess.complete(client, anyString())).thenAnswer(i -> {
             jdbc.update("UPDATE agent_conversation SET active_summary_id=NULL WHERE conversation_id=?",id.toString());
             return VALID;
         });
-        summaries.process(job);
+        SummaryTestAccess.process(summaries, job);
         assertThat(column("active_summary_id")).isNull();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_summary WHERE conversation_id=?",Integer.class,id.toString()))
                 .isOne();
         for (String bad : List.of(VALID+"{}", VALID.replace("累计背景","字".repeat(501)),
                 VALID.replace("[]","null"),VALID.replace("累计背景","字".repeat(3000)),
                 VALID.replace("\"userGoals\":","\"userGoals\":[],\"userGoals\":"))) {
-            assertThatThrownBy(() -> summaries.validate(bad,Set.of(),List.of()))
+            assertThatThrownBy(() -> SummaryTestAccess.validate(summaries, bad,Set.of(),List.of()))
                     .isInstanceOfAny(java.io.IOException.class,IllegalArgumentException.class);
         }
     }
@@ -558,7 +572,7 @@ class ConversationIntegrationTest {
         finish(start("第一问"),"答");
         finish(start("第二问"),"答");
         String time = column("last_message_at");
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         assertThat(column("last_message_at")).isEqualTo(time);
         mvc.perform(get(PATH+"?limit=1").with(jwt().jwt(t -> t.claim("uid",user))))
                 .andExpect(jsonPath("$.length()").value(1)).andExpect(jsonPath("$[0].conversationId").value(id.toString()));

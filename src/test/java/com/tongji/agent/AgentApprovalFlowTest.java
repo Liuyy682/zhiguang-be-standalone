@@ -1,5 +1,9 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.AccessScope;
+import com.tongji.agent.security.ReferencedResource;
+import com.tongji.agent.security.ResourceReferenceExtractor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.context.AgentContextBuilder;
@@ -72,8 +76,8 @@ class AgentApprovalFlowTest {
         AgentModel model = mock(AgentModel.class);
         AgentRunRepository repository = mock(AgentRunRepository.class);
         List<AgentTraceEvent> events = new ArrayList<>();
-        AgentContextBuilder builder = new AgentContextBuilder(
-                tools, new ContextBudgetManager(ContextBudgetProperties.defaults(), new ContextProjector(mapper)), skills);
+        AgentContextBuilder builder = AgentContextBuilder.builder(tools)
+                .budgetManager(new ContextBudgetManager(ContextBudgetProperties.defaults(), new ContextProjector(mapper))).skills(skills).build();
         AgentLoop loop = new AgentLoop(model, tools, events::add, repository, builder);
 
         UUID runId = UUID.randomUUID();

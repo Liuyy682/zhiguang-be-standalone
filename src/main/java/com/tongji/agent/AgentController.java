@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import com.tongji.agent.conversation.ConversationBusyException;
+import com.tongji.agent.conversation.ConversationNotFoundException;
 import com.tongji.agent.context.ContextBudgetExceededException;
 import com.tongji.auth.token.JwtService;
 import jakarta.validation.Valid;
@@ -28,7 +30,7 @@ import java.util.UUID;
 @RequestMapping(path = "/api/v1/agent", produces = MediaType.APPLICATION_JSON_VALUE)
 public class AgentController {
     private static final int MAX_MESSAGE_LENGTH = 2000;
-    static final String UUID_FORMAT = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
+    public static final String UUID_FORMAT = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
     private static final java.util.regex.Pattern RUN_ID_PATTERN = java.util.regex.Pattern.compile(UUID_FORMAT);
 
     private final AgentLoop agentLoop;

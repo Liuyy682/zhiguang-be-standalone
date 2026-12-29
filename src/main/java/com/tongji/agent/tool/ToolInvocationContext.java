@@ -1,6 +1,6 @@
 package com.tongji.agent.tool;
 
-import com.tongji.agent.ConversationHistory;
+import com.tongji.agent.conversation.ConversationHistory;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.ReportDeadline;
 import java.util.UUID;

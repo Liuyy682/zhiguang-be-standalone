@@ -3,8 +3,8 @@ package com.tongji.agent.context;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.AgentModel.ToolExchange;
-import com.tongji.agent.AgentModel.UserGuidance;
+import com.tongji.agent.model.AgentModel.ToolExchange;
+import com.tongji.agent.model.AgentModel.UserGuidance;
 import com.tongji.agent.tool.ToolDefinition;
 import org.springframework.stereotype.Component;
 

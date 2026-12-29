@@ -1,5 +1,16 @@
 package com.tongji.agent;
 
+import com.tongji.agent.approval.AgentApprovalProperties;
+import com.tongji.agent.conversation.AgentConversationProperties;
+import com.tongji.agent.conversation.ConversationAnchor;
+import com.tongji.agent.conversation.ConversationBusyException;
+import com.tongji.agent.conversation.ConversationNotFoundException;
+import com.tongji.agent.conversation.TopicShiftDetector;
+import com.tongji.agent.memory.AgentMemoryService;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.PostResourceAccessPolicy;
+import com.tongji.agent.security.ReferencedResource;
+import com.tongji.agent.security.ResourceReferenceExtractor;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -54,37 +65,90 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     private final TransactionTemplate transaction;
     private final TransactionTemplate snapshotTransaction;
 
-    @Autowired(required=false)
-    AgentMemoryService memories;
-
-    private int trigger = 4;
-    @Autowired(required=false)
-    private PostResourceAccessPolicy permissions;
-
-    @Autowired
-    void configure(AgentConversationProperties config) { trigger = config.summaryTriggerTurns(); }
-
-    public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties) {
-        this(jdbc, mapper, properties, AgentApprovalProperties.defaults(), null);
-    }
+    private final AgentMemoryService memories;
+    private final PostResourceAccessPolicy permissions;
+    private final int summaryTriggerTurns;
 
     @Autowired
     public JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties,
+                                  AgentConversationProperties conversationProperties,
                                   ObjectProvider<AgentApprovalProperties> approvalProperties,
-                                  ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
-        this(jdbc, mapper, properties,
-                approvalProperties.getIfAvailable(AgentApprovalProperties::defaults),
-                transactionManagerProvider.getIfAvailable());
+                                  ObjectProvider<PlatformTransactionManager> transactionManager,
+                                  ObjectProvider<AgentMemoryService> memories,
+                                  ObjectProvider<PostResourceAccessPolicy> permissions) {
+        this(builder(jdbc, mapper, properties)
+                .conversationProperties(conversationProperties)
+                .approvalProperties(approvalProperties.getIfAvailable(AgentApprovalProperties::defaults))
+                .transactionManager(transactionManager.getIfAvailable())
+                .memories(memories.getIfAvailable())
+                .permissions(permissions.getIfAvailable()));
     }
 
-    private JdbcAgentRunRepository(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties,
-                                   AgentApprovalProperties approvalProperties,
-                                   PlatformTransactionManager providedManager) {
-        this.jdbc = jdbc;
-        this.mapper = mapper;
-        this.properties = properties;
-        this.approvalTimeoutSeconds = approvalProperties.timeoutSeconds();
-        PlatformTransactionManager manager = providedManager;
+    public static Builder builder(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties) {
+        return new Builder(jdbc, mapper, properties);
+    }
+
+    public static final class Builder {
+        private final JdbcTemplate jdbc;
+        private final ObjectMapper mapper;
+        private final AgentTaskProperties properties;
+        private AgentApprovalProperties approvalProperties = AgentApprovalProperties.defaults();
+        private AgentConversationProperties conversationProperties;
+        private PlatformTransactionManager transactionManager;
+        private AgentMemoryService memories;
+        private PostResourceAccessPolicy permissions;
+
+        private Builder(JdbcTemplate jdbc, ObjectMapper mapper, AgentTaskProperties properties) {
+            if (jdbc == null || mapper == null || properties == null) {
+                throw new IllegalArgumentException("JdbcTemplate、ObjectMapper 和任务配置不能为空");
+            }
+            this.jdbc = jdbc;
+            this.mapper = mapper;
+            this.properties = properties;
+        }
+
+        public Builder approvalProperties(AgentApprovalProperties approvalProperties) {
+            if (approvalProperties == null) throw new IllegalArgumentException("审批配置不能为空");
+            this.approvalProperties = approvalProperties;
+            return this;
+        }
+
+        public Builder conversationProperties(AgentConversationProperties conversationProperties) {
+            if (conversationProperties == null) throw new IllegalArgumentException("会话配置不能为空");
+            this.conversationProperties = conversationProperties;
+            return this;
+        }
+
+        public Builder transactionManager(PlatformTransactionManager transactionManager) {
+            this.transactionManager = transactionManager;
+            return this;
+        }
+
+        public Builder memories(AgentMemoryService memories) {
+            this.memories = memories;
+            return this;
+        }
+
+        public Builder permissions(PostResourceAccessPolicy permissions) {
+            this.permissions = permissions;
+            return this;
+        }
+
+        public JdbcAgentRunRepository build() {
+            return new JdbcAgentRunRepository(this);
+        }
+    }
+
+    private JdbcAgentRunRepository(Builder builder) {
+        this.jdbc = builder.jdbc;
+        this.mapper = builder.mapper;
+        this.properties = builder.properties;
+        this.memories = builder.memories;
+        this.permissions = builder.permissions;
+        this.summaryTriggerTurns = builder.conversationProperties == null
+                ? 4 : builder.conversationProperties.summaryTriggerTurns();
+        this.approvalTimeoutSeconds = builder.approvalProperties.timeoutSeconds();
+        PlatformTransactionManager manager = builder.transactionManager;
         if (manager == null) {
             DataSource dataSource = jdbc.getDataSource();
             if (dataSource == null) {
@@ -197,7 +261,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                 (SELECT COUNT(DISTINCT run_id) FROM agent_message m WHERE m.conversation_id=c.conversation_id
                 AND m.seq>COALESCE((SELECT covered_until_seq FROM agent_summary WHERE id=c.active_summary_id),
                 c.topic_boundary_seq))>=?
-                """, id, trigger);
+                """, id, summaryTriggerTurns);
     }
 
     private void message(AgentRunState state, long seq, String role, String content, String refs, String metadata) {

@@ -2,7 +2,7 @@ package com.tongji.agent.tool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.AgentModel;
+import com.tongji.agent.model.AgentModel;
 import com.tongji.agent.AgentRunState;
 import org.junit.jupiter.api.Test;
 
@@ -211,6 +211,8 @@ class ToolRegistryTest {
 
     private GenerateFeedbackReportTool feedbackTool() {
         GenerateFeedbackReportTool tool = mock(GenerateFeedbackReportTool.class);
+        when(tool.restoreBackgroundObservation(org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
+        when(tool.findReusableObservation(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList())).thenCallRealMethod();
         when(tool.definition()).thenReturn(new ToolDefinition("generate_feedback_report", "test", List.of()));
         return tool;
     }

@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentModel;
+
 import static com.tongji.agent.DecisionFixtures.outcome;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -46,7 +48,7 @@ class AgentLoopTest {
     private final ToolRegistry tools = mock(ToolRegistry.class);
     private final List<AgentTraceEvent> events = new ArrayList<>();
     private final AgentRunRepository runs = mock(AgentRunRepository.class);
-    private final AgentLoop loop = new AgentLoop(model, tools, events::add, runs, new AgentContextBuilder(tools));
+    private final AgentLoop loop = new AgentLoop(model, tools, events::add, runs, AgentContextBuilder.builder(tools).build());
     private final AgentModel.ToolCall action = new AgentModel.ToolCall("search", JsonNodeFactory.instance.objectNode());
     private final ToolRegistry.Observation observation = ToolRegistry.Observation.builder(JsonNodeFactory.instance.objectNode().put("count", 2)).build();
     private final AgentModel.ToolExchange exchange = new AgentModel.ToolExchange(action, observation);
@@ -311,7 +313,7 @@ class AgentLoopTest {
     @Test
     void tracerFailureDoesNotInterruptAgentRun() {
         AgentTracer brokenTracer = event -> { throw new IllegalStateException("trace down"); };
-        AgentLoop resilientLoop = new AgentLoop(model, tools, brokenTracer, runs, new AgentContextBuilder(tools));
+        AgentLoop resilientLoop = new AgentLoop(model, tools, brokenTracer, runs, AgentContextBuilder.builder(tools).build());
         when(model.decide(matchingContext(REQUEST))).thenReturn(outcome(new AgentModel.FinalAnswer("完成")));
 
         assertThat(resilientLoop.runSync(AgentLoop.SyncRunRequest.builder(REQUEST, USER_ID).build())).isEqualTo(new AgentLoop.Result("completed", "完成"));

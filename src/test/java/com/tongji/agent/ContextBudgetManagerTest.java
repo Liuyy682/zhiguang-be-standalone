@@ -2,7 +2,7 @@ package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.AgentModel.*;
+import com.tongji.agent.model.AgentModel.*;
 import com.tongji.agent.context.*;
 import com.tongji.agent.tool.*;
 import com.tongji.agent.tool.PostImagesTool.Image;
@@ -23,7 +23,8 @@ class ContextBudgetManagerTest {
 
     private ContextEnvelope build(long total, long history, long results, int images, int threshold) {
         var budget = new ContextBudgetProperties(total + 1, 1, history, results, threshold, images, 100, 1);
-        return new AgentContextBuilder(tools, new ContextBudgetManager(budget, projector)).build(state);
+        return AgentContextBuilder.builder(tools)
+                .budgetManager(new ContextBudgetManager(budget, projector)).build().build(state);
     }
 
     private ContextEnvelope fit(long results) {

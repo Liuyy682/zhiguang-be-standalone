@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import com.tongji.agent.model.AgentModel;
+
 import static com.tongji.agent.DecisionFixtures.outcome;
 
 import ch.qos.logback.classic.Logger;
@@ -32,8 +34,9 @@ class AgentBudgetFailureTest {
     private final AgentRunState state = AgentRunState.syncBuilder("敏感问题", 9).build();
 
     static AgentContextBuilder tinyBuilder(ToolRegistry registry) {
-        return new AgentContextBuilder(registry, new ContextBudgetManager(
-                new ContextBudgetProperties(2, 1, 1, 1, 1, 0, 0, 1), new ContextProjector(new ObjectMapper())));
+        return AgentContextBuilder.builder(registry)
+                .budgetManager(new ContextBudgetManager(
+                new ContextBudgetProperties(2, 1, 1, 1, 1, 0, 0, 1), new ContextProjector(new ObjectMapper()))).build();
     }
 
     @Test
@@ -59,8 +62,9 @@ class AgentBudgetFailureTest {
         var image = mock(PostImagesTool.class);
         when(image.definition()).thenReturn(new ToolDefinition("get_post_images", "图片", List.of()));
         var registry = new ToolRegistry(List.of(image, new ReadResultTool()), mapper);
-        var builder = new AgentContextBuilder(registry, new ContextBudgetManager(
-                new ContextBudgetProperties(8000, 100, 5000, 4000, 1000, 0, 0, 1), new ContextProjector(mapper)));
+        var builder = AgentContextBuilder.builder(registry)
+                .budgetManager(new ContextBudgetManager(
+                new ContextBudgetProperties(8000, 100, 5000, 4000, 1000, 0, 0, 1), new ContextProjector(mapper))).build();
         var loop = new AgentLoop(model, registry, event -> {}, repository, builder);
         when(model.decide(any())).thenAnswer(call -> {
             ContextEnvelope envelope = call.getArgument(0);
@@ -84,7 +88,7 @@ class AgentBudgetFailureTest {
             state.addHistoryEntry(new AgentModel.ToolExchange(new AgentModel.ToolCall("read_post",
                     mapper.createObjectNode().put("cursor", "privateCursor")), ToolRegistry.Observation.builder(mapper.createObjectNode().put("content", "敏感内容"))
                             .images(List.of(new PostImagesTool.Image(1, "https://secret"))).build()));
-            var envelope = new AgentContextBuilder(tools).build(state);
+            var envelope = AgentContextBuilder.builder(tools).build().build(state);
             var built = AgentTraceEvent.contextBuilt(state.traceId(), state.runId(), 1, envelope);
             assertThat(built.budgetSummary()).isSameAs(envelope.budgetSummary());
             tracer.record(built);
@@ -108,7 +112,7 @@ class AgentBudgetFailureTest {
     void jdbcChangesMemoryOnlyAfterSuccessfulGuardedUpdate() {
         var jdbc = mock(JdbcTemplate.class);
         when(jdbc.getDataSource()).thenReturn(mock(DataSource.class));
-        var runs = new JdbcAgentRunRepository(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5));
+        var runs = JdbcAgentRunRepository.builder(jdbc, mapper, new AgentTaskProperties(60, 20, 3, 10, 60, 20, 3, 300, 90, 5)).build();
         when(jdbc.update(contains("execution_mode = 'SYNC'"), eq("超限"), eq(9L), eq(state.runId().toString()), eq(0L)))
                 .thenReturn(0, 1);
         assertThatIllegalArgumentException().isThrownBy(() -> runs.failSyncRun(state, " "));

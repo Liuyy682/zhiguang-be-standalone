@@ -1,5 +1,10 @@
 package com.tongji.agent;
 
+import com.tongji.agent.memory.AgentMemoryService;
+import com.tongji.agent.memory.MemoryCategory;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.PostResourceAccessPolicy;
+
 import static com.tongji.agent.DecisionFixtures.outcome;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,7 +29,9 @@ class DynamicToolExposureTest {
         var permissions = mock(PostResourceAccessPolicy.class);
         when(memory.resolveForTurn(eq(1L), isNull(), any(), eq(false))).thenReturn(List.of(
                 new AgentMemoryService.ResolvedMemory(UUID.randomUUID(), MemoryCategory.USER_FACT, "上海", List.of())));
-        builder.memories(memory, permissions);
+        var builder = AgentContextBuilder.builder(tools).skills(skills)
+                .budgetManager(new ContextBudgetManager(ContextBudgetProperties.defaults(), projector))
+                .memories(memory).permissions(permissions).build();
         state.activateSkill("post");
         state.addHistoryEntry(new AgentModel.UserGuidance("补充"));
         var bytes = mapper.writeValueAsBytes(projector.project(builder.build(state)).input());
@@ -60,7 +67,8 @@ class DynamicToolExposureTest {
     }
 
     private AgentContextBuilder builder(ContextBudgetProperties budget) {
-        return new AgentContextBuilder(tools, new ContextBudgetManager(budget, projector), skills);
+        return AgentContextBuilder.builder(tools)
+                .budgetManager(new ContextBudgetManager(budget, projector)).skills(skills).build();
     }
 
     private AgentModel.ToolCall load(String name) {
@@ -321,8 +329,8 @@ class DynamicToolExposureTest {
         var registry = SkillRegistry.of(List.of(new SkillDefinition("audience-analysis", "分析",
                 List.of(name), "使用报告规范")), Set.of("read_skill", "read_result"));
         var registered = new ToolRegistry(List.of(new ReadSkillTool(registry), new ReadResultTool(), report), mapper);
-        var contextBuilder = new AgentContextBuilder(registered,
-                new ContextBudgetManager(ContextBudgetProperties.defaults(), projector), registry);
+        var contextBuilder = AgentContextBuilder.builder(registered)
+                .budgetManager(new ContextBudgetManager(ContextBudgetProperties.defaults(), projector)).skills(registry).build();
         var asyncLoop = new AgentLoop(model, registered, events::add, repo, contextBuilder);
         var id = UUID.randomUUID();
         var run = AgentRunState.restoreBuilder(id, 1, "报告", AgentRunState.Status.RUNNING, 0, 0,

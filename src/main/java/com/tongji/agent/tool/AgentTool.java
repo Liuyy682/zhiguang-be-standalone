@@ -2,7 +2,10 @@ package com.tongji.agent.tool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.ReferencedResource;
 
+import java.util.List;
 import java.util.Optional;
 
 public interface AgentTool<A, R extends Record> {
@@ -36,5 +39,27 @@ public interface AgentTool<A, R extends Record> {
 
     default boolean allowsArgumentModification(A original, A modified) {
         return true;
+    }
+
+    record RestoredBackgroundObservation<R extends Record>(R observation, boolean authorizationRejected) {}
+
+    default List<PostImagesTool.Image> extractImages(R observation) {
+        return List.of();
+    }
+
+    default List<ReferencedResource> extractReferences(R observation, ToolInvocationContext context) {
+        return List.of();
+    }
+
+    default boolean isObservationRejected(R observation) {
+        return false;
+    }
+
+    default Optional<ToolRegistry.Observation> findReusableObservation(A arguments, List<AgentModel.HistoryEntry> history) {
+        return Optional.empty();
+    }
+
+    default Optional<RestoredBackgroundObservation<R>> restoreBackgroundObservation(ObjectNode rawResult) {
+        return Optional.empty();
     }
 }

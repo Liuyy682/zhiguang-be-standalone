@@ -1,5 +1,7 @@
 package com.tongji.agent.context;
 
+import com.tongji.agent.conversation.ConversationHistory;
+import com.tongji.agent.model.AgentModel;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.*;
 import com.tongji.agent.tool.*;

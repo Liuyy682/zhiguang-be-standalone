@@ -1,11 +1,13 @@
 package com.tongji.agent.tool;
 
-import com.tongji.agent.AgentModel.HistoryEntry;
-import com.tongji.agent.AgentModel.ToolExchange;
+import com.tongji.agent.security.PostResourceAccessPolicy;
+import com.tongji.agent.security.ReferencedResource;
+import com.tongji.agent.security.ResourceReferenceExtractor;
+import com.tongji.agent.model.AgentModel.HistoryEntry;
+import com.tongji.agent.model.AgentModel.ToolExchange;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.context.CanonicalJson;
 
-import com.tongji.agent.*;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;

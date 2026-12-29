@@ -1,9 +1,9 @@
 package com.tongji.agent.context;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tongji.agent.AgentModel.ToolCall;
-import com.tongji.agent.AgentModel.ToolExchange;
-import com.tongji.agent.AgentModel.UserGuidance;
+import com.tongji.agent.model.AgentModel.ToolCall;
+import com.tongji.agent.model.AgentModel.ToolExchange;
+import com.tongji.agent.model.AgentModel.UserGuidance;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.context.ContextEnvelope.*;
 import com.tongji.agent.tool.ToolRegistry;
@@ -67,7 +67,7 @@ class ContextProjectorTest {
                 new ToolDefinition("generate_feedback_report", "报告", List.of()),
                 new ToolDefinition("get_post_images", "图片", List.of()),
                 new ToolDefinition("read_post", "读取", List.of())));
-        var envelope = new AgentContextBuilder(registry).build(AgentContextBuilderTest.state(context(List.of()).history(), 3));
+        var envelope = AgentContextBuilder.builder(registry).build().build(AgentContextBuilderTest.state(context(List.of()).history(), 3));
         var request = projector.project(envelope).input().path("messages");
         String system = request.at("/0/content").asText();
 

@@ -1,5 +1,6 @@
 package com.tongji.agent.tool;
 
+import com.tongji.agent.security.ReferencedResource;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.context.ContextBudgetProperties;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -104,4 +105,14 @@ public class ReadResultTool implements AgentTool<ReadResultTool.Arguments, ReadR
     public record Observation(String resultId, String status, String sourceTool, String content,
                               Integer startOffset, Integer endOffset, Integer totalCodePoints,
                               String nextCursor, List<Integer> availableImageIndexes) {}
+
+    @Override
+    public List<ReferencedResource> extractReferences(Observation observation, ToolInvocationContext context) {
+        return context.evidenceAccess() == null ? List.of() : context.evidenceAccess().references(observation.resultId());
+    }
+
+    @Override
+    public boolean isObservationRejected(Observation observation) {
+        return "unavailable".equals(observation.status());
+    }
 }

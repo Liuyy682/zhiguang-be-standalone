@@ -1,5 +1,10 @@
 package com.tongji.agent;
 
+import com.tongji.agent.conversation.ConversationAnchor;
+import com.tongji.agent.memory.MemorySnapshot;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.ReferencedResource;
+import com.tongji.agent.security.ResourceReferenceExtractor;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.function.BooleanSupplier;
 import com.tongji.agent.tool.ToolRegistry;

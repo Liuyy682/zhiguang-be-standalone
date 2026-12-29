@@ -3,7 +3,7 @@ package com.tongji.agent.context;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.AgentCheckpoint;
-import com.tongji.agent.AgentModel;
+import com.tongji.agent.model.AgentModel;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.tool.PostImagesTool.Image;
 import com.tongji.agent.tool.ToolDefinition;
@@ -33,7 +33,7 @@ class AgentContextBuilderTest {
     AgentContextBuilderTest() {
         var registry = mock(ToolRegistry.class);
         when(registry.definitions()).thenReturn(List.of(tool));
-        builder = new AgentContextBuilder(registry);
+        builder = AgentContextBuilder.builder(registry).build();
     }
 
     @Test
@@ -131,7 +131,7 @@ class AgentContextBuilderTest {
 
     @Test
     void emptyRegistryOmitsCatalogAndDisallowsActions() {
-        var context = new AgentContextBuilder(mock(ToolRegistry.class)).build(state(List.of(), 0));
+        var context = AgentContextBuilder.builder(mock(ToolRegistry.class)).build().build(state(List.of(), 0));
         assertEquals(ContextEnvelope.Mode.FINAL_ONLY, context.outputContract().mode());
         assertTrue(context.parts().stream().noneMatch(part -> part.slot() == ContextEnvelope.Slot.TOOL_CATALOG));
     }
@@ -156,7 +156,7 @@ class AgentContextBuilderTest {
         var registry = mock(ToolRegistry.class);
         when(registry.definitions()).thenReturn(Arrays.stream(names)
                 .map(name -> new ToolDefinition(name, "工具", List.of())).toList());
-        var context = new AgentContextBuilder(registry).build(state(List.of(), 0));
+        var context = AgentContextBuilder.builder(registry).build().build(state(List.of(), 0));
         var catalog = (ToolCatalog) context.parts().get(1).payload();
         var request = new ContextProjector(mapper).project(context);
         String system = request.input().path("messages").required(2).path("content").asText();
@@ -171,7 +171,7 @@ class AgentContextBuilderTest {
         when(invalid.decisionCount()).thenReturn(-1);
         assertThrows(IllegalArgumentException.class, () -> builder.build(invalid));
         var registry = mock(ToolRegistry.class);
-        var broken = new AgentContextBuilder(registry);
+        var broken = AgentContextBuilder.builder(registry).build();
         for (int count : List.of(0, 3)) {
             var state = state(List.of(), count);
             when(registry.definitions()).thenReturn(null);

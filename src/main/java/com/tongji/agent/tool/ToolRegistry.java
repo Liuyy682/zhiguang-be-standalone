@@ -1,10 +1,10 @@
 package com.tongji.agent.tool;
 
-import com.tongji.agent.ReferencedResource;
+import com.tongji.agent.security.ReferencedResource;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.AgentModel;
+import com.tongji.agent.model.AgentModel;
 import com.tongji.agent.AgentRunState;
 import org.springframework.stereotype.Component;
 
@@ -49,7 +49,7 @@ public class ToolRegistry {
         return invoke(toolName, rawArgs, context, List.of());
     }
 
-    /** 同步执行以外可传入本次运行的历史，用于复用已生成的帖子反馈报告。 */
+    /** 同步执行以外可传入本次运行的历史，用于复用已有观察结果。 */
     public Optional<ToolResult> invoke(String toolName, ObjectNode rawArgs, ToolInvocationContext context,
                                        List<AgentModel.HistoryEntry> history) {
         AgentTool<?, ?> tool = toolsByName.get(toolName);
@@ -61,25 +61,17 @@ public class ToolRegistry {
 
     /** 将数据库中的后台工具原始 Observation JSON 校验并恢复为标准完成结果。 */
     public ToolResult.Completed restoreBackgroundResult(String toolName, ObjectNode result) {
-        if (!(toolsByName.get(toolName) instanceof GenerateFeedbackReportTool tool) || result == null) {
+        var tool = toolsByName.get(toolName);
+        if (tool == null || result == null) {
             throw invalidBackgroundResult();
         }
-        String postId = result.path("postId").textValue();
-        String status = result.path("status").textValue();
-        String report = result.path("report").textValue();
-        if (postId == null || !postId.matches("[1-9][0-9]{0,18}")
-                || !("ok".equals(status) || "degraded".equals(status) || "unavailable".equals(status))
-                || report == null || report.isBlank()) {
-            throw invalidBackgroundResult();
-        }
-        if (result.has("commentIds") && !result.get("commentIds").isArray()) throw invalidBackgroundResult();
-        var ids = new ArrayList<String>();
-        for (var id : result.path("commentIds")) {
-            if (!id.asText().matches("[1-9][0-9]{0,18}") || id.asLong() <= 0) throw invalidBackgroundResult();
-            ids.add(id.asText());
-        }
-        var observation = new GenerateFeedbackReportTool.Observation(postId, status, report, ids);
-        return completed(toolName, tool, observation, status.equals("unavailable"));
+        return restoreRegisteredBackgroundResult(toolName, tool, result);
+    }
+
+    private <A, R extends Record> ToolResult.Completed restoreRegisteredBackgroundResult(
+            String toolName, AgentTool<A, R> tool, ObjectNode result) {
+        var restored = tool.restoreBackgroundObservation(result).orElseThrow(ToolRegistry::invalidBackgroundResult);
+        return completed(toolName, tool, restored.observation(), restored.authorizationRejected(), List.of());
     }
 
     private <A, R extends Record> Optional<ToolResult> invokeRegistered(
@@ -100,13 +92,11 @@ public class ToolRegistry {
         Optional<R> rejection = Objects.requireNonNull(
                 tool.authorizationRejection(arguments, context), "Agent 工具授权结果不能为空");
         if (rejection.isPresent()) {
-            return Optional.of(completed(toolName, tool, rejection.get(), true));
+            return Optional.of(completed(toolName, tool, rejection.get(), true, List.of()));
         }
-        if (context.mode() == AgentRunState.Mode.ASYNC
-                && tool instanceof GenerateFeedbackReportTool
-                && arguments instanceof GenerateFeedbackReportTool.Arguments requested) {
-            Optional<ToolResult.Completed> previous = reusableReport(requested, history);
-            if (previous.isPresent()) return Optional.of(previous.get());
+        if (context.mode() == AgentRunState.Mode.ASYNC) {
+            var previous = tool.findReusableObservation(arguments, history);
+            if (previous.isPresent()) return Optional.of(new ToolResult.Completed(previous.get()));
         }
         if (context.mode() == AgentRunState.Mode.ASYNC && tool.supportsBackgroundExecution()) {
             return Optional.of(new ToolResult.Pending(UUID.randomUUID()));
@@ -125,52 +115,23 @@ public class ToolRegistry {
         }
         R observation = tool.execute(arguments, context);
 
-        var result = completed(toolName, tool, observation, false);
-        if (observation instanceof ReadHistoryTool.Page page) {
-            return Optional.of(new ToolResult.Completed(Observation.builder(result.observation().data())
-                    .authorizationRejected(!"ok".equals(page.status()))
-                    .references(page.refs()).build()));
-        }
-        if (observation instanceof ReadResultTool.Observation page) {
-            return Optional.of(new ToolResult.Completed(Observation.builder(result.observation().data())
-                    .authorizationRejected("unavailable".equals(page.status()))
-                    .references(context.evidenceAccess().references(page.resultId())).build()));
-        }
-        return Optional.of(result);
-    }
-
-    private static Optional<ToolResult.Completed> reusableReport(
-            GenerateFeedbackReportTool.Arguments requested, List<AgentModel.HistoryEntry> history) {
-        String postId = Long.toString(requested.postId());
-        for (var entry : history) {
-            if (!(entry instanceof AgentModel.ToolExchange exchange)
-                    || !"generate_feedback_report".equals(exchange.toolCall().name())) continue;
-            var observation = exchange.observation();
-            var data = observation.data();
-            String status = data.path("status").textValue();
-            if (!observation.authorizationRejected() && postId.equals(data.path("postId").textValue())
-                    && ("ok".equals(status) || "degraded".equals(status))) {
-                // 复用时交还模型结合新指令推理，不直接交付旧报告。
-                return Optional.of(new ToolResult.Completed(Observation.builder(data.deepCopy())
-                        .images(observation.images()).build()));
-            }
-        }
-        return Optional.empty();
+        return Optional.of(completed(toolName, tool, observation, tool.isObservationRejected(observation),
+                tool.extractReferences(observation, context)));
     }
 
     private <R extends Record> ToolResult.Completed completed(String toolName, AgentTool<?, R> tool,
-                                                               R observation, boolean authorizationRejected) {
+                                                               R observation, boolean authorizationRejected,
+                                                               List<ReferencedResource> references) {
         JsonNode result = objectMapper.valueToTree(observation);
         if (!(result instanceof ObjectNode payload)) {
             throw new IllegalStateException("Agent 工具必须返回对象观察结果");
         }
         payload.put("tool", toolName);
-        List<PostImagesTool.Image> images = observation instanceof PostImagesTool.Observation postImages
-                ? postImages.images() : List.of();
         return new ToolResult.Completed(Observation.builder(payload)
-                .images(images)
+                .images(tool.extractImages(observation))
                 .terminalAnswer(tool.terminalAnswer(observation))
-                .authorizationRejected(authorizationRejected).build());
+                .authorizationRejected(authorizationRejected)
+                .references(references).build());
     }
 
     private static IllegalStateException invalidDecision() {
@@ -213,12 +174,12 @@ public class ToolRegistry {
         Optional<R> rejection = Objects.requireNonNull(
                 tool.authorizationRejection(effective, context), "Agent 工具授权结果不能为空");
         if (rejection.isPresent()) {
-            Observation obs = completed(toolName, tool, rejection.get(), true).observation();
+            Observation obs = completed(toolName, tool, rejection.get(), true, List.of()).observation();
             if (modified) obs.data().put("modifiedByUser", true);
             return new ApprovalExecution(false, effectiveJson, obs, "执行前权限复查未通过");
         }
         R observation = tool.execute(effective, context);
-        Observation obs = completed(toolName, tool, observation, false).observation();
+        Observation obs = completed(toolName, tool, observation, false, List.of()).observation();
         if (modified) obs.data().put("modifiedByUser", true);
         return new ApprovalExecution(true, effectiveJson, obs, null);
     }

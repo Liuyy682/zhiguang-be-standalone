@@ -1,7 +1,7 @@
 package com.tongji.agent.trace;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tongji.agent.AgentModel;
+import com.tongji.agent.model.AgentModel;
 import com.tongji.agent.AgentRunState;
 import com.tongji.agent.context.ContextEnvelope;
 import com.tongji.agent.tool.PostImagesTool;

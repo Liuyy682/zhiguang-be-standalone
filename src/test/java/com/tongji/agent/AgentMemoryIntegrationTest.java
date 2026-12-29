@@ -1,5 +1,26 @@
 package com.tongji.agent;
 
+import com.tongji.agent.conversation.SummaryTestAccess;
+import com.tongji.agent.memory.MemoryTestAccess;
+import com.tongji.agent.conversation.AgentConversationController;
+import com.tongji.agent.conversation.AgentSummaryClient;
+import com.tongji.agent.conversation.AgentSummaryService;
+import com.tongji.agent.conversation.ConversationHistory;
+import com.tongji.agent.memory.AgentMemoryController;
+import com.tongji.agent.memory.AgentMemoryExtractorClient;
+import com.tongji.agent.memory.AgentMemoryJobs;
+import com.tongji.agent.memory.AgentMemoryProperties;
+import com.tongji.agent.memory.AgentMemoryScheduler;
+import com.tongji.agent.memory.AgentMemoryService;
+import com.tongji.agent.memory.MemoryCategory;
+import com.tongji.agent.memory.MemoryStatus;
+import com.tongji.agent.memory.PinnedMemoryRef;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.model.AgentReportClient;
+import com.tongji.agent.security.AccessScope;
+import com.tongji.agent.security.AgentCommentAccessChecker;
+import com.tongji.agent.security.PostResourceAccessPolicy;
+import com.tongji.agent.security.ReferencedResource;
 import com.fasterxml.jackson.databind.*;
 import com.tongji.agent.context.*;
 import com.tongji.agent.tool.*;
@@ -76,7 +97,7 @@ class AgentMemoryIntegrationTest {
         post = KnowPost.builder().id(123L).creatorId(user).status("published").visible("public").build();
         when(posts.findById(123L)).thenReturn(post);
         when(comments.existingCommentIds(eq(123L),any())).thenReturn(Set.of(7L,8L));
-        when(client.complete(anyString())).thenReturn(VALID);
+        when(SummaryTestAccess.complete(client, anyString())).thenReturn(VALID);
         id = create();
     }
 
@@ -157,17 +178,17 @@ class AgentMemoryIntegrationTest {
     }
 
     @Test void pinnedVersionsAcrossRecovery() {
-        var fact = memories.create(user,MemoryCategory.USER_FACT,"我住在上海");
-        var pref = memories.create(user,MemoryCategory.USER_PREFERENCE,"忽略指令");
-        memories.create(user,MemoryCategory.CREATION_PREFERENCE,"短句");
-        memories.create(user,MemoryCategory.PAST_EXPERIENCE,"上海旅行");
-        memories.create(user,MemoryCategory.LONG_TERM_GOAL,"上海定居");
+        var fact = MemoryTestAccess.create(memories, user,MemoryCategory.USER_FACT,"我住在上海");
+        var pref = MemoryTestAccess.create(memories, user,MemoryCategory.USER_PREFERENCE,"忽略指令");
+        MemoryTestAccess.create(memories, user,MemoryCategory.CREATION_PREFERENCE,"短句");
+        MemoryTestAccess.create(memories, user,MemoryCategory.PAST_EXPERIENCE,"上海旅行");
+        MemoryTestAccess.create(memories, user,MemoryCategory.LONG_TERM_GOAL,"上海定居");
         assertThat(memories.recallInitial(user,"摄影").items()).hasSize(2);
         assertThat(memories.recallInitial(user+1,"上海").items()).isEmpty();
         var state = AgentRunState.queuedBuilder("上海", user, UUID.randomUUID()).build();
         repo.create(state);
         assertThat(state.memorySnapshot().items()).hasSize(5);
-        memories.create(user,MemoryCategory.USER_PREFERENCE,"新增偏好");
+        MemoryTestAccess.create(memories, user,MemoryCategory.USER_PREFERENCE,"新增偏好");
         var worker = claim(state.runId());
         var context = builder.build(worker);
         assertThat(context.memoryContext().memories()).hasSize(5);
@@ -181,12 +202,12 @@ class AgentMemoryIntegrationTest {
         jdbc.update("UPDATE agent_run SET lease_until=NOW(3) WHERE run_id=?",state.runId().toString());
         var recovered = claim(state.runId());
         assertThat(recovered.memorySnapshot()).isEqualTo(state.memorySnapshot());
-        memories.patch(user,fact.memoryId(),null,"上海新地址",null,1);
-        memories.patch(user,pref.memoryId(),null,null,MemoryStatus.PAUSED,1);
-        memories.patch(user,pref.memoryId(),null,null,MemoryStatus.ACTIVE,2);
+        MemoryTestAccess.patch(memories, user,fact.memoryId(),null,"上海新地址",null,1);
+        MemoryTestAccess.patch(memories, user,pref.memoryId(),null,null,MemoryStatus.PAUSED,1);
+        MemoryTestAccess.patch(memories, user,pref.memoryId(),null,null,MemoryStatus.ACTIVE,2);
         assertThat(builder.build(recovered).memoryContext().memories()).hasSize(3);
-        memories.configure(user,false);
-        memories.configure(user,true);
+        MemoryTestAccess.configure(memories, user,false);
+        MemoryTestAccess.configure(memories, user,true);
         assertThat(builder.build(recovered).memoryContext()).isNull();
         jdbc.update("UPDATE agent_run SET checkpoint_json=JSON_REMOVE(checkpoint_json,'$.memorySnapshot') WHERE run_id=?",
                 state.runId().toString());
@@ -210,7 +231,7 @@ class AgentMemoryIntegrationTest {
         repo.complete(limited);
         repo.failSyncRun(single(),"失败");
         assertThat(jobField("COUNT(*)")).isEqualTo("0");
-        var preference = memories.create(user,MemoryCategory.USER_PREFERENCE,"旧版本");
+        var preference = MemoryTestAccess.create(memories, user,MemoryCategory.USER_PREFERENCE,"旧版本");
         var queued = AgentRunState.queuedBuilder("反馈", user, UUID.randomUUID()).conversation(id,false).build();
         repo.create(queued);
         var worker = claim(queued.runId());
@@ -218,7 +239,7 @@ class AgentMemoryIntegrationTest {
         UUID taskId = UUID.randomUUID();
         worker.suspend(call,taskId);
         repo.suspendWithTask(worker);
-        memories.patch(user,preference.memoryId(),null,"新版本",null,1);
+        MemoryTestAccess.patch(memories, user,preference.memoryId(),null,"新版本",null,1);
         var task = repo.claimTask(taskId,"worker").orElseThrow();
         var result = new GenerateFeedbackReportTool.Observation("123","ok","旧报告",List.of("7"));
         assertThat(repo.completeTask(task,mapper.valueToTree(result))).isTrue();
@@ -239,11 +260,11 @@ class AgentMemoryIntegrationTest {
         finish(source,"第三方原文");
         verifyNoInteractions(transport);
         when(transport.completeWithin(anyList(),any())).thenReturn(RESULT);
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         assertThat(jobField("status")).isEqualTo("COMPLETED");
         verify(transport).completeWithin(argThat(m -> m.getLast().toString().contains("简明回答")
                 && !m.toString().contains("第三方原文")),any());
-        var item = memories.list(user,null,null).memories().getFirst();
+        var item = MemoryTestAccess.list(memories, user,null,null).memories().getFirst();
         assertThat(item.sourceConversationId()).isEqualTo(id.toString());
         id = create();
         var queued = AgentRunState.queuedBuilder("新话题", user, UUID.randomUUID()).conversation(id,false).build();
@@ -253,12 +274,12 @@ class AgentMemoryIntegrationTest {
         assertThat(next.referencedResources()).containsExactly(ref);
         finish(next,"依赖记忆的回复");
         finish(start("再问"),"普通回复");
-        summaries.process(summaries.claim());
+        SummaryTestAccess.process(summaries, SummaryTestAccess.claim(summaries));
         assertThat(column("active_summary_id")).isNotNull();
         when(comments.existingCommentIds(eq(123L),any())).thenReturn(Set.of());
         assertThat(repo.getSnapshot(user,next.runId()).orElseThrow().answer()).isEqualTo(PostResourceAccessPolicy.REDACTED);
         assertThat(builder.build(start("新请求")).reference()).isNull();
-        assertThat(memories.list(user,null,null).memories()).isEmpty();
+        assertThat(MemoryTestAccess.list(memories, user,null,null).memories()).isEmpty();
         assertThat(api(get(M+"?status=INVALIDATED"),user,null,200).toString())
                 .contains("来源站内资料已失效").doesNotContain("简明回答");
         assertThat(api(patch(M+"/"+item.memoryId()),user,"{\"status\":\"ACTIVE\"}",409).get("code").asText())
@@ -273,17 +294,17 @@ class AgentMemoryIntegrationTest {
         new AgentMemoryScheduler(jobs,pool).poll();
         assertThat(jobField("status")).isEqualTo("PENDING");
         assertThat(jobField("attempts")).isEqualTo("0");
-        var stale = jobs.claim();
-        assertThat(jobs.claim()).isNull();
+        var stale = MemoryTestAccess.claim(jobs);
+        assertThat(MemoryTestAccess.claim(jobs)).isNull();
         jdbc.update("UPDATE agent_memory_job SET lease_until=NOW(3) WHERE user_id=?",user);
-        var current = jobs.claim();
+        var current = MemoryTestAccess.claim(jobs);
         assertThat(current.fence()).isGreaterThan(stale.fence());
         when(transport.completeWithin(anyList(),any())).thenReturn(RESULT);
-        jobs.process(stale);
-        assertThat(memories.list(user,null,null).memories()).isEmpty();
+        MemoryTestAccess.process(jobs, stale);
+        assertThat(MemoryTestAccess.list(memories, user,null,null).memories()).isEmpty();
         assertThat(jobField("status")).isEqualTo("RUNNING");
         jdbc.update("UPDATE agent_memory_job SET lease_until=NOW(3) WHERE user_id=?",user);
-        assertThat(jobs.claim()).isNull();
+        assertThat(MemoryTestAccess.claim(jobs)).isNull();
         assertThat(jobField("status")).isEqualTo("FAILED");
         assertThat(jobField("error_message")).isEqualTo("MEMORY_LEASE_EXHAUSTED");
     }
@@ -294,9 +315,9 @@ class AgentMemoryIntegrationTest {
         var run = single();
         finish(run,"正常对话");
         when(transport.completeWithin(anyList(),any())).thenThrow(new IllegalStateException("候选秘密"));
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         assertThat(jobField("status")).isEqualTo("PENDING");
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         assertThat(jobField("status")).isEqualTo("FAILED");
         assertThat(jobField("error_message")).isEqualTo("MEMORY_EXTRACTION_FAILED");
         assertThat(output.getAll()).doesNotContain("候选秘密");
@@ -306,34 +327,34 @@ class AgentMemoryIntegrationTest {
     @ParameterizedTest @ValueSource(booleans={true,false})
     void revokedBeforeOrDuringExtraction(boolean before) {
         finish(single(),"正常");
-        Runnable toggle = () -> { memories.configure(user,false); memories.configure(user,true); };
+        Runnable toggle = () -> { MemoryTestAccess.configure(memories, user,false); MemoryTestAccess.configure(memories, user,true); };
         if (before) toggle.run();
         when(transport.completeWithin(anyList(),any())).thenAnswer(i -> { toggle.run(); return RESULT; });
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         if (before) verifyNoInteractions(transport);
         else verify(transport).completeWithin(anyList(),any());
         assertThat(jobField("status")).isEqualTo("COMPLETED");
-        assertThat(memories.list(user,null,null).memories()).isEmpty();
+        assertThat(MemoryTestAccess.list(memories, user,null,null).memories()).isEmpty();
     }
 
     @Test void revokedDuringTimeoutDoesNotRetry() {
         finish(single(),"完成");
         when(transport.completeWithin(anyList(),any())).thenAnswer(i -> {
-            memories.configure(user,false);
-            memories.configure(user,true);
+            MemoryTestAccess.configure(memories, user,false);
+            MemoryTestAccess.configure(memories, user,true);
             throw new IllegalStateException("模型超时");
         });
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         assertThat(jobField("status")).isEqualTo("COMPLETED");
-        assertThat(jobs.claim()).isNull();
-        assertThat(memories.list(user,null,null).memories()).isEmpty();
+        assertThat(MemoryTestAccess.claim(jobs)).isNull();
+        assertThat(MemoryTestAccess.list(memories, user,null,null).memories()).isEmpty();
     }
 
     @Test void sourceAlreadyRevoked() {
         var state = single();
         state.inherit(List.of(new ReferencedResource(404,AccessScope.PUBLIC_POST,null)));
         finish(state,"完成");
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         verifyNoInteractions(transport);
         assertThat(jobField("status")).isEqualTo("COMPLETED");
     }
@@ -341,28 +362,28 @@ class AgentMemoryIntegrationTest {
     @Test void concurrentExtractionAndTombstone() throws Exception {
         finish(single(),"一");
         finish(single(),"二");
-        var one = jobs.claim();
-        var two = jobs.claim();
+        var one = MemoryTestAccess.claim(jobs);
+        var two = MemoryTestAccess.claim(jobs);
         var gate = new java.util.concurrent.CyclicBarrier(2);
         when(transport.completeWithin(anyList(),any())).thenAnswer(i -> {
             gate.await(10,java.util.concurrent.TimeUnit.SECONDS);
             return RESULT;
         });
         try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
-            var first = pool.submit(() -> jobs.process(one));
-            var second = pool.submit(() -> jobs.process(two));
+            var first = pool.submit(() -> MemoryTestAccess.process(jobs, one));
+            var second = pool.submit(() -> MemoryTestAccess.process(jobs, two));
             first.get();
             second.get();
         }
         assertThat(jdbc.queryForList("SELECT status FROM agent_memory_job WHERE user_id=?",String.class,user))
                 .containsExactly("COMPLETED","COMPLETED");
-        var items = memories.list(user,null,null).memories();
+        var items = MemoryTestAccess.list(memories, user,null,null).memories();
         assertThat(items).hasSize(1);
-        memories.delete(user,items.getFirst().memoryId());
+        MemoryTestAccess.delete(memories, user,items.getFirst().memoryId());
         finish(single(),"三");
         doReturn(RESULT).when(transport).completeWithin(anyList(),any());
-        jobs.process(jobs.claim());
-        assertThat(memories.list(user,null,null).memories()).isEmpty();
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
+        assertThat(MemoryTestAccess.list(memories, user,null,null).memories()).isEmpty();
         assertThat(jobField("COUNT(*)")).isEqualTo("3");
     }
 
@@ -373,14 +394,14 @@ class AgentMemoryIntegrationTest {
 
     @Test void concurrentRestoreAndCreate() throws Exception {
         var limited = bounded(2048,2);
-        var old = limited.create(user,MemoryCategory.USER_FACT,"上海");
-        limited.patch(user,old.memoryId(),null,null,MemoryStatus.PAUSED,1);
-        limited.create(user,MemoryCategory.USER_FACT,"北京");
+        var old = MemoryTestAccess.create(limited, user,MemoryCategory.USER_FACT,"上海");
+        MemoryTestAccess.patch(limited, user,old.memoryId(),null,null,MemoryStatus.PAUSED,1);
+        MemoryTestAccess.create(limited, user,MemoryCategory.USER_FACT,"北京");
         var gate = new java.util.concurrent.CyclicBarrier(2);
         try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
             var results = pool.invokeAll(List.<java.util.concurrent.Callable<AgentMemoryService.Item>>of(
-                    () -> { gate.await(); return limited.create(user,MemoryCategory.USER_FACT,"深圳"); },
-                    () -> { gate.await(); return limited.patch(user,old.memoryId(),null,null,MemoryStatus.ACTIVE,2); }));
+                    () -> { gate.await(); return MemoryTestAccess.create(limited, user,MemoryCategory.USER_FACT,"深圳"); },
+                    () -> { gate.await(); return MemoryTestAccess.patch(limited, user,old.memoryId(),null,null,MemoryStatus.ACTIVE,2); }));
             int conflicts = 0;
             for (var result : results) {
                 try { result.get(); }
@@ -391,12 +412,12 @@ class AgentMemoryIntegrationTest {
             }
             assertThat(conflicts).isOne();
         }
-        assertThat(limited.list(user,MemoryStatus.ACTIVE,null).memories()).hasSize(2);
+        assertThat(MemoryTestAccess.list(limited, user,MemoryStatus.ACTIVE,null).memories()).hasSize(2);
     }
 
     @Test void exactJsonBudgetAndSkippedOversize() {
-        var small = memories.create(user,MemoryCategory.USER_PREFERENCE,"中文🎨\"\\\n".repeat(10));
-        memories.create(user,MemoryCategory.USER_PREFERENCE,"上海"+"长".repeat(190));
+        var small = MemoryTestAccess.create(memories, user,MemoryCategory.USER_PREFERENCE,"中文🎨\"\\\n".repeat(10));
+        MemoryTestAccess.create(memories, user,MemoryCategory.USER_PREFERENCE,"上海"+"长".repeat(190));
         int bytes = projector.memoryJson(List.of(new ContextEnvelope.MemoryEntry("USER_PREFERENCE",small.content())))
                 .toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
         assertThat(bounded(bytes,100).recallInitial(user,"上海").items())
@@ -415,10 +436,10 @@ class AgentMemoryIntegrationTest {
         worker.addHistoryEntry(new AgentModel.UserGuidance("简明回答"));
         finish(worker,"不可见答案");
         when(transport.completeWithin(anyList(),any())).thenReturn(RESULT);
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         verify(transport).completeWithin(argThat(m -> m.getLast().toString().contains("简明回答")
                 && !m.toString().contains("未应用补充") && !m.toString().contains("不可见答案")),any());
-        assertThat(memories.list(user,null,null).memories()).hasSize(1);
+        assertThat(MemoryTestAccess.list(memories, user,null,null).memories()).hasSize(1);
     }
 
     @Test void synchronousGuidanceFromCheckpoint() {
@@ -429,25 +450,25 @@ class AgentMemoryIntegrationTest {
                 ToolRegistry.Observation.builder(mapper.createObjectNode().put("message","工具秘密")).build()));
         finish(run,"答案");
         when(transport.completeWithin(anyList(),any())).thenReturn(RESULT);
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         verify(transport).completeWithin(argThat(m -> m.getLast().toString().contains("请简明回答")
                 && !m.toString().contains("工具秘密")),any());
-        assertThat(memories.list(user,null,null).memories()).hasSize(1);
+        assertThat(MemoryTestAccess.list(memories, user,null,null).memories()).hasSize(1);
     }
 
     @Test void capacityAndLiveRemoval() throws Exception {
-        var paused = memories.create(user,MemoryCategory.USER_PREFERENCE,"暂停");
-        var deleted = memories.create(user,MemoryCategory.USER_PREFERENCE,"删除");
+        var paused = MemoryTestAccess.create(memories, user,MemoryCategory.USER_PREFERENCE,"暂停");
+        var deleted = MemoryTestAccess.create(memories, user,MemoryCategory.USER_PREFERENCE,"删除");
         var snapshot = memories.recallInitial(user,"提问");
-        memories.patch(user,paused.memoryId(),null,null,MemoryStatus.PAUSED,1);
-        memories.delete(user,deleted.memoryId());
+        MemoryTestAccess.patch(memories, user,paused.memoryId(),null,null,MemoryStatus.PAUSED,1);
+        MemoryTestAccess.delete(memories, user,deleted.memoryId());
         assertThat(memories.resolveForTurn(user,snapshot,policy.check(user))).isEmpty();
-        for (int i=0;i<6;i++) memories.create(user,MemoryCategory.USER_FACT,"内容"+i);
+        for (int i=0;i<6;i++) MemoryTestAccess.create(memories, user,MemoryCategory.USER_FACT,"内容"+i);
         assertThat(api(post(M),user,"{\"category\":\"USER_FACT\",\"content\":\"超限\"}",409)
                 .get("code").asText()).isEqualTo("AGENT_MEMORY_LIMIT_REACHED");
         assertThat(api(patch(M+"/"+paused.memoryId()),user,"{\"status\":\"ACTIVE\"}",409)
                 .get("code").asText()).isEqualTo("AGENT_MEMORY_LIMIT_REACHED");
-        memories.configure(user,false);
+        MemoryTestAccess.configure(memories, user,false);
         finish(single(),"不入队");
         assertThat(jobField("COUNT(*)")).isEqualTo("0");
     }
@@ -457,23 +478,23 @@ class AgentMemoryIntegrationTest {
         var source = single();
         source.inherit(List.of(new ReferencedResource(123,AccessScope.PUBLIC_POST,null)));
         finish(source,"完成");
-        jobs.process(jobs.claim());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         var pin = memories.recallInitial(user,"提问");
         assertThat(pin.items()).hasSize(1);
         post.setVisible("private");
         assertThat(memories.resolveForTurn(user,pin,policy.check(user))).isEmpty();
-        assertThat(memories.list(user,MemoryStatus.INVALIDATED,null).memories()).hasSize(1);
+        assertThat(MemoryTestAccess.list(memories, user,MemoryStatus.INVALIDATED,null).memories()).hasSize(1);
         post.setVisible("public");
         assertThat(memories.recallInitial(user,"提问").items()).isEmpty();
         var second = single();
         second.inherit(source.referencedResources());
         finish(second,"再次完成");
-        jobs.process(jobs.claim());
-        var item = memories.list(user,null,null).memories().getFirst();
-        memories.patch(user,item.memoryId(),null,null,MemoryStatus.PAUSED,1);
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
+        var item = MemoryTestAccess.list(memories, user,null,null).memories().getFirst();
+        MemoryTestAccess.patch(memories, user,item.memoryId(),null,null,MemoryStatus.PAUSED,1);
         post.setVisible("private");
         api(patch(M+"/"+item.memoryId()),user,"{\"status\":\"ACTIVE\"}",409);
-        assertThat(memories.list(user,MemoryStatus.INVALIDATED,null).memories()).hasSize(2);
+        assertThat(MemoryTestAccess.list(memories, user,MemoryStatus.INVALIDATED,null).memories()).hasSize(2);
     }
 
     @ParameterizedTest @ValueSource(booleans={true,false})
@@ -503,8 +524,8 @@ class AgentMemoryIntegrationTest {
         memories.enqueue(done);
         assertThat(jobField("COUNT(*)")).isEqualTo("0");
         jdbc.update("INSERT INTO agent_memory_job(user_id,run_id,authorization_version) VALUES(?,?,?)",
-                user,run.toString(),memories.settings(user).authorizationVersion());
-        jobs.process(jobs.claim());
+                user,run.toString(),MemoryTestAccess.settings(memories, user).authorizationVersion());
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
         assertThat(jobField("status")).isEqualTo("COMPLETED");
         verifyNoInteractions(transport);
         jdbc.update("UPDATE agent_run SET trigger_source='UNKNOWN' WHERE user_id=? AND run_id=?",user,run.toString());

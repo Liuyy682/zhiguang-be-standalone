@@ -250,4 +250,9 @@ public class PostImagesTool implements AgentTool<PostImagesTool.Arguments, PostI
                     && (pathPrefix.isEmpty() || path.equals(pathPrefix) || path.startsWith(pathPrefix + "/"));
         }
     }
+
+    @Override
+    public List<Image> extractImages(Observation observation) {
+        return observation.images();
+    }
 }

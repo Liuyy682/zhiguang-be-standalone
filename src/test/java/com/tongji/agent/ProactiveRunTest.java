@@ -2,15 +2,29 @@ package com.tongji.agent;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.context.*;
+import com.tongji.agent.conversation.ConversationAnchor;
+import com.tongji.agent.memory.AgentMemoryExtractorClient;
+import com.tongji.agent.memory.AgentMemoryJobs;
+import com.tongji.agent.memory.AgentMemoryProperties;
+import com.tongji.agent.memory.AgentMemoryService;
+import com.tongji.agent.memory.MemoryCategory;
+import com.tongji.agent.memory.MemorySnapshot;
+import com.tongji.agent.memory.MemoryTestAccess;
+import com.tongji.agent.memory.PinnedMemoryRef;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.AccessScope;
+import com.tongji.agent.security.PostResourceAccessPolicy;
+import com.tongji.agent.security.ReferencedResource;
 import com.tongji.agent.skill.*;
 import com.tongji.agent.tool.*;
-import java.util.*;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.RowMapper;
-import java.sql.ResultSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+
+import java.sql.ResultSet;
+import java.util.*;
 
 import static com.tongji.agent.AgentRunState.Mode.*;
 import static com.tongji.agent.AgentRunState.Status.*;
@@ -130,7 +144,7 @@ class ProactiveRunTest {
         when(model.decide(any())).thenReturn(DecisionFixtures.outcome(new AgentModel.FinalAnswer("完成")));
         var state = running();
         state.attachLease(new AgentRunRepository.RunLease(1,id,"test",1));
-        var loop = new AgentLoop(model,tools,event -> {},repo,new AgentContextBuilder(tools));
+        var loop = new AgentLoop(model,tools,event -> {},repo,AgentContextBuilder.builder(tools).build());
         assertThat(loop.run(state).answer()).isEqualTo("完成");
         assertThat(state.history()).isEmpty();
         verify(repo,never()).pendingGuidance(anyLong(),any());
@@ -144,11 +158,12 @@ class ProactiveRunTest {
             state.addHistoryEntry(new AgentModel.ToolExchange(call,ToolRegistry.Observation.builder(mapper.createObjectNode().put("description","x".repeat(size))).build()));
         var projector = new ContextProjector(mapper);
         var budget = new ContextBudgetProperties(limit+1,1,limit,limit,512,0,0,100);
-        var builder = new AgentContextBuilder(new ToolRegistry(List.of(),mapper),new ContextBudgetManager(budget,projector));
+        var config = AgentContextBuilder.builder(new ToolRegistry(List.of(),mapper))
+                .budgetManager(new ContextBudgetManager(budget,projector));
         var service = mock(AgentMemoryService.class);
         when(service.resolveForTurn(eq(1L),isNull(),any(),eq(true))).thenReturn(List.of(
                 new AgentMemoryService.ResolvedMemory(id,MemoryCategory.USER_FACT,"m".repeat(6500),List.of())));
-        builder.memories(service,mock(PostResourceAccessPolicy.class));
+        var builder = config.memories(service).permissions(mock(PostResourceAccessPolicy.class)).build();
         if (limit == 500) {
             assertThatThrownBy(() -> builder.build(state)).isInstanceOf(ContextBudgetExceededException.class);
             return;
@@ -187,7 +202,7 @@ class ProactiveRunTest {
         var policy = new PostResourceAccessPolicy(posts,Optional.empty());
         when(jdbc.getDataSource()).thenReturn(mock(javax.sql.DataSource.class));
         var service = spy(new AgentMemoryService(jdbc,mapper,config,policy,new ContextProjector(mapper)));
-        doReturn(new AgentMemoryService.Settings(true,1)).when(service).settings(1);
+        MemoryTestAccess.settings(doReturn(new AgentMemoryService.Settings(true,1)).when(service), 1);
         var row = mock(ResultSet.class);
         when(row.getString("memory_id")).thenReturn(id.toString());
         when(row.getString("status")).thenReturn("ACTIVE");
@@ -203,7 +218,7 @@ class ProactiveRunTest {
         assertThat(service.resolveForTurn(1,snapshot,policy.check(1),true)).isEmpty();
         verify(posts,times(2)).findById(5L);
         service.enqueue(running());
-        verify(service,never()).locked(anyLong(),any());
+        MemoryTestAccess.verifyNeverLocked(service);
         verify(jdbc,never()).update(anyString(),any(Object[].class));
     }
 
@@ -211,25 +226,25 @@ class ProactiveRunTest {
     void forgedJobCompletesWithoutExtraction(String source) throws Exception {
         when(jdbc.getDataSource()).thenReturn(mock(javax.sql.DataSource.class));
         var service = mock(AgentMemoryService.class);
-        when(service.settings(1)).thenReturn(new AgentMemoryService.Settings(true,1));
+        when(MemoryTestAccess.settings(service, 1)).thenReturn(new AgentMemoryService.Settings(true,1));
         var extractor = mock(AgentMemoryExtractorClient.class);
         var jobs = new AgentMemoryJobs(jdbc,config,service,extractor,mock(PostResourceAccessPolicy.class));
         var row = mock(ResultSet.class);
         when(row.getString(2)).thenReturn(source);
         doAnswer(i -> i.<RowMapper<?>>getArgument(1).mapRow(row,0)).when(jdbc)
                 .queryForObject(contains("trigger_source"),any(RowMapper.class),eq(1L),eq(id.toString()));
-        jobs.process(new AgentMemoryJobs.Job(1,id.toString(),null,1,"worker",1,1));
+        MemoryTestAccess.processWorkerJob(jobs, id);
         verify(jdbc).update(contains("UPDATE agent_memory_job"),eq("COMPLETED"),isNull(),eq(0),eq(0),
                 eq(1L),eq(id.toString()),eq("worker"),eq(1L));
         verifyNoInteractions(extractor);
-        verify(service).settings(1);
+        MemoryTestAccess.settings(verify(service), 1);
         verifyNoMoreInteractions(service);
     }
 
     @ParameterizedTest @ValueSource(strings={"UNKNOWN","PROACTIVE_TICKET","USER_CHAT"})
     void jdbcLoadChecksSource(String source) throws Exception {
         when(jdbc.getDataSource()).thenReturn(mock(javax.sql.DataSource.class));
-        var repo = new JdbcAgentRunRepository(jdbc,mapper,mock(AgentTaskProperties.class));
+        var repo = JdbcAgentRunRepository.builder(jdbc,mapper,mock(AgentTaskProperties.class)).build();
         var row = mock(ResultSet.class);
         when(row.getString("trigger_source")).thenReturn(source);
         when(row.getString("run_id")).thenReturn(id.toString());

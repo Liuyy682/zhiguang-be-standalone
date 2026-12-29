@@ -3,7 +3,7 @@ package com.tongji.agent.tool;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.ReferencedResource;
+import com.tongji.agent.security.ReferencedResource;
 import org.springframework.stereotype.Component;
 import java.util.*;
 
@@ -83,5 +83,15 @@ public class ReadHistoryTool implements AgentTool<ReadHistoryTool.Arguments, Rea
         ObjectNode data = mapper.valueToTree(page(items, next, Set.of()));
         try { return mapper.writeValueAsBytes(data.put("tool", NAME)).length <= 8192; }
         catch (java.io.IOException e) { throw new IllegalStateException("历史分页序列化失败", e); }
+    }
+
+    @Override
+    public List<ReferencedResource> extractReferences(Page observation, ToolInvocationContext context) {
+        return observation.refs();
+    }
+
+    @Override
+    public boolean isObservationRejected(Page observation) {
+        return !"ok".equals(observation.status());
     }
 }

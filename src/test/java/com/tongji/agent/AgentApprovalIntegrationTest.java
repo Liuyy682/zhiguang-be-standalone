@@ -1,5 +1,7 @@
 package com.tongji.agent;
 
+import com.tongji.agent.approval.AgentApprovalService;
+import com.tongji.agent.model.AgentModel;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.tongji.agent.AgentRunRepository.ApprovalDecision;
@@ -47,7 +49,7 @@ class AgentApprovalIntegrationTest {
         assumeTrue(URL != null && !URL.isBlank(), "AGENT_TEST_MYSQL_URL 未配置，跳过 MySQL 集成测试");
         jdbc = new JdbcTemplate(new DriverManagerDataSource(URL));
         var taskProperties = new AgentTaskProperties(3, 1, 3, 10, 3, 1, 3, 300, 90, 5);
-        repository = new JdbcAgentRunRepository(jdbc, mapper, taskProperties);
+        repository = JdbcAgentRunRepository.builder(jdbc, mapper, taskProperties).build();
         knowPostService = mock(KnowPostService.class);
         tools = new ToolRegistry(List.of(new CreatePostDraftTool(knowPostService)), mapper);
         approvalService = new AgentApprovalService(repository, tools);

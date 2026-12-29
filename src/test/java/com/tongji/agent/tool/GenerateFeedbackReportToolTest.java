@@ -2,7 +2,7 @@ package com.tongji.agent.tool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.tongji.agent.AgentCompletionClient;
+import com.tongji.agent.model.AgentCompletionClient;
 import com.tongji.knowpost.comment.PostCommentService;
 import com.tongji.knowpost.mapper.KnowPostMapper;
 import com.tongji.knowpost.model.KnowPost;

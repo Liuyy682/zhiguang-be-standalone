@@ -20,7 +20,7 @@ public final class ReportDeadline {
         return new ReportDeadline(queryStart + TimeUnit.MICROSECONDS.toNanos(remainingMicros));
     }
 
-    Duration limit(Duration requestTimeout) {
+    public Duration limit(Duration requestTimeout) {
         if (this == UNLIMITED) return requestTimeout;
         long remaining = deadlineNanos - System.nanoTime();
         if (remaining <= 0) throw new ExpiredException();

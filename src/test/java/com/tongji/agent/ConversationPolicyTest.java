@@ -1,5 +1,13 @@
 package com.tongji.agent;
 
+import com.tongji.agent.conversation.ConversationAnchor;
+import com.tongji.agent.conversation.TopicShiftDetector;
+import com.tongji.agent.model.AgentModel;
+import com.tongji.agent.security.AccessScope;
+import com.tongji.agent.security.AgentCommentAccessChecker;
+import com.tongji.agent.security.PostResourceAccessPolicy;
+import com.tongji.agent.security.ReferencedResource;
+import com.tongji.agent.security.ResourceReferenceExtractor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tongji.agent.context.*;
 import com.tongji.agent.tool.*;
@@ -9,13 +17,13 @@ import org.junit.jupiter.api.Test;
 import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
-import static com.tongji.agent.AccessScope.*;
+import static com.tongji.agent.security.AccessScope.*;
 
 class ConversationPolicyTest {
     final ObjectMapper mapper = new ObjectMapper();
 
     @Test void anchoredRunWithoutHistoryProviderUsesEmptyLayers() {
-        var builder = new AgentContextBuilder(new ToolRegistry(List.of(), mapper));
+        var builder = AgentContextBuilder.builder(new ToolRegistry(List.of(), mapper)).build();
         var state = AgentRunState.syncBuilder("追问", 1).conversation(UUID.randomUUID(), false).build();
         state.anchor(new ConversationAnchor(4, 0, null, false));
         assertThat(state.hasReadableHistory()).isTrue();
@@ -30,7 +38,7 @@ class ConversationPolicyTest {
         var model = mock(AgentModel.class);
         var tools = new ToolRegistry(List.of(), mapper);
         var loop = new AgentLoop(model, tools, mock(com.tongji.agent.trace.AgentTracer.class),
-                repo, new AgentContextBuilder(tools));
+                repo, AgentContextBuilder.builder(tools).build());
         var original = new IllegalStateException("模型异常");
         when(model.decide(any())).thenThrow(original);
         doThrow(new IllegalStateException("清理异常")).when(repo).failSyncRun(any(), anyString());
@@ -106,8 +114,8 @@ class ConversationPolicyTest {
         assertThat(old.referencedResources()).isEmpty();
         var registry = new ToolRegistry(List.of(tool),mapper);
         var state = AgentRunState.syncBuilder("继续", 1).build();
-        assertThat(new AgentContextBuilder(registry).build(state).toolDefinitions()).isEmpty();
+        assertThat(AgentContextBuilder.builder(registry).build().build(state).toolDefinitions()).isEmpty();
         state.conversation(UUID.randomUUID(),false).anchor(new ConversationAnchor(0,0,null,false));
-        assertThat(new AgentContextBuilder(registry).build(state).toolDefinitions()).isEmpty();
+        assertThat(AgentContextBuilder.builder(registry).build().build(state).toolDefinitions()).isEmpty();
     }
 }
