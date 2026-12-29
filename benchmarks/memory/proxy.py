@@ -1,0 +1,186 @@
+import http.client
+import json
+import os
+import re
+import threading
+import select
+import socket
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+VERSION = "2.0"
+
+
+def classify(messages):
+    for m in messages:
+        if m["role"] == "system":
+            for prefix, kind in [("仅从用户本人", "memory_extraction"), ("将历史摘要", "conversation_summary"), ("你是知光助手", "agent_decision")]:
+                if m["content"].strip().startswith(prefix):
+                    return kind
+    return "unknown"
+
+
+def users(messages):
+    return [json.loads(m["content"]) for m in messages if m["role"] == "user"]
+
+
+def mock(messages):
+    kind = classify(messages)
+    data = users(messages)
+    if kind == "memory_extraction":
+        items = [dict(category="USER_PREFERENCE", content=s, evidence=s)
+                 for s in data[-1] if re.search("以后|我一直|我今后", s)
+                 and not re.search("这次|这篇|假如|朋友说|不要记|假设", s)]
+        answer = json.dumps(dict(candidates=items[:5]), ensure_ascii=False)
+    elif kind == "conversation_summary":
+        answer = json.dumps(dict.fromkeys("userGoals constraints completedItems openQuestions confirmedPosts feedbackReports".split(), []))
+    elif kind == "agent_decision":
+        q = [x["content"] for x in data if x.get("type") == "user_request"][-1]
+        prefs = [m["content"] for x in data if x.get("type") == "memory_context" for m in x["memories"]]
+        p = " ".join(prefs)
+        amounts = re.findall(r"[0-9]+(?=元|以内)", p)
+        tech = bool(re.search("技术文章|Redis|缓存|线程|索引|并发|数据库", q))
+        topic = "技术解析" if tech else "旅行指南"
+        answer = "标题：" + (topic if "短标题" in p else "从入门到实践的" + topic)
+        answer += "\n" + ("问题分析" if tech else "行程安排")
+        answer += "".join("\n" + word for word in ("交通","住宿","案例","源码","步行","骑车","地铁","打车") if word in p)
+        if amounts or not tech:
+            answer += "\n预算" + "或".join(n+"元" for n in amounts or ["900"])
+        answer += "".join(x for x in ("骑车","地铁") if x in p)
+        answer += "逛公园" if "公园" in q else "逛老街"
+        answer += "，预算" + "或".join(amounts or ["900元"])
+        answer += "" if "不用感叹号" in p else "！"
+        answer += "" if "不用表情" in p else "😊"
+    else:
+        raise ValueError("unknown")
+    return dict(id="chatcmpl-test", object="chat.completion", created=int(time.time()), model="mock",
+                choices=[dict(index=0, finish_reason="stop", message=dict(role="assistant", content=answer))])
+
+
+def forward(body, base, key, model, timeout):
+    url = urlsplit(base)
+    path = url.path.rstrip("/")
+    conn = (http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection)(url.netloc, timeout=timeout)
+    try:
+        if model.strip():
+            body["model"] = model
+        conn.request("POST", path + "/chat/completions", json.dumps(body),
+                     {"Authorization":"Bearer "+key, "Content-Type":"application/json"})
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
+
+
+class Window:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.owner = None
+        self.pending = 0
+        self.events = []
+        self.errors = []
+        self.orphans = []
+        self.seen = set()
+
+    def control(self, path, arg):
+        with self.lock:
+            if path == "/clock":
+                return dict(mode=os.getenv("MODE","mock"),utc=time.time(), errors=self.errors.copy(),orphans=self.orphans.copy(), pending=self.pending)
+            if path == "/open" and self.owner is None and not self.pending and arg.get("run_id") and arg["run_id"] not in self.seen:
+                self.seen.add(arg["run_id"])
+                self.owner = arg
+                self.events = []
+                return {}
+            if path == "/close" and self.owner == arg and self.owner and not self.pending:
+                self.owner = None
+                return dict(events=self.events, errors=self.errors.copy())
+            self.errors.append(path)
+            raise ValueError()
+
+    def begin(self):
+        with self.lock:
+            self.pending += 1
+            if not self.owner or self.pending > 1:
+                self.errors.append("ambiguous")
+            return self.owner
+
+    def finish(self, event):
+        with self.lock:
+            if not self.owner or self.owner != event["owner"]:
+                self.errors.append("late")
+                self.orphans.append(event)
+            self.events.append(event)
+            self.pending -= 1
+
+
+window = Window()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def body(self):
+        if "chunked" not in self.headers.get("Transfer-Encoding", "").lower():
+            return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        data = bytearray()
+        while True:
+            size = int(self.rfile.readline().split(b";")[0], 16)
+            if not size:
+                self.rfile.readline()
+                return json.loads(data)
+            data.extend(self.rfile.read(size))
+            if self.rfile.read(2) != b"\r\n":
+                raise ValueError()
+
+    def reply(self, status, raw):
+        self.send_response(status)
+        self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        self.connection.settimeout(60)
+        path = urlsplit(self.path).path
+        if path not in ("/chat/completions","/v1/chat/completions"):
+            try:
+                self.reply(200, json.dumps(window.control(path,self.body())).encode())
+            except ValueError:
+                self.reply(409,b"{}")
+            return
+        event = dict(utc=time.time(), owner=window.begin(), kind="unknown")
+        start = time.monotonic()
+        key = os.getenv("DEEPSEEK_API_KEY","")
+        try:
+            try:
+                body = self.body()
+                messages = body["messages"]
+                event.update(kind=classify(messages), messages=messages)
+                if os.getenv("MODE") == "real":
+                    status, raw = forward(body, os.getenv("DEEPSEEK_UPSTREAM_BASE_URL") or os.getenv("UPSTREAM") or "https://api.deepseek.com/v1", key,
+                                          os.getenv("DEEPSEEK_UPSTREAM_MODEL",""), 45)
+                else:
+                    status, raw = 200, json.dumps(mock(messages)).encode()
+                event.update(model=body["model"], response=raw.decode(errors="replace"))
+            except Exception as exc:
+                event["error"] = type(exc).__name__
+                status, raw = 504 if isinstance(exc,TimeoutError) else 502,b"{}"
+            event.update(status=status,llm_call_ms=(time.monotonic()-start)*1000)
+            if select.select([self.connection],[],[],0)[0] and not self.connection.recv(1,socket.MSG_PEEK):
+                event["cancelled_or_late"]=True
+            self.reply(status,raw)
+        except OSError:
+            event["cancelled_or_late"] = True
+        finally:
+            record = json.dumps(event)
+            record = re.sub(r"(?i)Bearer [a-z0-9._~+/=-]+","Bearer [redacted]",record)
+            for secret in (key,self.headers.get("Authorization","").split(" ")[-1]):
+                if secret and secret != "mock":
+                    record = record.replace(secret,"[redacted]")
+            window.finish(json.loads(record))
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer((os.getenv("BIND",""),int(os.getenv("PORT",8000))),Handler).serve_forever()
