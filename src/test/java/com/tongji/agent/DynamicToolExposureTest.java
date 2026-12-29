@@ -19,6 +19,18 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class DynamicToolExposureTest {
+    @Test void chatProjectionMatches21f0202() throws Exception {
+        var memory = mock(AgentMemoryService.class);
+        var permissions = mock(PostResourceAccessPolicy.class);
+        when(memory.resolveForTurn(eq(1L), isNull(), any(), eq(false))).thenReturn(List.of(
+                new AgentMemoryService.ResolvedMemory(UUID.randomUUID(), MemoryCategory.USER_FACT, "上海", List.of())));
+        builder.memories(memory, permissions);
+        state.activateSkill("post");
+        state.addHistoryEntry(new AgentModel.UserGuidance("补充"));
+        var bytes = mapper.writeValueAsBytes(projector.project(builder.build(state)).input());
+        var digest = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        assertThat(digest).isEqualTo("0c8330cd8f612bc48805d0009eeb1a388c8a7b525112b1f182643678834f01de");
+    }
     private final ObjectMapper mapper = new ObjectMapper();
     private final ContextProjector projector = new ContextProjector(mapper);
     private final AgentModel model = mock(AgentModel.class);

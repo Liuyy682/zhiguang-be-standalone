@@ -92,6 +92,10 @@ public class ToolRegistry {
             return Optional.empty();
         }
 
+        if (tool.requiresApproval() && context.triggerSource() != AgentRunState.TriggerSource.USER_CHAT) {
+            var payload = objectMapper.createObjectNode().put("tool", toolName).put("status", "unavailable");
+            return Optional.of(new ToolResult.Completed(new Observation(payload, List.of(), null, true)));
+        }
         Optional<R> rejection = Objects.requireNonNull(
                 tool.authorizationRejection(arguments, context), "Agent 工具授权结果不能为空");
         if (rejection.isPresent()) {

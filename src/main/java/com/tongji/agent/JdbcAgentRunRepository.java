@@ -38,7 +38,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     private static final Logger log = LoggerFactory.getLogger(JdbcAgentRunRepository.class);
 
-    private static final String STATE_COLUMNS = "conversation_id, new_topic, user_id, run_id, status, message, checkpoint_json, "
+    private static final String STATE_COLUMNS = "trigger_source, conversation_id, new_topic, user_id, run_id, status, message, checkpoint_json, "
             + "decision_count, answer, version, execution_mode, error_message";
 
     private static final String ACTIVE_LEASE = """
@@ -101,18 +101,19 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     @Override
     public void create(AgentRunState state) {
-        if (memories != null) state.memorySnapshot(memories.recallInitial(state.userId(), state.message()));
+        if (memories != null) state.memorySnapshot(memories.recallInitial(state.userId(), state.message(),
+                state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT));
         transaction.executeWithoutResult(tx -> {
             if (state.conversationId() != null) acquire(state);
             jdbc.update("""
                         INSERT INTO agent_run
                             (user_id, run_id, status, message, checkpoint_json, decision_count, answer,
-                             execution_mode, error_message, version, conversation_id, new_topic)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                             execution_mode, error_message, version, conversation_id, new_topic, trigger_source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                         """,
                 state.userId(), state.runId().toString(), state.status().name(), state.message(),
                 serialize(state.checkpoint()), state.decisionCount(), state.answer(), state.mode().name(), state.version(),
-                java.util.Objects.toString(state.conversationId(), null), state.newTopic());
+                java.util.Objects.toString(state.conversationId(), null), state.newTopic(), state.triggerSource().name());
         });
     }
 
@@ -159,7 +160,8 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     }
 
     private void finish(AgentRunState state, AgentRunState.Status status, String answer) {
-        if (memories != null && status == AgentRunState.Status.COMPLETED) memories.enqueue(state);
+        if (memories != null && state.triggerSource() == AgentRunState.TriggerSource.USER_CHAT
+                && status == AgentRunState.Status.COMPLETED) memories.enqueue(state);
         if (state.conversationId() == null || status == AgentRunState.Status.RUNNING) return;
         if (status == AgentRunState.Status.COMPLETED)
             commitConversationMessages(state, answer, state.referencedResources());
@@ -240,7 +242,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
                     lease.owner(), lease.fence());
             if (locked.isEmpty()) throw new LeaseLostException(state.runId());
 
-            List<Integer> pending = jdbc.query("""
+            List<Integer> pending = state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT ? List.of() : jdbc.query("""
                             SELECT 1 FROM agent_guidance
                             WHERE user_id = ? AND run_id = ? AND applied_at IS NULL
                             ORDER BY id LIMIT 1 FOR UPDATE
@@ -323,6 +325,8 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     @Override
     public void suspendWithApproval(AgentRunState state) {
+        if (state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT)
+            throw new IllegalStateException("主动运行不能审批");
         if (state.status() != AgentRunState.Status.WAITING_APPROVAL || state.mode() != AgentRunState.Mode.ASYNC
                 || state.pendingApproval() == null) {
             throw new IllegalArgumentException("只能为异步运行提交待审批检查点");
@@ -396,7 +400,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         return transaction.execute(tx -> {
             // 统一先锁 agent_run 再锁 agent_approval，与 submitGuidance / expireApprovals 保持一致加锁顺序。
             List<AgentRunState> runRows = jdbc.query(
-                    "SELECT " + STATE_COLUMNS + " FROM agent_run WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' FOR UPDATE",
+                    "SELECT " + STATE_COLUMNS + " FROM agent_run WHERE user_id = ? AND run_id = ? AND trigger_source = 'USER_CHAT' AND execution_mode = 'ASYNC' FOR UPDATE",
                     STATE_MAPPER, userId, runId.toString());
             if (runRows.isEmpty()) {
                 return new ApprovalResolution(ApprovalResolutionOutcome.NOT_FOUND, null);
@@ -487,7 +491,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         for (Candidate candidate : candidates) {
             Boolean updated = transaction.execute(tx -> {
                 List<AgentRunState> runRows = jdbc.query(
-                        "SELECT " + STATE_COLUMNS + " FROM agent_run WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC' FOR UPDATE",
+                        "SELECT " + STATE_COLUMNS + " FROM agent_run WHERE user_id = ? AND run_id = ? AND trigger_source = 'USER_CHAT' AND execution_mode = 'ASYNC' FOR UPDATE",
                         STATE_MAPPER, candidate.userId(), candidate.runId().toString());
                 if (runRows.isEmpty()) return false;
                 AgentRunState state = runRows.get(0);
@@ -564,7 +568,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         return transaction.execute(tx -> {
             List<RunLock> locked = jdbc.query("""
                             SELECT execution_mode, status, checkpoint_json FROM agent_run
-                            WHERE user_id = ? AND run_id = ? FOR UPDATE
+                            WHERE trigger_source = 'USER_CHAT' AND user_id = ? AND run_id = ? FOR UPDATE
                             """,
                     (rs, rowNum) -> new RunLock(rs.getString("execution_mode"), rs.getString("status"),
                             readCheckpoint(rs.getString("checkpoint_json"))), userId, runId.toString());
@@ -632,7 +636,7 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     @Override
     public Optional<Snapshot> getSnapshot(long userId, UUID runId) {
         return snapshotTransaction.execute(tx -> jdbc.query("SELECT " + STATE_COLUMNS + " FROM agent_run "
-                                + "WHERE user_id = ? AND run_id = ? AND execution_mode = 'ASYNC'",
+                                + "WHERE user_id = ? AND run_id = ? AND trigger_source = 'USER_CHAT' AND execution_mode = 'ASYNC'",
                         (rs, rowNum) -> mapSnapshot(rs), userId, runId.toString()).stream().findFirst());
     }
 
@@ -996,15 +1000,16 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         // 从查询发出时计时，避免把响应传输和反序列化耗时再加回任务预算。
         long queryStart = System.nanoTime();
         return jdbc.query("""
-                        SELECT task_id, user_id, run_id, tool_name, input_json, lease_owner, fence, attempts,
+                        SELECT t.task_id, t.user_id, t.run_id, t.tool_name, t.input_json, t.lease_owner, t.fence, t.attempts, r.trigger_source,
                                TIMESTAMPDIFF(MICROSECOND, CURRENT_TIMESTAMP(3), deadline_at) AS remaining_micros
-                        FROM agent_task WHERE task_id = ? AND deadline_at > CURRENT_TIMESTAMP(3)
+                        FROM agent_task t JOIN agent_run r ON t.user_id = r.user_id AND t.run_id = r.run_id
+                        WHERE t.task_id = ? AND t.deadline_at > CURRENT_TIMESTAMP(3)
                         """,
                 (rs, rowNum) -> new Task(UUID.fromString(rs.getString("task_id")), rs.getLong("user_id"),
                         UUID.fromString(rs.getString("run_id")), rs.getString("tool_name"),
                         readObject(rs.getString("input_json")), rs.getString("lease_owner"),
                         rs.getLong("fence"), rs.getInt("attempts"),
-                        ReportDeadline.fromDatabase(queryStart, rs.getLong("remaining_micros"))),
+                        ReportDeadline.fromDatabase(queryStart, rs.getLong("remaining_micros")), source(rs)),
                 taskId.toString()).stream().findFirst();
     }
 
@@ -1059,11 +1064,17 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
         return timestamp == null ? null : timestamp.toInstant();
     }
 
+    private static AgentRunState.TriggerSource source(ResultSet rs) throws SQLException {
+        String value = rs.getString("trigger_source");
+        if (value == null) throw new IllegalStateException("缺少运行来源");
+        return AgentRunState.TriggerSource.valueOf(value);
+    }
+
     private final RowMapper<AgentRunState> STATE_MAPPER = (rs, rowNum) -> AgentRunState.restore(
             UUID.fromString(rs.getString("run_id")), rs.getLong("user_id"), rs.getString("message"),
             AgentRunState.Status.valueOf(rs.getString("status")), rs.getInt("decision_count"),
             rs.getString("answer"), rs.getLong("version"), readCheckpoint(rs.getString("checkpoint_json")),
-            AgentRunState.Mode.valueOf(rs.getString("execution_mode"))).conversation(conversation(rs), rs.getBoolean("new_topic"));
+            AgentRunState.Mode.valueOf(rs.getString("execution_mode")), source(rs)).conversation(conversation(rs), rs.getBoolean("new_topic"));
 
     private AgentCheckpoint readCheckpoint(String json) {
         try {

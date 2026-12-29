@@ -12,7 +12,17 @@ public record AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> histor
                               Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,
                               ConversationAnchor conversationAnchor, List<ReferencedResource> referencedResources,
                               FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) PendingApproval pendingApproval,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) ProactiveContext proactiveContext) {
+    public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history,
+                              PendingToolCall pendingToolCall, List<String> activatedSkills,
+                              Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,
+                              ConversationAnchor conversationAnchor, List<ReferencedResource> referencedResources,
+                              FeedbackReportMeta feedbackReportMeta, MemorySnapshot memorySnapshot,
                               @JsonInclude(JsonInclude.Include.NON_NULL) PendingApproval pendingApproval) {
+        this(traceId, history, pendingToolCall, activatedSkills, businessToolCallCount, skillLoadCount,
+                allowedTools, conversationAnchor, referencedResources, feedbackReportMeta, memorySnapshot, pendingApproval, null);
+    }
     public AgentCheckpoint(UUID traceId, List<AgentModel.HistoryEntry> history,
                            PendingToolCall pendingToolCall, List<String> activatedSkills,
                            Integer businessToolCallCount, Integer skillLoadCount, List<String> allowedTools,

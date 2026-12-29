@@ -93,6 +93,7 @@ public class AgentMemoryService {
     }
 
     void enqueue(AgentRunState state) {
+        if (state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT) return;
         var auth = settings(state.userId());
         if (!auth.enabled) return;
         try {
@@ -105,9 +106,9 @@ public class AgentMemoryService {
         }
     }
 
-    private boolean allowed(long user, Row row, PostResourceAccessPolicy.Check check) {
+    private boolean allowed(long user, Row row, PostResourceAccessPolicy.Check check, boolean readOnly) {
         if (check.allows(row.refs)) return true;
-        locked(user, auth -> invalidate(user, row.item));
+        if (!readOnly) locked(user, auth -> invalidate(user, row.item));
         return false;
     }
 
@@ -119,6 +120,10 @@ public class AgentMemoryService {
     }
 
     public MemorySnapshot recallInitial(long user, String message) {
+        return recallInitial(user, message, false);
+    }
+
+    public MemorySnapshot recallInitial(long user, String message, boolean readOnly) {
         var auth = settings(user);
         if (!auth.enabled) return new MemorySnapshot(auth.authorizationVersion, List.of());
         var candidates = jdbc.query("""
@@ -130,7 +135,7 @@ public class AgentMemoryService {
         record Ranked(Row row, int score) {}
         var ranked = new ArrayList<Ranked>();
         for (var row : candidates) {
-            if (!allowed(user, row, check)) continue;
+            if (!allowed(user, row, check, readOnly)) continue;
             var terms = tokens(row.item.content);
             terms.retainAll(query);
             int score = terms.size() + switch (row.item.category) {
@@ -157,6 +162,10 @@ public class AgentMemoryService {
     }
 
     public List<ResolvedMemory> resolveForTurn(long user, MemorySnapshot snapshot, PostResourceAccessPolicy.Check check) {
+        return resolveForTurn(user, snapshot, check, false);
+    }
+
+    public List<ResolvedMemory> resolveForTurn(long user, MemorySnapshot snapshot, PostResourceAccessPolicy.Check check, boolean readOnly) {
         if (snapshot == null || snapshot.items().isEmpty() || !settings(user).permits(snapshot.authorizationVersion()))
             return List.of();
         var params = new ArrayList<Object>();
@@ -169,7 +178,7 @@ public class AgentMemoryService {
         var result = new ArrayList<ResolvedMemory>();
         for (var pin : snapshot.items()) {
             var row = byId.get(pin.memoryId());
-            if (row != null && row.item.status == ACTIVE && row.item.version == pin.version() && allowed(user, row, check))
+            if (row != null && row.item.status == ACTIVE && row.item.version == pin.version() && allowed(user, row, check, readOnly))
                 result.add(row.resolve());
         }
         return result;
@@ -185,7 +194,7 @@ public class AgentMemoryService {
                 """, rows, user)) {
             Item item = row.item;
             if (category != null && category != item.category) continue;
-            if (item.status != INVALIDATED && !allowed(user, row, check)) {
+            if (item.status != INVALIDATED && !allowed(user, row, check, false)) {
                 if (status != INVALIDATED) continue;
                 item = find(user, item.memoryId).item;
             }

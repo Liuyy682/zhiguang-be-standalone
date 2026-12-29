@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS agent_run (
     run_id CHAR(36) NOT NULL,
     conversation_id CHAR(36) NULL,
     new_topic TINYINT(1) NOT NULL DEFAULT 0,
+    trigger_source VARCHAR(24) NOT NULL DEFAULT 'USER_CHAT',
     status VARCHAR(32) NOT NULL,
     message TEXT NOT NULL,
     checkpoint_json JSON NOT NULL,

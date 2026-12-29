@@ -61,7 +61,7 @@ public class AgentMemoryJobs {
 
     void release(Job job) { transition(job, "PENDING", null, 0, true); }
 
-    private record Source(String message, String resources) {}
+    private record Source(String message, String resources, String triggerSource) {}
 
     void process(Job job) {
         try {
@@ -70,9 +70,13 @@ public class AgentMemoryJobs {
                 return;
             }
             Source source = jdbc.queryForObject("""
-                    SELECT message,JSON_EXTRACT(checkpoint_json,'$.referencedResources')
-                    FROM agent_run WHERE user_id=? AND run_id=? AND status='COMPLETED'
-                    """, (r,n) -> new Source(r.getString(1), r.getString(2)), job.user, job.run);
+                    SELECT message,CASE WHEN status='COMPLETED' THEN trigger_source END,JSON_EXTRACT(checkpoint_json,'$.referencedResources')
+                    FROM agent_run WHERE user_id=? AND run_id=?
+                    """, (r,n) -> new Source(r.getString(1), r.getString(3), r.getString(2)), job.user, job.run);
+            if (!"USER_CHAT".equals(source.triggerSource)) {
+                transition(job, "COMPLETED", null, 0, false);
+                return;
+            }
             var refs = memories.resources(source.resources);
             if (!policy.check(job.user).allows(refs)) {
                 transition(job, "COMPLETED", null, 0, false);

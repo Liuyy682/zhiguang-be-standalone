@@ -27,6 +27,12 @@ public final class AgentRunState {
         public boolean finalOnly() { return total <= 1 || business == 0; }
     }
 
+    public enum TriggerSource { USER_CHAT, PROACTIVE_TICKET }
+    private final TriggerSource triggerSource;
+    private final ProactiveContext proactiveContext;
+    public TriggerSource triggerSource() { return triggerSource; }
+    public ProactiveContext proactiveContext() { return proactiveContext; }
+
     private UUID conversationId;
     private boolean newTopic;
     private ConversationAnchor conversationAnchor;
@@ -48,12 +54,16 @@ public final class AgentRunState {
     }
 
     AgentRunState conversation(UUID id, boolean shift) {
+        if (proactiveContext != null && (id != null || shift)) throw new IllegalArgumentException("主动运行不能关联会话");
         conversationId = id;
         newTopic = shift;
         return this;
     }
 
-    void anchor(ConversationAnchor anchor) { conversationAnchor = anchor; }
+    void anchor(ConversationAnchor anchor) {
+        if (proactiveContext != null && anchor != null) throw new IllegalArgumentException("主动运行不能关联会话锚点");
+        conversationAnchor = anchor;
+    }
 
     boolean tryDeliver(AgentModel.ToolExchange exchange, java.util.function.BooleanSupplier complete) {
         var previousResources = referencedResources();
@@ -109,11 +119,13 @@ public final class AgentRunState {
     }
 
     public AgentRunState(String message, long userId, AgentRunRegistry.Run run, Set<String> allowedTools) {
-        this(message, userId, run, allowedTools, run == null ? UUID.randomUUID() : run.runId(), Mode.SYNC, Status.RUNNING);
+        this(message, userId, run, allowedTools, run == null ? UUID.randomUUID() : run.runId(), Mode.SYNC, Status.RUNNING, null);
     }
 
     private AgentRunState(String message, long userId, AgentRunRegistry.Run run, Set<String> allowedTools,
-                          UUID runId, Mode mode, Status status) {
+                          UUID runId, Mode mode, Status status, ProactiveContext context) {
+        proactiveContext = context;
+        triggerSource = context == null ? TriggerSource.USER_CHAT : TriggerSource.PROACTIVE_TICKET;
         if (allowedTools != null && allowedTools.stream().anyMatch(t -> t == null || t.isBlank())) {
             throw new IllegalArgumentException("允许的工具名称无效");
         }
@@ -135,11 +147,19 @@ public final class AgentRunState {
     }
 
     public static AgentRunState queued(String message, long userId, UUID runId, Set<String> allowedTools) {
-        return new AgentRunState(message, userId, null, allowedTools, runId, Mode.ASYNC, Status.QUEUED);
+        return new AgentRunState(message, userId, null, allowedTools, runId, Mode.ASYNC, Status.QUEUED, null);
+    }
+
+    public static AgentRunState queuedProactive(String message, long userId, UUID runId,
+                                                ProactiveContext context, Set<String> allowedTools) {
+        if (context == null) throw new IllegalArgumentException("主动运行缺少工单");
+        return new AgentRunState(message, userId, null, allowedTools, runId, Mode.ASYNC, Status.QUEUED, context);
     }
 
     private AgentRunState(UUID runId, long userId, String message, Status status, int decisionCount,
-                          String answer, long version, AgentCheckpoint checkpoint, Mode mode) {
+                          String answer, long version, AgentCheckpoint checkpoint, Mode mode, TriggerSource source) {
+        triggerSource = source;
+        proactiveContext = checkpoint.proactiveContext();
         this.runId = runId;
         this.userId = userId;
         this.message = message;
@@ -178,9 +198,21 @@ public final class AgentRunState {
     public static AgentRunState restore(UUID runId, long userId, String message, Status status,
                                         int decisionCount, String answer, long version,
                                         AgentCheckpoint checkpoint, Mode mode) {
+        return restore(runId, userId, message, status, decisionCount, answer, version, checkpoint, mode, TriggerSource.USER_CHAT);
+    }
+
+    public static AgentRunState restore(UUID runId, long userId, String message, Status status,
+                                        int decisionCount, String answer, long version,
+                                        AgentCheckpoint checkpoint, Mode mode, TriggerSource source) {
         if (runId == null || message == null || status == null || decisionCount < 0 || version < 0
                 || checkpoint == null || mode == null) {
             throw new IllegalArgumentException("Agent checkpoint 恢复数据无效");
+        }
+        if (source == null || (source == TriggerSource.USER_CHAT) != (checkpoint.proactiveContext() == null)
+                || source == TriggerSource.PROACTIVE_TICKET && (mode != Mode.ASYNC || checkpoint.conversationAnchor() != null
+                || status == Status.WAITING_APPROVAL || checkpoint.pendingApproval() != null
+                || checkpoint.history().stream().anyMatch(AgentModel.UserGuidance.class::isInstance))) {
+            throw new IllegalArgumentException("运行来源与检查点不符");
         }
         if ((status == Status.WAITING_TASK) != (checkpoint.pendingToolCall() != null)) {
             throw new IllegalArgumentException("Agent 等待状态与工具调用不匹配");
@@ -191,7 +223,7 @@ public final class AgentRunState {
         if (checkpoint.pendingToolCall() != null && checkpoint.pendingApproval() != null) {
             throw new IllegalArgumentException("Agent checkpoint 不能同时等待后台任务和人工审批");
         }
-        return new AgentRunState(runId, userId, message, status, decisionCount, answer, version, checkpoint, mode);
+        return new AgentRunState(runId, userId, message, status, decisionCount, answer, version, checkpoint, mode, source);
     }
 
     private static Set<String> immutableSet(Collection<String> names) {
@@ -250,12 +282,14 @@ public final class AgentRunState {
     public AgentCheckpoint checkpoint() {
         return new AgentCheckpoint(traceId, history, pendingToolCall, List.copyOf(activatedSkills),
                 businessToolCallCount, skillLoadCount, allowedTools == null ? null : List.copyOf(allowedTools),
-                conversationAnchor, referencedResources(), feedbackReportMeta, memorySnapshot, pendingApproval);
+                conversationAnchor, referencedResources(), feedbackReportMeta, memorySnapshot, pendingApproval, proactiveContext);
     }
 
     AgentRunRegistry.Run run() { return run; }
 
     void addHistoryEntry(AgentModel.HistoryEntry entry) {
+        if (proactiveContext != null && entry instanceof AgentModel.UserGuidance)
+            throw new IllegalArgumentException("主动运行不能接收指导");
         requireRunning();
         history.add(entry);
     }
@@ -273,6 +307,7 @@ public final class AgentRunState {
     }
 
     void suspendForApproval(AgentModel.ToolCall call, UUID approvalId, com.fasterxml.jackson.databind.node.ObjectNode preview) {
+        if (triggerSource != TriggerSource.USER_CHAT) throw new IllegalStateException("主动运行不能审批");
         requireRunning();
         pendingApproval = new AgentCheckpoint.PendingApproval(approvalId, call, preview);
         pendingToolCall = null;

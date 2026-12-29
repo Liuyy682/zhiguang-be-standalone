@@ -191,7 +191,7 @@ class AgentMemoryIntegrationTest {
         jdbc.update("UPDATE agent_run SET checkpoint_json=JSON_REMOVE(checkpoint_json,'$.memorySnapshot') WHERE run_id=?",
                 state.runId().toString());
         assertThat(builder.build(repo.load(user,state.runId()).orElseThrow()).memoryContext()).isNull();
-        verify(memories).recallInitial(user,"上海");
+        verify(memories).recallInitial(user,"上海",false);
     }
 
     private AgentRunState single() {
@@ -474,5 +474,50 @@ class AgentMemoryIntegrationTest {
         post.setVisible("private");
         api(patch(M+"/"+item.memoryId()),user,"{\"status\":\"ACTIVE\"}",409);
         assertThat(memories.list(user,MemoryStatus.INVALIDATED,null).memories()).hasSize(2);
+    }
+
+    @ParameterizedTest @ValueSource(booleans={true,false})
+    void proactiveLifecycle(boolean direct) {
+        var ticket = new ProactiveContext(UUID.randomUUID(),123L,"已分析");
+        var run = UUID.randomUUID();
+        var queued = AgentRunState.queuedProactive("任务",user,run,ticket,null);
+        repo.create(queued);
+        verify(memories).recallInitial(user,"任务",true);
+        assertThat(repo.getSnapshot(user,run)).isEmpty();
+        assertThat(repo.submitGuidance(user,run,UUID.randomUUID(),"指导")).isEqualTo(AgentRunRegistry.Submission.NOT_FOUND);
+        var state = claim(run);
+        assertThat(state.proactiveContext()).isEqualTo(ticket);
+        assertThatIllegalStateException().isThrownBy(() -> repo.suspendWithApproval(state));
+        repo.saveCheckpoint(state);
+        assertThat(repo.load(user,run).orElseThrow().proactiveContext()).isEqualTo(ticket);
+        jdbc.update("INSERT INTO agent_guidance(user_id,run_id,message_id,message) VALUES(?,?,?,?)",
+                user,run.toString(),UUID.randomUUID().toString(),"干扰");
+        if (direct) finish(state,"完成");
+        else assertThat(repo.tryCompleteWithoutPendingGuidance(state,"完成")).isTrue();
+        var done = repo.load(user,run).orElseThrow();
+        assertThat(done.triggerSource()).isEqualTo(AgentRunState.TriggerSource.PROACTIVE_TICKET);
+        assertThat(done.proactiveContext()).isEqualTo(ticket);
+        assertThat(done.status()).isEqualTo(AgentRunState.Status.COMPLETED);
+        assertThat(repo.pendingGuidance(user,run)).hasSize(1);
+        verify(memories,never()).enqueue(any());
+        memories.enqueue(done);
+        assertThat(jobField("COUNT(*)")).isEqualTo("0");
+        jdbc.update("INSERT INTO agent_memory_job(user_id,run_id,authorization_version) VALUES(?,?,?)",
+                user,run.toString(),memories.settings(user).authorizationVersion());
+        jobs.process(jobs.claim());
+        assertThat(jobField("status")).isEqualTo("COMPLETED");
+        verifyNoInteractions(transport);
+        jdbc.update("UPDATE agent_run SET trigger_source='UNKNOWN' WHERE user_id=? AND run_id=?",user,run.toString());
+        assertThatIllegalArgumentException().isThrownBy(() -> repo.load(user,run));
+    }
+
+    @Test void migrationCanRepeat() {
+        var script = new org.springframework.core.io.FileSystemResource("db/主动Agent运行隔离增量.sql");
+        var populator = new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(script,script);
+        populator.execute(Objects.requireNonNull(jdbc.getDataSource()));
+        assertThat(jdbc.queryForObject("""
+                SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+                AND TABLE_NAME='agent_run' AND COLUMN_NAME='trigger_source'
+                """,String.class)).isEqualTo("USER_CHAT");
     }
 }

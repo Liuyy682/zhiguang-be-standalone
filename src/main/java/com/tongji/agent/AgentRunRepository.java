@@ -120,7 +120,15 @@ public interface AgentRunRepository {
                         String status, ObjectNode result, boolean timedOut) {}
 
     record Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
-                String leaseOwner, long fence, int attempts, ReportDeadline deadline) {}
+                String leaseOwner, long fence, int attempts, ReportDeadline deadline, AgentRunState.TriggerSource triggerSource) {
+        public Task { if (triggerSource == null) throw new IllegalArgumentException("运行来源不能为空"); }
+
+        public Task(UUID taskId, long userId, UUID runId, String toolName, ObjectNode input,
+                    String leaseOwner, long fence, int attempts, ReportDeadline deadline) {
+            this(taskId, userId, runId, toolName, input, leaseOwner, fence, attempts, deadline,
+                    AgentRunState.TriggerSource.USER_CHAT);
+        }
+    }
 
     record Snapshot(UUID runId, String status, String answer, String errorMessage,
                     TaskView task, List<UUID> unappliedGuidanceIds,

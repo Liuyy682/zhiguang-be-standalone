@@ -126,7 +126,8 @@ public class AgentScheduler {
                         .orElseThrow(() -> new IllegalArgumentException("反馈报告任务参数无效"));
                 // 直接执行现有工具，沿用其读取帖子时的权限复查。
                 result = mapper.valueToTree(report.execute(arguments,
-                        new ToolInvocationContext(task.userId(), true, AgentRunState.Mode.ASYNC, task.deadline())));
+                        new ToolInvocationContext(task.userId(), true, AgentRunState.Mode.ASYNC, task.deadline(),
+                                task.runId(), null, null, null, task.triggerSource())));
             } catch (ReportDeadline.ExpiredException expired) {
                 // 由数据库按截止时间统一标记失败，避免旧 Worker 覆盖终态。
                 log.info("反馈报告已无剩余执行时间 taskId={}", id);

@@ -80,7 +80,10 @@ public class ContextProjector {
         }
         if (context.focus() != null) user(messages, envelope("focus", "HOST_STATE")
                 .put("summary", context.focus().summary()).put("topicShifted", context.focus().topicShifted()));
-        user(messages, envelope("user_request", "CONVERSATION").put("content", context.question()));
+        if (context.isProactive()) {
+            user(messages, envelope("execution_context", "HOST_STATE").set("content", mapper.valueToTree(context.executionContext())));
+            user(messages, envelope("system_trigger", "HOST_STATE").put("content", context.question()));
+        } else user(messages, envelope("user_request", "CONVERSATION").put("content", context.question()));
         appendHistory(messages, context.current());
         user(messages, tail);
         return new ProjectedRequest(input, context.imageCount() > 0);

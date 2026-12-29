@@ -71,7 +71,7 @@ class AgentMemoryTest {
         }
         var prior = new ConversationHistory.Message(1,UUID.randomUUID(),"USER","旧问".repeat(500),List.of(),null,false);
         when(history.load(eq(state),any())).thenReturn(new ConversationHistory.Layers(null,List.of(prior)));
-        when(service.resolveForTurn(eq(1L),isNull(),any())).thenReturn(List.of(
+        when(service.resolveForTurn(eq(1L),isNull(),any(),eq(false))).thenReturn(List.of(
                 new AgentMemoryService.ResolvedMemory(UUID.randomUUID(),MemoryCategory.USER_FACT,"记".repeat(200),List.of(ref))));
         var projector = new ContextProjector(mapper);
         var plain = new AgentContextBuilder(registry).build(state);
@@ -85,6 +85,6 @@ class AgentMemoryTest {
         assertThat(state.referencedResources()).isEmpty();
         assertThat(fitted.budgetSummary().pruningReasons()).containsSubsequence(
                 "COMPACT_LARGE_TOOL_RESULTS","TRIM_CONVERSATION_HISTORY","TRIM_MEMORY_CONTEXT");
-        verify(service).resolveForTurn(eq(1L),isNull(),any());
+        verify(service).resolveForTurn(eq(1L),isNull(),any(),eq(false));
     }
 }

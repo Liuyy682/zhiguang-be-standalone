@@ -182,4 +182,14 @@ class AgentTaskSchedulerTest {
         verify(repository, never()).failRun(state, "Agent 运行失败");
         verify(repository, never()).failSyncRun(any(), anyString());
     }
+
+    @Test void proactiveWorkerCarriesSource() {
+        var proactive = new AgentRunRepository.Task(task.taskId(), task.userId(), task.runId(), task.toolName(),
+                task.input(), task.leaseOwner(), task.fence(), task.attempts(), task.deadline(),
+                AgentRunState.TriggerSource.PROACTIVE_TICKET);
+        when(repository.claimTask(eq(task.taskId()), anyString())).thenReturn(Optional.of(proactive));
+        when(report.execute(any(), any())).thenReturn(degraded);
+        scheduler.pollTasks();
+        verify(report).execute(any(), argThat(c -> c.triggerSource() == proactive.triggerSource()));
+    }
 }

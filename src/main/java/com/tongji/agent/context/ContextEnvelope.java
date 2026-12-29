@@ -13,6 +13,8 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.Objects;
 
 /** 单次模型决策的逻辑输入。槽位顺序与供应商的消息布局相互独立。 */
@@ -171,8 +173,14 @@ public final class ContextEnvelope {
     CurrentContext current() { return current; }
 
     ContextEnvelope withSummary(BudgetSummary summary) {
-        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, memoryContext, summary);
+        return new ContextEnvelope(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, memoryContext, executionContext, summary);
     }
+
+    public record ExecutionContextPayload(String triggerSource, UUID ticketId, Long postId,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String progressSummary) implements Payload {}
+    private final ExecutionContextPayload executionContext;
+    public ExecutionContextPayload executionContext() { return executionContext; }
+    public boolean isProactive() { return executionContext != null; }
 
     public record MemoryEntry(String category, String content) {}
     public record MemoryContextPayload(List<MemoryEntry> memories) implements Payload {
@@ -215,6 +223,14 @@ public final class ContextEnvelope {
     ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
                     RuntimeState runtime, OutputContract contract, FocusContext focus,
                     ConversationSummaryPayload reference, MemoryContextPayload memory, BudgetSummary summary) {
+        this(prompt, catalog, skillCatalog, current, runtime, contract, focus, reference, memory, null, summary);
+    }
+
+    ContextEnvelope(SystemPrompt prompt, ToolCatalog catalog, SkillCatalog skillCatalog, CurrentContext current,
+                    RuntimeState runtime, OutputContract contract, FocusContext focus,
+                    ConversationSummaryPayload reference, MemoryContextPayload memory,
+                    ExecutionContextPayload executionContext, BudgetSummary summary) {
+        this.executionContext = executionContext;
         memoryContext = memory == null || memory.memories().isEmpty() ? null : memory;
         this.focus = focus;
         this.reference = reference;
@@ -238,6 +254,7 @@ public final class ContextEnvelope {
         slots.put(Slot.SYSTEM_PROMPT, prompt);
         if (catalog != null) slots.put(Slot.TOOL_CATALOG, catalog);
         if (skillCatalog != null) slots.put(Slot.SKILL_CATALOG, skillCatalog);
+        if (executionContext != null) slots.put(Slot.EXECUTION_CONTEXT, executionContext);
         if (focus != null) slots.put(Slot.FOCUS, focus);
         if (memoryContext != null) slots.put(Slot.MEMORY_CONTEXT, memoryContext);
         if (reference != null) slots.put(Slot.REFERENCE_CONTEXT, reference);

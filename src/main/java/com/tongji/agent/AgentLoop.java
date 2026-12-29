@@ -167,7 +167,8 @@ public class AgentLoop {
     }
 
     private void advance(AgentRunState state, int step) {
-        if (state.mode() == AgentRunState.Mode.ASYNC || state.run() != null) {
+        if (state.triggerSource() == AgentRunState.TriggerSource.USER_CHAT
+                && (state.mode() == AgentRunState.Mode.ASYNC || state.run() != null)) {
             var pending = state.mode() == AgentRunState.Mode.ASYNC
                     ? repository.pendingGuidance(state.userId(), state.runId())
                     : state.run().drain();
@@ -257,7 +258,8 @@ public class AgentLoop {
             ToolInvocationContext context = new ToolInvocationContext(
                     state.userId(), turn.context().outputContract().mode() == ContextEnvelope.Mode.ACTION_OR_FINAL,
                     state.mode(), ReportDeadline.unlimited(),
-                    state.runId(), contextBuilder.evidence(state), turn.policy().access(), contextBuilder.historyAccess(state));
+                    state.runId(), contextBuilder.evidence(state), turn.policy().access(), contextBuilder.historyAccess(state),
+                    state.triggerSource());
             if (state.mode() == AgentRunState.Mode.ASYNC) {
                 result = toolRegistry.invoke(call.name(), call.arguments().deepCopy(), context, state.history());
             } else {
