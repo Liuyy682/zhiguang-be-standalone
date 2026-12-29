@@ -62,4 +62,9 @@ public final class MemoryTestAccess {
     public static void delete(AgentMemoryService service, long user, UUID id) {
         service.delete(user, id);
     }
+
+    public static AgentMemoryService.ApplyResult applyDecision(AgentMemoryService service, long user,
+                                                               AgentMemoryService.DecisionInput input) {
+        return service.applyDecision(user, input);
+    }
 }

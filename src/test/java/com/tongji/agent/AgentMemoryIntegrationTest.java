@@ -13,6 +13,9 @@ import com.tongji.agent.memory.AgentMemoryProperties;
 import com.tongji.agent.memory.AgentMemoryScheduler;
 import com.tongji.agent.memory.AgentMemoryService;
 import com.tongji.agent.memory.MemoryCategory;
+import com.tongji.agent.memory.MemoryConflictResolver;
+import com.tongji.agent.memory.MemoryKey;
+import com.tongji.agent.memory.MemorySourceType;
 import com.tongji.agent.memory.MemoryStatus;
 import com.tongji.agent.memory.PinnedMemoryRef;
 import com.tongji.agent.model.AgentModel;
@@ -540,5 +543,229 @@ class AgentMemoryIntegrationTest {
                 SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
                 AND TABLE_NAME='agent_run' AND COLUMN_NAME='trigger_source'
                 """,String.class)).isEqualTo("USER_CHAT");
+    }
+
+    private AgentMemoryService.ApplyResult decide(AgentMemoryService service, MemoryConflictResolver.Action action,
+                                                  String scene, MemoryKey key, MemoryCategory category, String content,
+                                                  java.time.LocalDateTime eventTime, UUID targetId, Integer version,
+                                                  String refs) {
+        return MemoryTestAccess.applyDecision(service, user, new AgentMemoryService.DecisionInput(
+                action, scene, key, category, content, eventTime, targetId, version,
+                id.toString(), UUID.randomUUID().toString(), refs));
+    }
+
+    @Test void supersedeReversalAndHistoryAudit() throws Exception {
+        var t1 = java.time.LocalDateTime.of(2026, 12, 29, 10, 0, 0);
+        var t2 = t1.plusMinutes(5);
+        var t3 = t2.plusMinutes(5);
+        var r1 = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算500元", t1, null, null, null);
+        var r2 = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.CREATION_PREFERENCE, "预算300元", t2, null, null, null);
+        var r3 = decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算500元", t3, r2.memoryId(), 1, null);
+        assertThat(r1.action()).isEqualTo(MemoryConflictResolver.Action.ADD);
+        assertThat(r2.action()).isEqualTo(MemoryConflictResolver.Action.SUPERSEDE);
+        assertThat(r2.supersededMemoryId()).isEqualTo(r1.memoryId());
+        assertThat(r3.action()).isEqualTo(MemoryConflictResolver.Action.SUPERSEDE);
+        assertThat(r3.supersededMemoryId()).isEqualTo(r2.memoryId());
+
+        var activeList = api(get(M), user, null, 200).get("memories");
+        assertThat(activeList).hasSize(1);
+        assertThat(activeList.get(0).get("memoryId").asText()).isEqualTo(r3.memoryId().toString());
+        assertThat(activeList.get(0).get("sceneKey").asText()).isEqualTo("GLOBAL");
+        assertThat(activeList.get(0).get("memoryKey").asText()).isEqualTo("BUDGET_LIMIT");
+        assertThat(activeList.get(0).get("supersedesId").asText()).isEqualTo(r2.memoryId().toString());
+        assertThat(activeList.get(0).get("sourceType").asText()).isEqualTo("AUTO");
+
+        var supersededList = api(get(M + "?status=SUPERSEDED"), user, null, 200).get("memories");
+        assertThat(supersededList).hasSize(2);
+        assertThat(api(patch(M + "/" + r2.memoryId()), user, "{\"content\":\"修改历史\"}", 409).get("code").asText())
+                .isEqualTo("AGENT_MEMORY_SUPERSEDED");
+        api(patch(M + "/" + r3.memoryId()), user, "{\"status\":\"SUPERSEDED\"}", 400);
+        api(delete(M + "/" + r1.memoryId()), user, null, 204);
+        assertThat(api(get(M + "?status=SUPERSEDED"), user, null, 200).get("memories")).hasSize(1);
+    }
+
+    @Test void outOfOrderRejectedAndReconfirmKeepsPinnedVersion() {
+        var t1 = java.time.LocalDateTime.of(2026, 12, 29, 10, 0, 0);
+        var t2 = t1.plusMinutes(5);
+        var t3 = t2.plusMinutes(5);
+        var first = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算300元", t2, null, null, null);
+        var snapshot = memories.recallInitial(user, "预算");
+        assertThat(snapshot.items()).containsExactly(new PinnedMemoryRef(first.memoryId(), 1));
+
+        var stale = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算500元", t1, null, null, null);
+        assertThat(stale.action()).isEqualTo(MemoryConflictResolver.Action.SKIP);
+        assertThat(stale.skipReason()).isEqualTo(MemoryConflictResolver.SkipReason.STALE_EVENT_TIME);
+
+        var reconfirm = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算300元", t3, null, null, null);
+        assertThat(reconfirm.action()).isEqualTo(MemoryConflictResolver.Action.SKIP);
+        assertThat(reconfirm.skipReason()).isEqualTo(MemoryConflictResolver.SkipReason.DUPLICATE_RECONFIRMED);
+
+        var current = MemoryTestAccess.list(memories, user, MemoryStatus.ACTIVE, null).memories().getFirst();
+        assertThat(current.version()).isEqualTo(1);
+        assertThat(current.eventTime()).isEqualTo(t3);
+        assertThat(memories.resolveForTurn(user, snapshot, policy.check(user))).hasSize(1);
+    }
+
+    @Test void concurrentDualWorkerSupersedeConvergesToNewerEventTime() throws Exception {
+        var t0 = java.time.LocalDateTime.of(2026, 12, 29, 10, 0, 0);
+        var t1 = t0.plusMinutes(1);
+        var t2 = t0.plusMinutes(5);
+        var base = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.TRANSPORT_MODE,
+                MemoryCategory.USER_PREFERENCE, "步行", t0, null, null, null);
+
+        var gate = new java.util.concurrent.CyclicBarrier(2);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var older = pool.submit(() -> {
+                gate.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                return decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.TRANSPORT_MODE,
+                        MemoryCategory.USER_PREFERENCE, "骑车", t1, base.memoryId(), 1, null);
+            });
+            var newer = pool.submit(() -> {
+                gate.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                return decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.TRANSPORT_MODE,
+                        MemoryCategory.USER_PREFERENCE, "地铁", t2, base.memoryId(), 1, null);
+            });
+            older.get();
+            newer.get();
+        }
+
+        var actives = MemoryTestAccess.list(memories, user, MemoryStatus.ACTIVE, null).memories();
+        assertThat(actives).hasSize(1);
+        assertThat(actives.getFirst().content()).isEqualTo("地铁");
+        assertThat(actives.getFirst().eventTime()).isEqualTo(t2);
+
+        // 验证 MySQL 8 生成列唯一索引兜底生效。
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO agent_memory(memory_id,user_id,scene_key,memory_key,single_value,category,content,
+                    normalized_key,status,event_time,source_type)
+                VALUES(?,?,'GLOBAL','TRANSPORT_MODE',1,'USER_PREFERENCE','打车',?,'ACTIVE',NOW(3),'AUTO')
+                """, UUID.randomUUID().toString(), user, "0".repeat(64)))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+    }
+
+    @Test void supersedeSucceedsAtMaxActiveLimit() {
+        var t1 = java.time.LocalDateTime.of(2026, 12, 29, 10, 0, 0);
+        var slot = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算500元", t1, null, null, null);
+        for (int i = 0; i < 5; i++) {
+            MemoryTestAccess.create(memories, user, MemoryCategory.USER_FACT, "事实" + i);
+        }
+        var blocked = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.REQUIRED_SECTION,
+                MemoryCategory.USER_PREFERENCE, "包含住宿", t1.plusMinutes(1), null, null, null);
+        assertThat(blocked.action()).isEqualTo(MemoryConflictResolver.Action.SKIP);
+        assertThat(blocked.skipReason()).isEqualTo(MemoryConflictResolver.SkipReason.LIMIT_REACHED);
+
+        var replaced = decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算300元", t1.plusMinutes(2), slot.memoryId(), 1, null);
+        assertThat(replaced.action()).isEqualTo(MemoryConflictResolver.Action.SUPERSEDE);
+        assertThat(MemoryTestAccess.list(memories, user, MemoryStatus.ACTIVE, null).memories()).hasSize(6);
+    }
+
+    @Test void manualPausedDeletedAndInvalidatedBoundaries() throws Exception {
+        var t1 = java.time.LocalDateTime.of(2026, 12, 29, 10, 0, 0);
+        var auto = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算500元", t1, null, null, null);
+        // 人工修改内容后转为 MANUAL 保护
+        var edited = MemoryTestAccess.patch(memories, user, auto.memoryId(), null, "预算400元", null, 1);
+        assertThat(edited.sourceType()).isEqualTo(MemorySourceType.MANUAL);
+        var blockedManual = decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算200元", t1.plusHours(1), auto.memoryId(), edited.version(), null);
+        assertThat(blockedManual.skipReason()).isEqualTo(MemoryConflictResolver.SkipReason.MANUAL_PROTECTED);
+
+        // PAUSED 保护同单值槽位
+        MemoryTestAccess.patch(memories, user, auto.memoryId(), null, null, MemoryStatus.PAUSED, edited.version());
+        var blockedPaused = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算250元", t1.plusHours(2), null, null, null);
+        assertThat(blockedPaused.skipReason()).isEqualTo(MemoryConflictResolver.SkipReason.PAUSED_PROTECTED);
+
+        // DELETED 仅精准墓碑拦截同内容，不封死槽位
+        MemoryTestAccess.delete(memories, user, auto.memoryId());
+        var tombstoned = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算400元", t1.plusHours(3), null, null, null);
+        assertThat(tombstoned.skipReason()).isEqualTo(MemoryConflictResolver.SkipReason.DELETED_TOMBSTONE);
+        var reopened = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算300元", t1.plusHours(4), null, null, null);
+        assertThat(reopened.action()).isEqualTo(MemoryConflictResolver.Action.ADD);
+
+        // INVALIDATED 绝不复活被取代的旧 SUPERSEDED 记录
+        var refJson = mapper.writeValueAsString(List.of(new ReferencedResource(123, AccessScope.PUBLIC_POST, null)));
+        var newerWithPost = decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE, "预算150元", t1.plusHours(5), reopened.memoryId(), 1, refJson);
+        post.setVisible("private");
+        assertThat(MemoryTestAccess.list(memories, user, MemoryStatus.ACTIVE, null).memories()).isEmpty();
+        var oldStatus = jdbc.queryForObject("SELECT status FROM agent_memory WHERE memory_id=?",
+                String.class, reopened.memoryId().toString());
+        var newStatus = jdbc.queryForObject("SELECT status FROM agent_memory WHERE memory_id=?",
+                String.class, newerWithPost.memoryId().toString());
+        assertThat(oldStatus).isEqualTo("SUPERSEDED");
+        assertThat(newStatus).isEqualTo("INVALIDATED");
+    }
+
+    @Test void supersedeRollbackIsAtomic() {
+        var t1 = java.time.LocalDateTime.of(2026, 12, 29, 10, 0, 0);
+        var old = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.TITLE_STYLE,
+                MemoryCategory.CREATION_PREFERENCE, "短标题", t1, null, null, null);
+        String trigger = "trg_fail_mem_" + user;
+        jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE INSERT ON agent_memory FOR EACH ROW "
+                + "BEGIN IF NEW.content = '触发回滚' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced'; END IF; END");
+        try {
+            assertThatThrownBy(() -> decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL",
+                    MemoryKey.TITLE_STYLE, MemoryCategory.CREATION_PREFERENCE, "触发回滚",
+                    t1.plusMinutes(1), old.memoryId(), 1, null))
+                    .isInstanceOf(RuntimeException.class);
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS " + trigger);
+        }
+        var rows = jdbc.queryForMap("SELECT status,version,content FROM agent_memory WHERE memory_id=?",
+                old.memoryId().toString());
+        assertThat(rows.get("status")).isEqualTo("ACTIVE");
+        assertThat(((Number) rows.get("version")).intValue()).isEqualTo(1);
+        assertThat(rows.get("content")).isEqualTo("短标题");
+    }
+
+    @Test void memoryConflictMigrationCanRepeatAndBackfills() {
+        var script = new org.springframework.core.io.FileSystemResource("db/长期记忆冲突裁决增量.sql");
+        var populator = new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(script, script);
+        populator.execute(Objects.requireNonNull(jdbc.getDataSource()));
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_memory' AND INDEX_NAME='uk_agent_memory_active_slot'
+                """, Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("""
+                SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_memory' AND COLUMN_NAME='scene_key'
+                """, String.class)).isEqualTo("GLOBAL");
+    }
+
+    @Test void userGuidanceEventTimePropagatedToMemory() {
+        var state = AgentRunState.queuedBuilder("常规请求", user, UUID.randomUUID()).build();
+        repo.create(state);
+        var worker = claim(state.runId());
+        var guidanceId = UUID.randomUUID();
+        repo.submitGuidance(user, state.runId(), guidanceId, "简明回答");
+        var futureMs = java.time.Instant.now().plusSeconds(120).toEpochMilli();
+        jdbc.update("UPDATE agent_guidance SET created_at=? WHERE user_id=? AND run_id=? AND message_id=?",
+                java.sql.Timestamp.from(java.time.Instant.ofEpochMilli(futureMs)),
+                user, state.runId().toString(), guidanceId.toString());
+        var pending = repo.pendingGuidance(user, state.runId());
+        assertThat(pending).hasSize(1);
+        worker.setAppliedGuidanceIds(List.of(guidanceId));
+        worker.addHistoryEntry(new AgentModel.UserGuidance(pending.getFirst().message(), pending.getFirst().createdAtEpochMs()));
+        finish(worker, "不可见答案");
+        var expectedTime = java.time.LocalDateTime.ofInstant(
+                java.time.Instant.ofEpochMilli(futureMs), java.time.ZoneId.systemDefault())
+                .truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+
+        when(transport.completeWithin(anyList(), any())).thenReturn(RESULT);
+        MemoryTestAccess.process(jobs, MemoryTestAccess.claim(jobs));
+        var item = MemoryTestAccess.list(memories, user, MemoryStatus.ACTIVE, null).memories().getFirst();
+        assertThat(item.eventTime()).isEqualTo(expectedTime);
+        assertThat(item.sourceType()).isEqualTo(MemorySourceType.AUTO);
     }
 }

@@ -8,6 +8,8 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 final class MemoryContentValidator {
+    static final String DEFAULT_SCENE = "GLOBAL";
+    private static final Pattern SCENE_KEY = Pattern.compile("^[A-Z][A-Z0-9_]{0,31}$");
     private static final Pattern SENSITIVE = Pattern.compile(
             "(?i)密码|口令|密钥|私钥|令牌|身份证|password|passwd|secret|api[-_ ]?key|token|bearer|sk-[\\w-]{8,}"
             + "|1[3-9][0-9]{9}|[0-9]{17}[0-9x]|[0-9]{15}|[^\\s@]{1,64}@[^\\s@]+\\.[^\\s@]+");
@@ -24,6 +26,13 @@ final class MemoryContentValidator {
         String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC);
         return SENSITIVE.matcher(normalized).find() || SENSITIVE.matcher(normalized
                 .replaceAll("(?U)[\\s\\p{Cf}()\\-]", "")).find();
+    }
+
+    static String normalizeSceneKey(String sceneKey) {
+        if (sceneKey == null || sceneKey.isBlank()) return DEFAULT_SCENE;
+        String value = sceneKey.strip().toUpperCase(Locale.ROOT);
+        if (!SCENE_KEY.matcher(value).matches()) throw new IllegalArgumentException("记忆场景无效");
+        return value;
     }
 
     static String validate(String content) {

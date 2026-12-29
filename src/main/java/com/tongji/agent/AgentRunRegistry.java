@@ -37,7 +37,10 @@ public class AgentRunRegistry {
         LIMIT_REACHED
     }
 
-    record Guidance(UUID messageId, String message) {
+    record Guidance(UUID messageId, String message, Long createdAtEpochMs) {
+        Guidance(UUID messageId, String message) {
+            this(messageId, message, null);
+        }
     }
 
     private record RunKey(long userId, UUID runId) {
@@ -77,7 +80,7 @@ public class AgentRunRegistry {
                 return Submission.LIMIT_REACHED;
             }
             messages.put(messageId, message);
-            pending.addLast(new Guidance(messageId, message));
+            pending.addLast(new Guidance(messageId, message, System.currentTimeMillis()));
             return Submission.ACCEPTED;
         }
 

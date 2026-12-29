@@ -103,9 +103,18 @@ class AgentLoopTest {
         registry.submit(USER_ID, runId, UUID.randomUUID(), "再比较图片");
         AgentLoop.Result result = loop.run(state);
 
-        var first = new AgentModel.UserGuidance("先检查正文");
-        var second = new AgentModel.UserGuidance("再比较图片");
-        assertThat(histories.get(2)).containsExactly(exchange, exchange, first, second);
+        assertThat(histories.get(2)).hasSize(4);
+        assertThat(histories.get(2).subList(0, 2)).containsExactly(exchange, exchange);
+        assertThat(histories.get(2).get(2)).isInstanceOfSatisfying(AgentModel.UserGuidance.class, g -> {
+            assertThat(g.message()).isEqualTo("先检查正文");
+            assertThat(g.createdAtEpochMs()).isNotNull();
+        });
+        assertThat(histories.get(2).get(3)).isInstanceOfSatisfying(AgentModel.UserGuidance.class, g -> {
+            assertThat(g.message()).isEqualTo("再比较图片");
+            assertThat(g.createdAtEpochMs()).isNotNull();
+        });
+        var first = histories.get(2).get(2);
+        var second = histories.get(2).get(3);
         assertThat(histories.get(3)).containsExactly(exchange, exchange, first, second, exchange);
         assertThat(run.finish()).isEmpty();
         assertThat(result).isEqualTo(new AgentLoop.Result("completed", "完成"));

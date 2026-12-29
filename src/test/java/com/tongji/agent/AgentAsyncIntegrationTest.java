@@ -238,7 +238,10 @@ class AgentAsyncIntegrationTest {
                 ContextEnvelope.RuntimeState.builder(3, 3, 2, AgentRunState.Status.RUNNING).build(),
                 ContextEnvelope.RuntimeState.builder(4, 2, 1, AgentRunState.Status.RUNNING).build());
         assertThat(resumed.history()).hasSize(4);
-        assertThat(resumed.history().get(2)).isEqualTo(new AgentModel.UserGuidance("优先分析评论中的建议"));
+        assertThat(resumed.history().get(2)).isInstanceOfSatisfying(AgentModel.UserGuidance.class, guidance -> {
+            assertThat(guidance.message()).isEqualTo("优先分析评论中的建议");
+            assertThat(guidance.createdAtEpochMs()).isNotNull();
+        });
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_task WHERE user_id = ? AND run_id = ?",
                 Integer.class, USER_ID, reportRunId.toString())).isEqualTo(1);
         verify(completion).completeFeedbackReport(any(), any(), any());
@@ -253,24 +256,32 @@ class AgentAsyncIntegrationTest {
         repository.submitGuidance(USER_ID, id, first, "第0条");
         assertThat(repository.submitGuidance(USER_ID, id, first, "第0条")).isEqualTo(AgentRunRegistry.Submission.ACCEPTED);
         assertThat(repository.submitGuidance(USER_ID, id, first, "冲突")).isEqualTo(AgentRunRegistry.Submission.CONFLICT);
-        List<AgentModel.HistoryEntry> history = new ArrayList<>();
-        history.add(new AgentModel.UserGuidance("第0条"));
+        List<String> expectedMessages = new ArrayList<>();
+        expectedMessages.add("第0条");
         for (int i = 1; i < 8; i++) {
             var message = "第" + i + "条";
             repository.submitGuidance(USER_ID, id, UUID.randomUUID(), message);
-            history.add(new AgentModel.UserGuidance(message));
+            expectedMessages.add(message);
         }
         assertThat(repository.submitGuidance(USER_ID, id, UUID.randomUUID(), "超出限制"))
                 .isEqualTo(AgentRunRegistry.Submission.LIMIT_REACHED);
         var fresh = freshRepository();
         var model = mock(AgentModel.class);
         var freshTools = mock(ToolRegistry.class);
-        when(model.decide(matchingContext("普通请求", history))).thenReturn(outcome(new AgentModel.FinalAnswer("完成")));
+        when(model.decide(org.mockito.ArgumentMatchers.argThat(context -> context.question().equals("普通请求")
+                && context.history().size() == expectedMessages.size()
+                && context.history().stream().allMatch(e -> e instanceof AgentModel.UserGuidance g && g.createdAtEpochMs() != null)
+                && context.history().stream().map(e -> ((AgentModel.UserGuidance) e).message()).toList().equals(expectedMessages))))
+                .thenReturn(outcome(new AgentModel.FinalAnswer("完成")));
         var candidate = fresh.runnableRuns(10).stream().filter(run -> run.runId().equals(id)).findFirst().orElseThrow();
         var state = fresh.claimRun(candidate, "history-test-worker").orElseThrow().state();
         new AgentLoop(model, freshTools, event -> {}, fresh, AgentContextBuilder.builder(freshTools).build()).run(state);
         assertThat(snapshot(id).unappliedGuidanceIds()).isEmpty();
-        assertThat(repository.load(USER_ID, id).orElseThrow().history()).isEqualTo(history);
+        var loadedHistory = repository.load(USER_ID, id).orElseThrow().history();
+        assertThat(loadedHistory).hasSize(expectedMessages.size());
+        assertThat(loadedHistory).allMatch(e -> e instanceof AgentModel.UserGuidance g && g.createdAtEpochMs() != null);
+        assertThat(loadedHistory.stream().map(e -> ((AgentModel.UserGuidance) e).message()).toList())
+                .isEqualTo(expectedMessages);
     }
 
     @Test
@@ -588,7 +599,11 @@ class AgentAsyncIntegrationTest {
             var tools = mock(ToolRegistry.class);
             var loop = new AgentLoop(model, tools, event -> {}, repository, AgentContextBuilder.builder(tools).build());
             assertThat(loop.run(state).answer()).isEqualTo("已应用追加要求");
-            assertThat(repository.load(USER_ID, id).orElseThrow().history()).endsWith(new AgentModel.UserGuidance("追加要求"));
+            assertThat(repository.load(USER_ID, id).orElseThrow().history().getLast())
+                    .isInstanceOfSatisfying(AgentModel.UserGuidance.class, guidance -> {
+                        assertThat(guidance.message()).isEqualTo("追加要求");
+                        assertThat(guidance.createdAtEpochMs()).isNotNull();
+                    });
         } else {
             assertThat(snapshot(id).answer()).isEqualTo("后台报告直接交付");
         }

@@ -617,11 +617,14 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     @Override
     public List<AgentRunRegistry.Guidance> pendingGuidance(long userId, UUID runId) {
         return jdbc.query("""
-                        SELECT message_id, message FROM agent_guidance
+                        SELECT message_id, message, created_at FROM agent_guidance
                         WHERE user_id = ? AND run_id = ? AND applied_at IS NULL ORDER BY id
                         """,
-                (rs, rowNum) -> new AgentRunRegistry.Guidance(UUID.fromString(rs.getString("message_id")),
-                        rs.getString("message")), userId, runId.toString());
+                (rs, rowNum) -> {
+                    Timestamp ts = rs.getTimestamp("created_at");
+                    return new AgentRunRegistry.Guidance(UUID.fromString(rs.getString("message_id")),
+                            rs.getString("message"), ts == null ? null : ts.getTime());
+                }, userId, runId.toString());
     }
 
     @Override

@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.function.Function;
 import static com.tongji.agent.memory.MemoryStatus.*;
@@ -42,22 +43,51 @@ public class AgentMemoryService {
     public record Settings(boolean enabled, long authorizationVersion) {
         boolean permits(long version) { return enabled && authorizationVersion == version; }
     }
-    public record Item(UUID memoryId, MemoryCategory category, String content, MemoryStatus status, int version,
-                       String sourceConversationId, String sourceRunId, LocalDateTime createdAt, LocalDateTime updatedAt) {}
+    public record Item(UUID memoryId, String sceneKey, MemoryKey memoryKey, MemoryCategory category, String content,
+                       MemoryStatus status, int version, LocalDateTime eventTime, UUID supersedesId,
+                       MemorySourceType sourceType, String sourceConversationId, String sourceRunId,
+                       LocalDateTime createdAt, LocalDateTime updatedAt) {}
     public record Listing(boolean memoryEnabled, long authorizationVersion, List<Item> memories) {}
     public record ResolvedMemory(UUID memoryId, MemoryCategory category, String content,
                                  List<ReferencedResource> sourceResources) {
         public MemoryEntry entry() { return new MemoryEntry(category.name(), content); }
     }
-    private record Row(Item item, List<ReferencedResource> refs) {
+    public record DecisionInput(MemoryConflictResolver.Action requestedAction, String sceneKey, MemoryKey memoryKey,
+                                MemoryCategory category, String content, LocalDateTime eventTime, UUID targetMemoryId,
+                                Integer expectedTargetVersion, String sourceConversationId, String sourceRunId,
+                                String sourceResourcesJson) {}
+    public record ApplyResult(MemoryConflictResolver.Action action, MemoryConflictResolver.SkipReason skipReason,
+                              UUID memoryId, UUID supersededMemoryId) {}
+
+    private record Row(Item item, String normalizedKey, List<ReferencedResource> refs) {
         ResolvedMemory resolve() { return new ResolvedMemory(item.memoryId, item.category, item.content, refs); }
+        MemoryConflictResolver.ExistingRecord toExisting() {
+            return new MemoryConflictResolver.ExistingRecord(item.memoryId, item.sceneKey, item.memoryKey,
+                    item.category, item.content, normalizedKey, item.status, item.version, item.eventTime,
+                    item.sourceType);
+        }
     }
     private final RowMapper<Row> rows = (r,n) -> {
         var status = MemoryStatus.valueOf(r.getString("status"));
-        return new Row(new Item(UUID.fromString(r.getString("memory_id")), MemoryCategory.valueOf(r.getString("category")),
-                status == INVALIDATED ? "[来源站内资料已失效，内容已省略]" : r.getString("content"), status,
-                r.getInt("version"), r.getString("source_conversation_id"), r.getString("source_run_id"),
-                r.getObject("created_at", LocalDateTime.class), r.getObject("updated_at", LocalDateTime.class)),
+        var supersedes = r.getString("supersedes_id");
+        var eventTime = r.getObject("event_time", LocalDateTime.class);
+        var updatedAt = r.getObject("updated_at", LocalDateTime.class);
+        return new Row(new Item(
+                UUID.fromString(r.getString("memory_id")),
+                r.getString("scene_key"),
+                MemoryKey.parseNullable(r.getString("memory_key")),
+                MemoryCategory.valueOf(r.getString("category")),
+                status == INVALIDATED ? "[来源站内资料已失效，内容已省略]" : r.getString("content"),
+                status,
+                r.getInt("version"),
+                eventTime != null ? eventTime : updatedAt,
+                supersedes == null ? null : UUID.fromString(supersedes),
+                MemorySourceType.valueOf(r.getString("source_type")),
+                r.getString("source_conversation_id"),
+                r.getString("source_run_id"),
+                r.getObject("created_at", LocalDateTime.class),
+                updatedAt),
+                r.getString("normalized_key"),
                 resources(r.getString("source_resources_json")));
     };
 
@@ -215,16 +245,111 @@ public class AgentMemoryService {
                 rows, user, id.toString()).stream().findFirst().orElseThrow(() -> new Problem("NOT_FOUND"));
     }
 
-    private boolean duplicate(long user, String key, String exclude, boolean automatic) {
+    private boolean duplicate(long user, String sceneKey, String key, String exclude, boolean automatic) {
         return !jdbc.queryForList("""
-                SELECT 1 FROM agent_memory WHERE user_id=? AND normalized_key=? AND memory_id<>?
+                SELECT 1 FROM agent_memory WHERE user_id=? AND scene_key=? AND normalized_key=? AND memory_id<>?
                 AND (status IN ('ACTIVE','PAUSED') OR (status='DELETED' AND ?)) LIMIT 1
-                """, user, key, exclude, automatic).isEmpty();
+                """, user, sceneKey, key, exclude, automatic).isEmpty();
+    }
+
+    private int activeCount(long user) {
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM agent_memory WHERE user_id=? AND status='ACTIVE'",
+                Integer.class, user);
+        return count == null ? 0 : count;
     }
 
     private boolean full(long user) {
-        return jdbc.queryForObject("SELECT COUNT(*) FROM agent_memory WHERE user_id=? AND status='ACTIVE'",
-                Integer.class, user) >= config.maxActiveMemoriesPerUser();
+        return activeCount(user) >= config.maxActiveMemoriesPerUser();
+    }
+
+    ApplyResult applyDecision(long user, DecisionInput input) {
+        return locked(user, auth -> applyDecisionLocked(user, input));
+    }
+
+    ApplyResult applyDecisionLocked(long user, DecisionInput input) {
+        Objects.requireNonNull(input, "记忆决策输入不能为空");
+        Objects.requireNonNull(input.requestedAction(), "记忆决策动作不能为空");
+        Objects.requireNonNull(input.category(), "记忆分类不能为空");
+        String sceneKey = normalizeSceneKey(input.sceneKey());
+        MemoryKey memoryKey = input.memoryKey();
+        String value = validate(input.content());
+        String normalizedKey = key(input.category(), value);
+        LocalDateTime eventTime = (input.eventTime() != null ? input.eventTime() : LocalDateTime.now())
+                .truncatedTo(ChronoUnit.MILLIS);
+
+        List<MemoryConflictResolver.ExistingRecord> sameNormalizedKeyRows = jdbc.query("""
+                SELECT * FROM agent_memory WHERE user_id=? AND scene_key=? AND normalized_key=?
+                ORDER BY updated_at DESC,memory_id ASC
+                """, rows, user, sceneKey, normalizedKey).stream().map(Row::toExisting).toList();
+
+        List<MemoryConflictResolver.ExistingRecord> sameSlotRows = List.of();
+        if (memoryKey != null && memoryKey.singleValue()) {
+            sameSlotRows = jdbc.query("""
+                    SELECT * FROM agent_memory WHERE user_id=? AND scene_key=? AND memory_key=?
+                    AND status IN ('ACTIVE','PAUSED') ORDER BY updated_at DESC,memory_id ASC
+                    """, rows, user, sceneKey, memoryKey.name()).stream().map(Row::toExisting).toList();
+        }
+
+        MemoryConflictResolver.ExistingRecord explicitTarget = null;
+        if (input.targetMemoryId() != null) {
+            explicitTarget = jdbc.query("SELECT * FROM agent_memory WHERE user_id=? AND memory_id=?",
+                    rows, user, input.targetMemoryId().toString()).stream().findFirst().map(Row::toExisting).orElse(null);
+        }
+
+        var cmd = new MemoryConflictResolver.Command(
+                input.requestedAction(), sceneKey, memoryKey, input.category(), value, normalizedKey,
+                eventTime, input.targetMemoryId(), input.expectedTargetVersion(), MemorySourceType.AUTO);
+        var resolution = MemoryConflictResolver.resolve(cmd, sameNormalizedKeyRows, sameSlotRows,
+                explicitTarget, activeCount(user), config.maxActiveMemoriesPerUser());
+
+        return switch (resolution.action()) {
+            case SKIP -> {
+                if (resolution.advanceEventTime() && resolution.targetMemoryId() != null) {
+                    jdbc.update("""
+                            UPDATE agent_memory SET event_time=?
+                            WHERE user_id=? AND memory_id=? AND status='ACTIVE' AND event_time<?
+                            """, eventTime, user, resolution.targetMemoryId().toString(), eventTime);
+                }
+                yield new ApplyResult(MemoryConflictResolver.Action.SKIP, resolution.reason(),
+                        resolution.targetMemoryId(), null);
+            }
+            case ADD -> {
+                UUID id = UUID.randomUUID();
+                insertRow(id, user, sceneKey, memoryKey, input.category(), value, normalizedKey, eventTime,
+                        null, MemorySourceType.AUTO, input.sourceConversationId(), input.sourceRunId(),
+                        input.sourceResourcesJson());
+                yield new ApplyResult(MemoryConflictResolver.Action.ADD, MemoryConflictResolver.SkipReason.NONE,
+                        id, null);
+            }
+            case SUPERSEDE -> {
+                UUID targetId = resolution.targetMemoryId();
+                // 先置旧行为 SUPERSEDED 释放单值生成列唯一槽位，再插入新 ACTIVE 行。
+                int updated = jdbc.update("""
+                        UPDATE agent_memory SET status='SUPERSEDED',version=version+1
+                        WHERE user_id=? AND memory_id=? AND status='ACTIVE' AND version=?
+                        """, user, targetId.toString(), resolution.expectedTargetVersion());
+                if (updated != 1) throw new IllegalStateException("AGENT_MEMORY_SUPERSEDE_CONFLICT");
+                UUID id = UUID.randomUUID();
+                insertRow(id, user, sceneKey, memoryKey, input.category(), value, normalizedKey, eventTime,
+                        targetId, MemorySourceType.AUTO, input.sourceConversationId(), input.sourceRunId(),
+                        input.sourceResourcesJson());
+                yield new ApplyResult(MemoryConflictResolver.Action.SUPERSEDE, MemoryConflictResolver.SkipReason.NONE,
+                        id, targetId);
+            }
+        };
+    }
+
+    private void insertRow(UUID id, long user, String sceneKey, MemoryKey memoryKey, MemoryCategory category,
+                           String value, String normalizedKey, LocalDateTime eventTime, UUID supersedesId,
+                           MemorySourceType sourceType, String conversation, String run, String refs) {
+        int singleValue = memoryKey != null && memoryKey.singleValue() ? 1 : 0;
+        jdbc.update("""
+                INSERT INTO agent_memory(memory_id,user_id,scene_key,memory_key,single_value,category,content,
+                    normalized_key,event_time,supersedes_id,source_type,source_conversation_id,source_run_id,
+                    source_resources_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, id.toString(), user, sceneKey, memoryKey == null ? null : memoryKey.name(), singleValue,
+                category.name(), value, normalizedKey, eventTime,
+                supersedesId == null ? null : supersedesId.toString(), sourceType.name(), conversation, run, refs);
     }
 
     Item create(long user, MemoryCategory category, String content) {
@@ -235,7 +360,7 @@ public class AgentMemoryService {
     UUID insert(long user, MemoryCategory category, String value, String conversation, String run, String refs) {
         String key = key(category, value);
         boolean automatic = run != null;
-        if (duplicate(user, key, "", automatic)) {
+        if (duplicate(user, DEFAULT_SCENE, key, "", automatic)) {
             if (automatic) return null;
             throw new Problem("CONFLICT");
         }
@@ -244,20 +369,21 @@ public class AgentMemoryService {
             throw new Problem("LIMIT_REACHED");
         }
         UUID id = UUID.randomUUID();
-        jdbc.update("""
-                INSERT INTO agent_memory(memory_id,user_id,category,content,normalized_key,
-                    source_conversation_id,source_run_id,source_resources_json) VALUES(?,?,?,?,?,?,?,?)
-                """, id.toString(), user, category.name(), value, key, conversation, run, refs);
+        LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MILLIS);
+        insertRow(id, user, DEFAULT_SCENE, null, category, value, key, now, null,
+                automatic ? MemorySourceType.AUTO : MemorySourceType.MANUAL, conversation, run, refs);
         return id;
     }
 
     Item patch(long user, UUID id, MemoryCategory category, String content, MemoryStatus status, Integer expected) {
-        if (status == INVALIDATED || status == DELETED || status == null && content == null && category == null)
+        if (status == INVALIDATED || status == DELETED || status == SUPERSEDED
+                || status == null && content == null && category == null)
             throw new IllegalArgumentException();
         Item updated = locked(user, auth -> {
             var row = find(user, id);
             var old = row.item;
             if (old.status == INVALIDATED) throw new Problem("INVALIDATED");
+            if (old.status == SUPERSEDED) throw new Problem("SUPERSEDED");
             if (!policy.check(user).allows(row.refs)) {
                 invalidate(user, old);
                 return null;
@@ -267,12 +393,21 @@ public class AgentMemoryService {
             var value = validate(content == null ? old.content : content);
             var next = status == null ? old.status : status;
             String key = key(type, value);
-            if (duplicate(user, key, id.toString(), false)) throw new Problem("CONFLICT");
+            if (duplicate(user, old.sceneKey, key, id.toString(), false)) throw new Problem("CONFLICT");
             if (next == ACTIVE && old.status == PAUSED && full(user)) throw new Problem("LIMIT_REACHED");
-            jdbc.update("""
-                    UPDATE agent_memory SET category=?,content=?,normalized_key=?,status=?,version=version+1
-                    WHERE user_id=? AND memory_id=?
-                    """, type.name(), value, key, next.name(), user, id.toString());
+            boolean editedContent = content != null || category != null;
+            if (editedContent) {
+                jdbc.update("""
+                        UPDATE agent_memory SET category=?,content=?,normalized_key=?,status=?,
+                            source_type='MANUAL',event_time=NOW(3),version=version+1
+                        WHERE user_id=? AND memory_id=?
+                        """, type.name(), value, key, next.name(), user, id.toString());
+            } else {
+                jdbc.update("""
+                        UPDATE agent_memory SET category=?,content=?,normalized_key=?,status=?,version=version+1
+                        WHERE user_id=? AND memory_id=?
+                        """, type.name(), value, key, next.name(), user, id.toString());
+            }
             return find(user, id).item;
         });
         // 失效标记必须先提交。

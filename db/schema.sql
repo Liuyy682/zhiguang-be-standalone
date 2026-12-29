@@ -285,18 +285,31 @@ CREATE TABLE IF NOT EXISTS agent_memory_setting (
 CREATE TABLE IF NOT EXISTS agent_memory (
     memory_id CHAR(36) NOT NULL PRIMARY KEY,
     user_id BIGINT UNSIGNED NOT NULL,
+    scene_key VARCHAR(32) NOT NULL DEFAULT 'GLOBAL',
+    memory_key VARCHAR(64) NULL,
+    single_value TINYINT(1) NOT NULL DEFAULT 0,
+    active_slot_key VARCHAR(128) GENERATED ALWAYS AS (
+        IF(status = 'ACTIVE' AND single_value = 1 AND memory_key IS NOT NULL,
+           CONCAT(scene_key, '|', memory_key), NULL)
+    ) STORED,
     category VARCHAR(32) NOT NULL,
     content VARCHAR(500) NOT NULL,
     normalized_key CHAR(64) NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
     version INT UNSIGNED NOT NULL DEFAULT 1,
+    event_time DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    supersedes_id CHAR(36) NULL,
+    source_type VARCHAR(16) NOT NULL DEFAULT 'AUTO',
     source_conversation_id CHAR(36) NULL,
     source_run_id CHAR(36) NULL,
     source_resources_json JSON NULL,
     created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    UNIQUE KEY uk_agent_memory_active_slot (user_id, active_slot_key),
     KEY ix_agent_memory_user_status (user_id, status, updated_at, memory_id),
-    KEY ix_agent_memory_user_key (user_id, normalized_key),
+    KEY ix_agent_memory_user_key (user_id, scene_key, normalized_key),
+    KEY ix_agent_memory_user_slot (user_id, scene_key, memory_key, status),
+    KEY ix_agent_memory_supersedes (user_id, supersedes_id),
     KEY ix_agent_memory_source_run (user_id, source_run_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

@@ -144,10 +144,18 @@ public class AgentModel {
         }
     }
 
-    public record UserGuidance(String message) implements HistoryEntry {
+    public record UserGuidance(String message,
+                               @JsonInclude(JsonInclude.Include.NON_NULL) Long createdAtEpochMs) implements HistoryEntry {
+        public UserGuidance(String message) {
+            this(message, null);
+        }
+
         public UserGuidance {
             if (message == null) {
                 throw new IllegalArgumentException("Agent 用户指示数据无效");
+            }
+            if (createdAtEpochMs != null && createdAtEpochMs < 0) {
+                throw new IllegalArgumentException("Agent 用户指示时间无效");
             }
         }
     }

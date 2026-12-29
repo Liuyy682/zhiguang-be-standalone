@@ -5,6 +5,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 @Service
@@ -62,7 +67,8 @@ public class AgentMemoryJobs {
 
     void release(Job job) { transition(job, "PENDING", null, 0, true); }
 
-    private record Source(String message, String resources, String triggerSource) {}
+    private record Source(String message, String resources, String triggerSource, LocalDateTime createdAt) {}
+    private record GuidanceInput(String message, Long createdAtEpochMs) {}
 
     void process(Job job) {
         try {
@@ -71,9 +77,14 @@ public class AgentMemoryJobs {
                 return;
             }
             Source source = jdbc.queryForObject("""
-                    SELECT message,CASE WHEN status='COMPLETED' THEN trigger_source END,JSON_EXTRACT(checkpoint_json,'$.referencedResources')
+                    SELECT message,CASE WHEN status='COMPLETED' THEN trigger_source END,
+                           JSON_EXTRACT(checkpoint_json,'$.referencedResources'),created_at
                     FROM agent_run WHERE user_id=? AND run_id=?
-                    """, (r,n) -> new Source(r.getString(1), r.getString(3), r.getString(2)), job.user, job.run);
+                    """, (r,n) -> {
+                Timestamp createdAt = r.getTimestamp(4);
+                return new Source(r.getString(1), r.getString(3), r.getString(2),
+                        createdAt == null ? null : createdAt.toLocalDateTime());
+            }, job.user, job.run);
             if (!"USER_CHAT".equals(source.triggerSource)) {
                 transition(job, "COMPLETED", null, 0, false);
                 return;
@@ -85,18 +96,46 @@ public class AgentMemoryJobs {
             }
             var inputs = new ArrayList<String>();
             inputs.add(source.message);
-            inputs.addAll(jdbc.queryForList("""
-                    SELECT h.guidance FROM agent_run r JOIN JSON_TABLE(r.checkpoint_json,'$.history[*]'
-                        COLUMNS(seq FOR ORDINALITY, kind VARCHAR(32) PATH '$.type', guidance TEXT PATH '$.message')) h
+            LocalDateTime eventTime = (source.createdAt != null ? source.createdAt : LocalDateTime.now())
+                    .truncatedTo(ChronoUnit.MILLIS);
+            var guidances = jdbc.query("""
+                    SELECT h.guidance,h.created_at_ms FROM agent_run r JOIN JSON_TABLE(r.checkpoint_json,'$.history[*]'
+                        COLUMNS(seq FOR ORDINALITY, kind VARCHAR(32) PATH '$.type',
+                                guidance TEXT PATH '$.message',
+                                created_at_ms BIGINT PATH '$.createdAtEpochMs')) h
                     WHERE r.user_id=? AND r.run_id=? AND h.kind='user_guidance' ORDER BY h.seq
-                    """, String.class, job.user, job.run));
+                    """, (r,n) -> {
+                long ms = r.getLong(2);
+                return new GuidanceInput(r.getString(1), r.wasNull() ? null : ms);
+            }, job.user, job.run);
+            for (var guidance : guidances) {
+                inputs.add(guidance.message);
+                if (guidance.createdAtEpochMs != null) {
+                    LocalDateTime guidanceTime = LocalDateTime.ofInstant(
+                            Instant.ofEpochMilli(guidance.createdAtEpochMs), ZoneId.systemDefault())
+                            .truncatedTo(ChronoUnit.MILLIS);
+                    if (guidanceTime.isAfter(eventTime)) eventTime = guidanceTime;
+                }
+            }
+            final LocalDateTime effectiveEventTime = eventTime;
             var candidates = extractor.extract(inputs);
             memories.locked(job.user, auth -> {
                 if (!transition(job, "COMPLETED", null, 0, false)) throw new LostLease();
                 if (auth.permits(job.authorization) && policy.check(job.user).allows(refs)) {
-                    for (var candidate : candidates)
-                        memories.insert(job.user, candidate.category(), candidate.content(), job.conversation,
-                                job.run, source.resources);
+                    for (var candidate : candidates) {
+                        memories.applyDecisionLocked(job.user, new AgentMemoryService.DecisionInput(
+                                MemoryConflictResolver.Action.ADD,
+                                MemoryContentValidator.DEFAULT_SCENE,
+                                null,
+                                candidate.category(),
+                                candidate.content(),
+                                effectiveEventTime,
+                                null,
+                                null,
+                                job.conversation,
+                                job.run,
+                                source.resources));
+                    }
                 }
                 return null;
             });
