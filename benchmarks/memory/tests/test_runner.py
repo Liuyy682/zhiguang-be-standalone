@@ -84,3 +84,33 @@ class Protocol(unittest.TestCase):
         messages[0]["content"] = "仅从用户本人"
         with self.assertRaisesRegex(ValueError,"D protocol switched"):
             extraction("D",messages,response,protocols)
+
+
+class ReuseBuild(unittest.TestCase):
+    def test_skip_and_compare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"run.sh").write_bytes(Path("run.sh").read_bytes())
+            for name in ("prepare.sh", "docker", "python3"):
+                stub = root/name
+                stub.write_text('#!/bin/bash\necho "'+name+' $@"\n')
+                stub.chmod(0o700)
+
+            def run(*args):
+                env = dict(os.environ, SKIP_PREPARE="1", LOCAL="0", PATH=tmp+":"+os.environ["PATH"])
+                return subprocess.run(["bash", root/"run.sh", *args], env=env, text=True, capture_output=True)
+
+            (root/".runtime").mkdir()
+            for file in ("app.jar", "schema.sql", "build.json"):
+                result = run("mock-all")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(file, result.stderr)
+                (root/".runtime"/file).touch()
+            self.assertEqual(run("mock-all", "--rev", "abc").returncode, 2)
+            result = run("mock-all", "--groups", "D")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("prepare.sh", result.stdout)
+            self.assertIn("eval.py --groups D --mode mock", result.stdout)
+            result = run("compare", "one", "two", "--require-clean")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "python3 compare.py one two --require-clean\n")

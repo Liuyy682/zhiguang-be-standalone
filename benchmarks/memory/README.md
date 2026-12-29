@@ -3,21 +3,53 @@
 在本目录运行。需要 Bash、Git、Docker Compose v2、Python 3 和可用的 Maven 仓库或缓存。使用独立项目 memorybench，MySQL 和 Redis 数据仅在本次运行中保留。不要并行运行多个批次。默认不启动 ES，关闭向量索引初始化，Kafka 监听和自动建表关闭。需要本地 ES 镜像时可设置 COMPOSE_PROFILES=es。
 
 ```bash
-./prepare.sh --rev 3f34c79
+./prepare.sh --rev 13a3145
 PYTHONPATH=.runtime/lib python3 -c 'import pymysql,cryptography'
 ./run.sh unit-test
-./run.sh mock-smoke
-./run.sh mock-all --rev 3f34c79
-./run.sh mock-all --groups B --cases cross_session_reuse1,negative_anti_pollution4
+AGENT_MEMORY_CONFLICT_RESOLUTION_ENABLED=false AGENT_MEMORY_SCENE_ISOLATION_ENABLED=false ./run.sh mock-smoke
+AGENT_MEMORY_CONFLICT_RESOLUTION_ENABLED=false AGENT_MEMORY_SCENE_ISOLATION_ENABLED=false ./run.sh mock-all --rev 13a3145
+AGENT_MEMORY_CONFLICT_RESOLUTION_ENABLED=false AGENT_MEMORY_SCENE_ISOLATION_ENABLED=false ./run.sh mock-all --groups B --cases cross_session_reuse1,negative_anti_pollution4
 ./run.sh analyze results/批次目录名
 ```
 
-宿主机执行单测需要与容器依赖兼容的 Python 3.12，或本机安装 cryptography 和 PyMySQL。也可在准备后用 `docker compose run --rm runner python -m unittest discover -s tests -v`。每次评测自动准备当前工作树，容器评测支持在子命令后任意位置传 --rev <ref>，LOCAL 模式使用预构建包，不接受 --rev。jar 和 schema 从同一个归档提取。Git 脏状态默认包含未跟踪的评测源码，指定版本时表示归档本身。评测结束自动执行 docker compose down。LOCAL=1 仅用于已经单独启动各服务且完成构建的本地 Mock 调试，不会管理服务。--judge 仅接受 none。
+宿主机执行单测需要与容器依赖兼容的 Python 3.12，或本机安装 cryptography 和 PyMySQL。也可在准备后用 `docker compose run --rm runner python -m unittest discover -s tests -v`。容器评测默认自动准备当前工作树，容器评测支持在子命令后任意位置传 --rev <ref>，LOCAL 模式使用预构建包，不接受 --rev。jar 和 schema 从同一个归档提取。Git 脏状态默认包含未跟踪的评测源码，指定版本时表示归档本身。评测结束自动执行 docker compose down。LOCAL=1 仅用于已经单独启动各服务且完成构建的本地 Mock 调试，不会管理服务。--judge 仅接受 none。
+
+## 分组和构建复用
+
+|组|Settings.enabled|AGENT_MEMORY_CONFLICT_RESOLUTION_ENABLED|AGENT_MEMORY_SCENE_ISOLATION_ENABLED|提取协议|
+|---|---|---|---|---|
+|A|false|true|true|无|
+|B|true|false|false|candidates|
+|C|true|true|false|operations|
+|D|true|true|true|operations_scene|
+
+生产与 Compose 双开关默认均为 true。默认 mock-all 和 mock-smoke 选择 A,B，必须显式关闭冲突裁决才能满足 B 协议。上面的联合命令让 A 共用 B 的开关，A 关闭记忆所以不会提取。正式消融按表分开运行。SPRING_APPLICATION_JSON 优先级高于 OS 环境变量，禁止在其中设置同名开关。切换开关必须重建 app 容器，run.sh 退出时自动 docker compose down。此次仅静态确认 Compose 透传，未在本环境运行容器。
+
+compare 的相对路径以 benchmarks/memory 为基准。不带 --out 时打印 Markdown。--require-groups 精确限定组集合，--require-clean 要求归档干净，--require-full-suite 校验每组 30 个用例、六类各五例及逐例评分，可用 --cases-file 指定清单。非全量缺 scored 时仅展示上下文均值。跨目录须同 Git、模式、judge、模型或 Mock 版本及五项哈希。SKIP_PREPARE=1 仅复用已准备的容器批次产物，要求 .runtime 下有 app.jar、schema.sql、build.json，与 --rev 互斥。重复构建可能改变 JAR 哈希。
+
+## Real DeepSeek 四组复现
 
 真实调用会产生费用并将合成对话发送到 DeepSeek。先通过环境安全注入 DEEPSEEK_API_KEY，再运行以下命令。DEEPSEEK_UPSTREAM_BASE_URL 指定上游网关，默认 https://api.deepseek.com/v1，直接运行代理时兼容旧变量 UPSTREAM。可选 DEEPSEEK_UPSTREAM_MODEL，仅在非空时覆盖顶层模型。真实密钥只传给 proxy。不要共享环境变量、容器配置或未检查的原始记录。
 
 ```bash
-./run.sh real --rev 3f34c79
+set -e
+./prepare.sh --rev 13a3145
+# 每次只允许一个批次写 results，按新增目录收集路径
+dirs=()
+for g in A B C D; do
+  before=$(find results -mindepth 1 -maxdepth 1 -type d | sort)
+  case "$g" in
+    A|D) conflict=true; scene=true ;;
+    B) conflict=false; scene=false ;;
+    C) conflict=true; scene=false ;;
+  esac
+  AGENT_MEMORY_CONFLICT_RESOLUTION_ENABLED=$conflict AGENT_MEMORY_SCENE_ISOLATION_ENABLED=$scene \
+    SKIP_PREPARE=1 ./run.sh real --groups "$g"
+  mapfile -t added < <(comm -13 <(echo "$before") <(find results -mindepth 1 -maxdepth 1 -type d | sort))
+  [[ ${#added[@]} == 1 ]]
+  dirs+=("${added[0]}")
+done
+./run.sh compare "${dirs[@]}" --require-groups A,B,C,D --require-full-suite --require-clean --out results/real-compare
 ```
 
 ## 数据链路
