@@ -81,7 +81,9 @@ def turn(row, spec, conv, token, index, dest):
                 raise ValueError("wrong request")
             decisions.append(e)
         else:
-            if spec["input"] not in data[-1]:
+            texts, protocol = extraction(row["group"], data[-1], e["response"])
+            t["protocol"] = protocol
+            if spec["input"] not in texts:
                 raise ValueError("wrong extraction")
             extracts.append(e)
     first=decisions[0]["utc"]
@@ -91,6 +93,20 @@ def turn(row, spec, conv, token, index, dest):
             raise ValueError("A contract")
     elif jobs[0]["status"]!="COMPLETED" or not extracts:
         raise ValueError(row["group"]+" contract")
+
+
+def extraction(group, payload, response):
+    try:
+        result = json.loads(json.loads(response)["choices"][0]["message"]["content"])
+        if group == "B" and isinstance(payload, list) and "operations" not in result and isinstance(result["candidates"], list):
+            return payload, "candidates"
+        if (group in ("C", "D") and isinstance(payload, dict) and isinstance(payload["inputs"], list)
+                and isinstance(payload["existingMemories"], list) and "candidates" not in result
+                and isinstance(result["operations"], list)):
+            return [turn["text"] for turn in payload["inputs"]], "operations"
+    except (KeyError, TypeError, IndexError, ValueError):
+        pass
+    raise ValueError(group + " protocol mismatch")
 
 
 def event_delta(timestamp, start):
@@ -117,7 +133,7 @@ def main():
     dest.mkdir(parents=True)
     print(dest,flush=True)
     manifest=json.loads(Path(".runtime/build.json").read_text())
-    manifest.update(start=common.utc(),hashes=common.hashes_for_run(),mock_version=proxy.VERSION,parameters=vars(args),groups=groups,planned=len(groups)*len(ids),engineering_errors=0)
+    manifest.update(start=common.utc(),hashes=common.hashes_for_run(),mock_version=proxy.VERSION,parameters=vars(args),groups=groups,planned=len(groups)*len(ids),engineering_errors=0,observed_protocols={})
     db=pymysql.connect(host="127.0.0.1" if local else "mysql",port=23906 if local else 3306,user="bench",password="bench",database="bench",autocommit=True,cursorclass=pymysql.cursors.DictCursor)
     for n in range(90):
         try:
@@ -151,6 +167,9 @@ def main():
             except Exception as exc:
                 row["error"]=str(exc) or type(exc).__name__
                 manifest["engineering_errors"]+=1
+            for t in row["turns"]:
+                if "protocol" in t:
+                    manifest["observed_protocols"][group] = t["protocol"]
             print(group,cid,row.get("error","OK"),flush=True)
             with (dest/"details.jsonl").open("a") as f:
                 print(common.dump(row),file=f)

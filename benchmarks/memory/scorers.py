@@ -62,7 +62,7 @@ def score(row):
         for e in t["events"]:
             if e["kind"]=="memory_extraction" and e["status"]==200:
                 msg=json.loads(e["response"])["choices"][0]["message"]
-                candidates.extend(json.loads(msg["content"])["candidates"])
+                candidates.extend(extracted(json.loads(msg["content"])))
         t["candidates"]=candidates
         enabled=row["group"]!="A"
         yes=spec["expected_candidates"] if enabled else []
@@ -94,3 +94,9 @@ def score(row):
     add("adherence",check(row["turns"][-1]["reply"]["answer"],case["hard_checks"]))
     metrics.setdefault("false_rejection",[0,0])
     return dict(metrics=metrics,context_bytes=sizes)
+
+
+def extracted(result):
+    if "operations" not in result:
+        return result["candidates"]
+    return [op for op in result["operations"] if isinstance(op.get("content"), str) and op["content"].strip()]

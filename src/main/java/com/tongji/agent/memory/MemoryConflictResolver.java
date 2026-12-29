@@ -63,13 +63,32 @@ public final class MemoryConflictResolver {
                               int activeCount,
                               int maxActiveMemoriesPerUser) {
         var eventTime = cmd.eventTime();
-        if (cmd.requestedAction() == Action.SKIP) {
-            if (explicitTarget != null && explicitTarget.status() == ACTIVE
-                    && eventTime.isAfter(explicitTarget.eventTime())) {
-                return new Resolution(Action.SKIP, explicitTarget.memoryId(), explicitTarget.version(),
-                        SkipReason.DUPLICATE_RECONFIRMED, true);
+        if (cmd.targetMemoryId() != null) {
+            if (explicitTarget == null || explicitTarget.status() != ACTIVE
+                    || !cmd.targetMemoryId().equals(explicitTarget.memoryId())
+                    || !explicitTarget.sceneKey().equals(cmd.sceneKey()) || cmd.requestedAction() == Action.ADD)
+                return skip(null, SkipReason.INVALID_TARGET);
+            boolean confirm = cmd.requestedAction() == Action.SKIP;
+            if (!confirm && explicitTarget.sourceType() == MANUAL)
+                return skip(explicitTarget, SkipReason.MANUAL_PROTECTED);
+            if (cmd.expectedTargetVersion() != null && !cmd.expectedTargetVersion().equals(explicitTarget.version()))
+                return skip(explicitTarget, SkipReason.INVALID_TARGET);
+            if (explicitTarget.memoryKey() != null && (!confirm || cmd.memoryKey() != null)
+                    && explicitTarget.memoryKey() != cmd.memoryKey())
+                return skip(explicitTarget, SkipReason.INVALID_TARGET);
+            if (eventTime.isBefore(explicitTarget.eventTime()))
+                return skip(explicitTarget, SkipReason.STALE_EVENT_TIME);
+            if (cmd.memoryKey() != null && cmd.memoryKey().singleValue()) {
+                for (var slot : sameSlotRows) {
+                    if (slot.status() == PAUSED) return skip(slot, SkipReason.PAUSED_PROTECTED);
+                    if (slot.status() == ACTIVE && !slot.memoryId().equals(cmd.targetMemoryId()))
+                        return skip(explicitTarget, SkipReason.INVALID_TARGET);
+                }
             }
-            return new Resolution(Action.SKIP, null, null, SkipReason.NONE, false);
+            if (confirm) return new Resolution(Action.SKIP, explicitTarget.memoryId(), explicitTarget.version(),
+                    SkipReason.DUPLICATE_RECONFIRMED, eventTime.isAfter(explicitTarget.eventTime()));
+        } else if (cmd.requestedAction() == Action.SKIP) {
+            return skip(null, SkipReason.NONE);
         }
 
         // 精确去重与墓碑检查：仅拦截 ACTIVE / PAUSED / DELETED；SUPERSEDED 与 INVALIDATED 不拦截。
@@ -82,6 +101,9 @@ public final class MemoryConflictResolver {
             else if (row.status() == DELETED) hasDeleted = true;
         }
         if (dupActive != null) {
+            if (cmd.targetMemoryId() != null && (!cmd.targetMemoryId().equals(dupActive.memoryId())
+                    || cmd.expectedTargetVersion() != null && !cmd.expectedTargetVersion().equals(dupActive.version())))
+                return skip(dupActive, SkipReason.INVALID_TARGET);
             if (eventTime.isBefore(dupActive.eventTime())) {
                 return new Resolution(Action.SKIP, dupActive.memoryId(), dupActive.version(),
                         SkipReason.STALE_EVENT_TIME, false);
@@ -95,6 +117,10 @@ public final class MemoryConflictResolver {
         if (hasDeleted) {
             return new Resolution(Action.SKIP, null, null, SkipReason.DELETED_TOMBSTONE, false);
         }
+
+        if (cmd.targetMemoryId() != null)
+            return new Resolution(Action.SUPERSEDE, explicitTarget.memoryId(), explicitTarget.version(),
+                    SkipReason.NONE, false);
 
         // 单值槽位裁决：同 (user_id, scene_key, memory_key) 下最多一条 ACTIVE。
         if (cmd.memoryKey() != null && cmd.memoryKey().singleValue()) {
@@ -116,49 +142,18 @@ public final class MemoryConflictResolver {
                     return new Resolution(Action.SKIP, slotActive.memoryId(), slotActive.version(),
                             SkipReason.STALE_EVENT_TIME, false);
                 }
-                if (cmd.targetMemoryId() != null && slotActive.memoryId().equals(cmd.targetMemoryId())
-                        && cmd.expectedTargetVersion() != null
-                        && !cmd.expectedTargetVersion().equals(slotActive.version())) {
-                    return new Resolution(Action.SKIP, slotActive.memoryId(), slotActive.version(),
-                            SkipReason.INVALID_TARGET, false);
-                }
                 return new Resolution(Action.SUPERSEDE, slotActive.memoryId(), slotActive.version(),
                         SkipReason.NONE, false);
             }
-            if (cmd.requestedAction() == Action.SUPERSEDE && cmd.targetMemoryId() != null) {
-                if (explicitTarget == null || explicitTarget.status() != ACTIVE) {
-                    return new Resolution(Action.SKIP, null, null, SkipReason.INVALID_TARGET, false);
-                }
-                return resolveExplicitSupersede(cmd, explicitTarget);
-            }
-            return resolveAdd(activeCount, maxActiveMemoriesPerUser);
-        }
-
-        if (cmd.requestedAction() == Action.SUPERSEDE) {
-            return resolveExplicitSupersede(cmd, explicitTarget);
+        } else if (cmd.requestedAction() == Action.SUPERSEDE) {
+            return skip(null, SkipReason.INVALID_TARGET);
         }
         return resolveAdd(activeCount, maxActiveMemoriesPerUser);
     }
 
-    private static Resolution resolveExplicitSupersede(Command cmd, ExistingRecord explicitTarget) {
-        if (cmd.targetMemoryId() == null || explicitTarget == null || explicitTarget.status() != ACTIVE) {
-            return new Resolution(Action.SKIP, null, null, SkipReason.INVALID_TARGET, false);
-        }
-        if (explicitTarget.sourceType() == MANUAL) {
-            return new Resolution(Action.SKIP, explicitTarget.memoryId(), explicitTarget.version(),
-                    SkipReason.MANUAL_PROTECTED, false);
-        }
-        if (cmd.expectedTargetVersion() != null
-                && !cmd.expectedTargetVersion().equals(explicitTarget.version())) {
-            return new Resolution(Action.SKIP, explicitTarget.memoryId(), explicitTarget.version(),
-                    SkipReason.INVALID_TARGET, false);
-        }
-        if (cmd.eventTime().isBefore(explicitTarget.eventTime())) {
-            return new Resolution(Action.SKIP, explicitTarget.memoryId(), explicitTarget.version(),
-                    SkipReason.STALE_EVENT_TIME, false);
-        }
-        return new Resolution(Action.SUPERSEDE, explicitTarget.memoryId(), explicitTarget.version(),
-                SkipReason.NONE, false);
+    private static Resolution skip(ExistingRecord row, SkipReason reason) {
+        return new Resolution(Action.SKIP, row == null ? null : row.memoryId(),
+                row == null ? null : row.version(), reason, false);
     }
 
     private static Resolution resolveAdd(int activeCount, int maxActiveMemoriesPerUser) {

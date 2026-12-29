@@ -67,4 +67,13 @@ public final class MemoryTestAccess {
                                                                AgentMemoryService.DecisionInput input) {
         return service.applyDecision(user, input);
     }
+
+    public static java.util.List<String> selected(AgentMemoryService service, long user, String input) {
+        return service.selectForExtraction(user, java.util.List.of(input)).stream()
+                .map(AgentMemoryService.ExistingMemoryRef::content).toList();
+    }
+
+    public static void verifyNoSelection(AgentMemoryService service) {
+        verify(service, never()).selectForExtraction(anyLong(), anyList());
+    }
 }

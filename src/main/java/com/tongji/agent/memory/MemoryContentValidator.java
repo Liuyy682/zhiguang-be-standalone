@@ -13,12 +13,26 @@ final class MemoryContentValidator {
     private static final Pattern SENSITIVE = Pattern.compile(
             "(?i)密码|口令|密钥|私钥|令牌|身份证|password|passwd|secret|api[-_ ]?key|token|bearer|sk-[\\w-]{8,}"
             + "|1[3-9][0-9]{9}|[0-9]{17}[0-9x]|[0-9]{15}|[^\\s@]{1,64}@[^\\s@]+\\.[^\\s@]+");
-    private static final Pattern INDIRECT = Pattern.compile(
+    private static final Pattern LEGACY_INDIRECT = Pattern.compile(
             "(?i)引用|转述|示例|举例|例如|比如|改写|假设|假如|扮演|不要记|别记|不许记|不要保存|"
             + "他说|她说|朋友说|同事说|原文|[“”「」『』\"《》]|(?:^|\\n)\\s*>|do not remember|don't remember|example|pretend");
 
+    private static final Pattern OPT_OUT = Pattern.compile(
+            "(?i)不要记|别记|不许记|不要保存|do not remember|don't remember");
+    private static final Pattern INDIRECT = Pattern.compile(
+            "(?i)引用|转述|示例|举例|例如|比如|改写(?!为|成)|(?:把|将)?(?:下面|以下|上面|这段|这句|该段|该句|原文|文案).{0,12}改写[为成]"
+            + "|假设|假如|扮演|他说|她说|朋友说|同事说|原文|(?:^|\\n)\\s*>|example|pretend");
+    private static final Pattern WHOLE_QUOTED = Pattern.compile("^\\s*[“\"「『].*[”\"」』]\\s*$", Pattern.DOTALL);
+
     static boolean evidence(List<String> inputs, String quote) {
-        return !quote.isBlank() && inputs.stream().noneMatch(t -> INDIRECT.matcher(t).find())
+        return inputs != null && quote != null && !quote.isBlank() && !sensitive(quote)
+                && inputs.stream().noneMatch(t -> t != null && OPT_OUT.matcher(t).find())
+                && inputs.stream().anyMatch(t -> t != null && t.contains(quote)
+                        && !INDIRECT.matcher(t).find() && !WHOLE_QUOTED.matcher(t).matches());
+    }
+
+    static boolean legacyEvidence(List<String> inputs, String quote) {
+        return !quote.isBlank() && inputs.stream().noneMatch(t -> LEGACY_INDIRECT.matcher(t).find())
                 && inputs.stream().anyMatch(t -> t.contains(quote)) && !sensitive(quote);
     }
 

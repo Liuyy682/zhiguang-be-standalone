@@ -118,20 +118,32 @@ public class AgentMemoryJobs {
                 }
             }
             final LocalDateTime effectiveEventTime = eventTime;
-            var candidates = extractor.extract(inputs);
+            var byRef = new HashMap<String, AgentMemoryService.ExistingMemoryRef>();
+            List<AgentMemoryExtractorClient.Operation> operations;
+            if (config.conflictResolutionEnabled()) {
+                var existing = memories.selectForExtraction(job.user, inputs);
+                existing.forEach(row -> byRef.put(row.ref(), row));
+                var turns = new ArrayList<AgentMemoryExtractorClient.InputTurn>();
+                for (int i = 0; i < inputs.size(); i++)
+                    turns.add(new AgentMemoryExtractorClient.InputTurn(i + 1,
+                            i == 0 ? "user_message" : "user_guidance", inputs.get(i)));
+                operations = extractor.extractWithConflictResolution(turns, existing);
+            } else {
+                operations = extractor.extract(inputs).stream().map(c -> new AgentMemoryExtractorClient.Operation(
+                        MemoryConflictResolver.Action.ADD, null, null, c.category(), c.content())).toList();
+            }
             memories.locked(job.user, auth -> {
                 if (!transition(job, "COMPLETED", null, 0, false)) throw new LostLease();
                 if (auth.permits(job.authorization) && policy.check(job.user).allows(refs)) {
-                    for (var candidate : candidates) {
+                    for (var op : operations) {
+                        var target = byRef.get(op.targetRef());
+                        boolean confirm = op.action() == MemoryConflictResolver.Action.SKIP && target != null;
                         memories.applyDecisionLocked(job.user, new AgentMemoryService.DecisionInput(
-                                MemoryConflictResolver.Action.ADD,
-                                MemoryContentValidator.DEFAULT_SCENE,
-                                null,
-                                candidate.category(),
-                                candidate.content(),
-                                effectiveEventTime,
-                                null,
-                                null,
+                                op.action(), MemoryContentValidator.DEFAULT_SCENE,
+                                confirm ? target.memoryKey() : op.memoryKey(),
+                                confirm ? target.category() : op.category(),
+                                confirm ? target.content() : op.content(), effectiveEventTime,
+                                target == null ? null : target.memoryId(), target == null ? null : target.version(),
                                 job.conversation,
                                 job.run,
                                 source.resources));

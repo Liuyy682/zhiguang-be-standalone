@@ -91,3 +91,16 @@ class ProxyTest(unittest.TestCase):
         s="我今后偏好“步行”"
         self.assertEqual(extract(s),[dict(content=s,evidence=s,category="USER_PREFERENCE")])
         self.assertEqual(extract("朋友说我以后偏好步行"),[])
+
+class Extraction(unittest.TestCase):
+    def test_protocols(self):
+        text = "我以后都坐地铁"
+        def result(payload):
+            messages = [dict(role="system", content="仅从用户本人"), dict(role="user", content=json.dumps(payload))]
+            return json.loads(proxy.mock(messages)["choices"][0]["message"]["content"])
+        self.assertEqual(result([text]), {"candidates":[dict(category="USER_PREFERENCE",content=text,evidence=text)]})
+        for previous, action in [(None,"ADD"), ("骑车","SUPERSEDE"), (text,"SKIP")]:
+            rows = [dict(ref="M1",memoryKey="TRANSPORT_MODE",content=previous)] if previous else []
+            op, = result(dict(inputs=[dict(text=text)],existingMemories=rows))["operations"]
+            self.assertEqual((op["action"],op["targetRef"],op["memoryKey"]),
+                             (action,"M1" if previous else None,"TRANSPORT_MODE"))

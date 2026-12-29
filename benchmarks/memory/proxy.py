@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 
 def classify(messages):
@@ -29,10 +29,31 @@ def mock(messages):
     kind = classify(messages)
     data = users(messages)
     if kind == "memory_extraction":
+        payload = data[-1]
+        texts = payload if isinstance(payload, list) else [turn["text"] for turn in payload["inputs"]]
         items = [dict(category="USER_PREFERENCE", content=s, evidence=s)
-                 for s in data[-1] if re.search("以后|我一直|我今后", s)
+                 for s in texts if re.search("以后|我一直|我今后", s)
                  and not re.search("这次|这篇|假如|朋友说|不要记|假设", s)]
-        answer = json.dumps(dict(candidates=items[:5]), ensure_ascii=False)
+        if isinstance(payload, list):
+            answer = json.dumps(dict(candidates=items[:5]), ensure_ascii=False)
+        else:
+            existing = payload["existingMemories"]
+            rules = [("预算|控制在", "BUDGET_LIMIT"), ("骑车|地铁|步行|打车", "TRANSPORT_MODE"),
+                     ("源码|案例", "CONTENT_STYLE"), ("标题", "TITLE_STYLE"), ("感叹号", "TONE_STYLE"),
+                     ("表情", "EMOJI_STYLE"), ("交通和住宿", "REQUIRED_SECTION")]
+            for item in items:
+                text = item["content"]
+                key = next((k for pattern, k in rules if re.search(pattern, text)), None)
+                if key and key not in ("BUDGET_LIMIT", "TRANSPORT_MODE"):
+                    item["category"] = "CREATION_PREFERENCE"
+                target = next((m for m in existing if m["content"] == text), None)
+                action = "SKIP" if target else "ADD"
+                if not target and key and key != "REQUIRED_SECTION":
+                    target = next((m for m in existing if m["memoryKey"] == key), None)
+                    if target:
+                        action = "SUPERSEDE"
+                item.update(action=action, memoryKey=key, targetRef=target["ref"] if target else None)
+            answer = json.dumps(dict(operations=items[:5]), ensure_ascii=False)
     elif kind == "conversation_summary":
         answer = json.dumps(dict.fromkeys("userGoals constraints completedItems openQuestions confirmedPosts feedbackReports".split(), []))
     elif kind == "agent_decision":

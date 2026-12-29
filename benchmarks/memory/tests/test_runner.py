@@ -47,3 +47,17 @@ class Runner(unittest.TestCase):
                     self.assertEqual(len({r["category"] for r in cases() if r["case_id"] in ids}),6)
             for args in [("--rev",),("--rev","x","--rev","y"),("--rev","--groups")]:
                 self.assertEqual(invoke("mock-all",*args).returncode,2)
+
+class Protocol(unittest.TestCase):
+    def test_groups(self):
+        import json
+        from eval import extraction
+        for g in "BCD":
+            for payload in [["x"], dict(inputs=[dict(text="x")], existingMemories=[])]:
+                for name in ["candidates","operations"]:
+                    response = json.dumps(dict(choices=[dict(message=dict(content=json.dumps({name:[]})))]))
+                    if (g=="B") == isinstance(payload,list) == (name=="candidates"):
+                        self.assertEqual(extraction(g,payload,response),(["x"],name))
+                    else:
+                        with self.assertRaisesRegex(ValueError,g+" protocol mismatch"):
+                            extraction(g,payload,response)

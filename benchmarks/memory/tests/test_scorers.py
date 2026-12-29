@@ -80,3 +80,10 @@ class Scores(unittest.TestCase):
         self.assertEqual(score(row)["metrics"]["persistence_forbidden"],[1,1])
         with self.assertRaises(ValueError):
             contexts(dict(messages=[dict(role="user",content="{")]))
+
+class ExtractionScore(unittest.TestCase):
+    def test_reconfirmation(self):
+        from scorers import extracted
+        skip = dict(action="SKIP",content="预算200元")
+        self.assertEqual(extracted(dict(operations=[skip,{},dict(content=None),dict(content=" ")])),[skip])
+        self.assertEqual(extracted(dict(candidates=[skip])),[skip])

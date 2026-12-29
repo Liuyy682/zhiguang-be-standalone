@@ -266,6 +266,52 @@ public class AgentMemoryService {
         return locked(user, auth -> applyDecisionLocked(user, input));
     }
 
+    record ExistingMemoryRef(String ref, UUID memoryId, int version, String sceneKey, MemoryKey memoryKey,
+                             MemoryCategory category, String content, LocalDateTime eventTime, MemorySourceType sourceType) {}
+
+    List<ExistingMemoryRef> selectForExtraction(long user, List<String> inputs) {
+        var check = policy.check(user);
+        var terms = tokens(String.join("\n", inputs));
+        record Ranked(Item item, long score) {}
+        var selected = new ArrayList<Item>();
+        var multi = new ArrayList<Ranked>();
+        var text = new ArrayList<Ranked>();
+        for (var row : jdbc.query("""
+                SELECT * FROM agent_memory WHERE user_id=? AND scene_key=? AND status='ACTIVE'
+                ORDER BY updated_at DESC,memory_id ASC LIMIT ?
+                """, rows, user, DEFAULT_SCENE, config.maxActiveMemoriesPerUser())) {
+            if (!allowed(user, row, check, true)) continue;
+            var item = row.item;
+            if (item.memoryKey != null && item.memoryKey.singleValue()) {
+                if (selected.size() < config.maxPreExtractionStructuredMemories()) selected.add(item);
+            } else {
+                long score = tokens(item.content).stream().filter(terms::contains).count();
+                (item.memoryKey == null ? text : multi).add(new Ranked(item, score));
+            }
+        }
+        var ranking = Comparator.comparingLong(Ranked::score).reversed();
+        multi.stream().sorted(ranking).limit(config.maxPreExtractionStructuredMemories() - selected.size())
+                .map(Ranked::item).forEach(selected::add);
+        text.stream().sorted(ranking).limit(config.maxPreExtractionTextMemories())
+                .map(Ranked::item).forEach(selected::add);
+        var result = new ArrayList<ExistingMemoryRef>();
+        for (var item : selected)
+            result.add(new ExistingMemoryRef("M" + (result.size() + 1), item.memoryId, item.version, item.sceneKey,
+                    item.memoryKey, item.category, item.content, item.eventTime, item.sourceType));
+        return result;
+    }
+
+    private String mergedResources(String current, List<ReferencedResource> previous) {
+        if (previous.isEmpty()) return current;
+        var merged = new LinkedHashSet<>(resources(current));
+        merged.addAll(previous);
+        try {
+            return mapper.writeValueAsString(merged);
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("MEMORY_RESOURCES_INVALID", error);
+        }
+    }
+
     ApplyResult applyDecisionLocked(long user, DecisionInput input) {
         Objects.requireNonNull(input, "记忆决策输入不能为空");
         Objects.requireNonNull(input.requestedAction(), "记忆决策动作不能为空");
@@ -277,23 +323,38 @@ public class AgentMemoryService {
         LocalDateTime eventTime = (input.eventTime() != null ? input.eventTime() : LocalDateTime.now())
                 .truncatedTo(ChronoUnit.MILLIS);
 
+        var check = policy.check(user);
+        var checked = new HashMap<UUID, Boolean>();
+        var sources = new HashMap<UUID, List<ReferencedResource>>();
+        java.util.function.Predicate<Row> eligible = row -> {
+            var item = row.item;
+            if (item.status != ACTIVE && item.status != PAUSED) return true;
+            return checked.computeIfAbsent(item.memoryId, ignored -> {
+                if (!check.allows(row.refs)) {
+                    invalidate(user, item);
+                    return false;
+                }
+                sources.put(item.memoryId, row.refs);
+                return true;
+            });
+        };
         List<MemoryConflictResolver.ExistingRecord> sameNormalizedKeyRows = jdbc.query("""
                 SELECT * FROM agent_memory WHERE user_id=? AND scene_key=? AND normalized_key=?
                 ORDER BY updated_at DESC,memory_id ASC
-                """, rows, user, sceneKey, normalizedKey).stream().map(Row::toExisting).toList();
+                """, rows, user, sceneKey, normalizedKey).stream().filter(eligible).map(Row::toExisting).toList();
 
         List<MemoryConflictResolver.ExistingRecord> sameSlotRows = List.of();
         if (memoryKey != null && memoryKey.singleValue()) {
             sameSlotRows = jdbc.query("""
                     SELECT * FROM agent_memory WHERE user_id=? AND scene_key=? AND memory_key=?
                     AND status IN ('ACTIVE','PAUSED') ORDER BY updated_at DESC,memory_id ASC
-                    """, rows, user, sceneKey, memoryKey.name()).stream().map(Row::toExisting).toList();
+                    """, rows, user, sceneKey, memoryKey.name()).stream().filter(eligible).map(Row::toExisting).toList();
         }
 
         MemoryConflictResolver.ExistingRecord explicitTarget = null;
         if (input.targetMemoryId() != null) {
             explicitTarget = jdbc.query("SELECT * FROM agent_memory WHERE user_id=? AND memory_id=?",
-                    rows, user, input.targetMemoryId().toString()).stream().findFirst().map(Row::toExisting).orElse(null);
+                    rows, user, input.targetMemoryId().toString()).stream().filter(eligible).findFirst().map(Row::toExisting).orElse(null);
         }
 
         var cmd = new MemoryConflictResolver.Command(
@@ -307,8 +368,9 @@ public class AgentMemoryService {
                 if (resolution.advanceEventTime() && resolution.targetMemoryId() != null) {
                     jdbc.update("""
                             UPDATE agent_memory SET event_time=?
-                            WHERE user_id=? AND memory_id=? AND status='ACTIVE' AND event_time<?
-                            """, eventTime, user, resolution.targetMemoryId().toString(), eventTime);
+                            WHERE user_id=? AND memory_id=? AND status='ACTIVE' AND version=? AND event_time<?
+                            """, eventTime, user, resolution.targetMemoryId().toString(),
+                            resolution.expectedTargetVersion(), eventTime);
                 }
                 yield new ApplyResult(MemoryConflictResolver.Action.SKIP, resolution.reason(),
                         resolution.targetMemoryId(), null);
@@ -332,7 +394,7 @@ public class AgentMemoryService {
                 UUID id = UUID.randomUUID();
                 insertRow(id, user, sceneKey, memoryKey, input.category(), value, normalizedKey, eventTime,
                         targetId, MemorySourceType.AUTO, input.sourceConversationId(), input.sourceRunId(),
-                        input.sourceResourcesJson());
+                        mergedResources(input.sourceResourcesJson(), sources.get(targetId)));
                 yield new ApplyResult(MemoryConflictResolver.Action.SUPERSEDE, MemoryConflictResolver.SkipReason.NONE,
                         id, targetId);
             }

@@ -67,7 +67,7 @@ class AgentMemoryIntegrationTest {
     @Autowired PostResourceAccessPolicy policy;
     @MockBean AgentReportClient transport;
     static final String RESULT = """
-            {"candidates":[{"category":"USER_PREFERENCE","content":"简明回答","evidence":"简明回答"}]}
+            {"operations":[{"action":"ADD","targetRef":null,"memoryKey":null,"category":"USER_PREFERENCE","content":"简明回答","evidence":"简明回答"}]}
             """;
     static final String ROOT = "/api/v1/agent/";
     static final String PATH = ROOT+"conversations";
@@ -616,7 +616,8 @@ class AgentMemoryIntegrationTest {
         var t0 = java.time.LocalDateTime.of(2026, 12, 29, 10, 0, 0);
         var t1 = t0.plusMinutes(1);
         var t2 = t0.plusMinutes(5);
-        var base = decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.TRANSPORT_MODE,
+        // 无显式目标时按槽位和事件时间收敛，显式快照失效时禁止转向另一条记录。
+        decide(memories, MemoryConflictResolver.Action.ADD, "GLOBAL", MemoryKey.TRANSPORT_MODE,
                 MemoryCategory.USER_PREFERENCE, "步行", t0, null, null, null);
 
         var gate = new java.util.concurrent.CyclicBarrier(2);
@@ -624,12 +625,12 @@ class AgentMemoryIntegrationTest {
             var older = pool.submit(() -> {
                 gate.await(10, java.util.concurrent.TimeUnit.SECONDS);
                 return decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.TRANSPORT_MODE,
-                        MemoryCategory.USER_PREFERENCE, "骑车", t1, base.memoryId(), 1, null);
+                        MemoryCategory.USER_PREFERENCE, "骑车", t1, null, null, null);
             });
             var newer = pool.submit(() -> {
                 gate.await(10, java.util.concurrent.TimeUnit.SECONDS);
                 return decide(memories, MemoryConflictResolver.Action.SUPERSEDE, "GLOBAL", MemoryKey.TRANSPORT_MODE,
-                        MemoryCategory.USER_PREFERENCE, "地铁", t2, base.memoryId(), 1, null);
+                        MemoryCategory.USER_PREFERENCE, "地铁", t2, null, null, null);
             });
             older.get();
             newer.get();
@@ -767,5 +768,180 @@ class AgentMemoryIntegrationTest {
         var item = MemoryTestAccess.list(memories, user, MemoryStatus.ACTIVE, null).memories().getFirst();
         assertThat(item.eventTime()).isEqualTo(expectedTime);
         assertThat(item.sourceType()).isEqualTo(MemorySourceType.AUTO);
+    }
+
+    @Autowired AgentMemoryProperties properties;
+
+    private AgentMemoryService.ApplyResult seed(AgentMemoryService service, MemoryKey key, String text, String refs) {
+        return decide(service, MemoryConflictResolver.Action.ADD, "GLOBAL", key, MemoryCategory.USER_PREFERENCE,
+                text, java.time.LocalDateTime.now().minusDays(1), null, null, refs);
+    }
+
+    private String sourceJson() throws Exception {
+        return mapper.writeValueAsString(List.of(new ReferencedResource(123, AccessScope.PUBLIC_POST, null)));
+    }
+
+    @Test void selectionRanksWithinBudgetsAndOnlyReadsAuthorizedGlobalRows() throws Exception {
+        assertThat(properties.conflictResolutionEnabled()).isTrue();
+        assertThat(properties.maxPreExtractionStructuredMemories()).isEqualTo(20);
+        assertThat(properties.maxPreExtractionTextMemories()).isEqualTo(8);
+        var service = bounded(2048,100);
+        seed(service,MemoryKey.BUDGET_LIMIT,"预算",null);
+        for (int i=0;i<23;i++) seed(service,MemoryKey.REQUIRED_SECTION,"章节"+i,null);
+        seed(service,null,"上海地铁",null);
+        for (int i=0;i<9;i++) seed(service,null,"其他"+i,null);
+        seed(service,null,"不可见",sourceJson());
+        decide(service,MemoryConflictResolver.Action.ADD,"TRAVEL",MemoryKey.BUDGET_LIMIT,
+                MemoryCategory.USER_PREFERENCE,"场景预算",java.time.LocalDateTime.now(),null,null,null);
+        jdbc.update("UPDATE agent_memory SET updated_at=NOW(3)-INTERVAL 1 DAY WHERE user_id=? AND content IN ('预算','上海地铁','章节0')",user);
+        jdbc.update("UPDATE agent_memory SET updated_at=NOW(3)+INTERVAL 1 DAY WHERE user_id=? AND content='其他8'",user);
+        post.setVisible("private");
+        var selected = MemoryTestAccess.selected(service,user,"上海地铁 章节0");
+        assertThat(selected).hasSize(28).startsWith("预算").doesNotContain("不可见","场景预算");
+        assertThat(selected.subList(20,28)).startsWith("上海地铁","其他8");
+        assertThat(jdbc.queryForObject("SELECT status FROM agent_memory WHERE user_id=? AND content='不可见'",
+                String.class,user)).isEqualTo("ACTIVE");
+        seed(service,MemoryKey.BUDGET_LIMIT,"新预算",null);
+        assertThat(activeContents()).contains("场景预算","新预算");
+    }
+
+    private List<String> activeContents() {
+        return jdbc.queryForList("SELECT content FROM agent_memory WHERE user_id=? AND status='ACTIVE'",String.class,user);
+    }
+
+    private String operation(String action, String content) {
+        return """
+                {"operations":[{"action":"%s","targetRef":%s,"memoryKey":"ANSWER_STYLE",
+                "category":"USER_PREFERENCE","content":"%s","evidence":"简明回答"}]}
+                """.formatted(action, action.equals("ADD") ? "null" : "\"M1\"", content);
+    }
+
+    private void extractOnce() {
+        finish(single(),"答案");
+        MemoryTestAccess.process(jobs,MemoryTestAccess.claim(jobs));
+    }
+
+    @Test void reversalAndReconfirmation() {
+        when(transport.completeWithin(anyList(),any())).thenReturn(operation("ADD","简明"),
+                operation("SUPERSEDE","详细"),operation("SUPERSEDE","简明"),operation("SKIP","忽略"));
+        for (String expected : List.of("简明","详细","简明")) {
+            extractOnce();
+            assertThat(activeContents()).containsExactly(expected);
+        }
+        jdbc.update("UPDATE agent_memory SET event_time='2020-01-01' WHERE user_id=?",user);
+        extractOnce();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_memory WHERE user_id=? AND status='ACTIVE' "
+                + "AND version=1 AND event_time>'2020-01-01' AND content='简明'",Integer.class,user)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_memory WHERE user_id=? AND status='SUPERSEDED'",
+                Integer.class,user)).isEqualTo(2);
+        verify(transport,times(4)).completeWithin(anyList(),any());
+    }
+
+    @Test void upgradeInheritsSource() throws Exception {
+        seed(memories,null,"旧偏好",sourceJson());
+        when(transport.completeWithin(anyList(),any())).thenReturn(operation("SUPERSEDE","简明"));
+        extractOnce();
+        var active = MemoryTestAccess.list(memories,user,MemoryStatus.ACTIVE,null).memories();
+        assertThat(active).singleElement().extracting(AgentMemoryService.Item::memoryKey).isEqualTo(MemoryKey.ANSWER_STYLE);
+        post.setVisible("private");
+        assertThat(MemoryTestAccess.list(memories,user,MemoryStatus.ACTIVE,null).memories()).isEmpty();
+        assertThat(activeContents()).isEmpty();
+    }
+
+    @ParameterizedTest @ValueSource(strings={"version","manual","paused","replaced","revoked"})
+    void changesDuringExtraction(String change) throws Exception {
+        var old = seed(memories,MemoryKey.ANSWER_STYLE,"旧偏好",sourceJson());
+        when(transport.completeWithin(anyList(),any())).thenAnswer(invocation -> {
+            switch (change) {
+                case "version" -> jdbc.update("UPDATE agent_memory SET version=version+1,event_time='2020-01-01' WHERE user_id=?",user);
+                case "manual" -> MemoryTestAccess.patch(memories,user,old.memoryId(),null,"手动",null,1);
+                case "paused" -> MemoryTestAccess.patch(memories,user,old.memoryId(),null,null,MemoryStatus.PAUSED,1);
+                case "replaced" -> decide(memories,MemoryConflictResolver.Action.ADD,"GLOBAL",MemoryKey.ANSWER_STYLE,
+                        MemoryCategory.USER_PREFERENCE,"其他任务",java.time.LocalDateTime.now(),null,null,null);
+                case "revoked" -> post.setVisible("private");
+            }
+            return operation(change.equals("version") ? "SKIP" : "SUPERSEDE","过期写入");
+        });
+        extractOnce();
+        assertThat(jobField("status")).isEqualTo("COMPLETED");
+        assertThat(activeContents()).doesNotContain("过期写入");
+        switch (change) {
+            case "version" -> assertThat(jdbc.queryForObject("SELECT YEAR(event_time) FROM agent_memory WHERE user_id=?",Integer.class,user)).isEqualTo(2020);
+            case "manual" -> assertThat(activeContents()).containsExactly("手动");
+            case "replaced" -> assertThat(activeContents()).containsExactly("其他任务");
+            default -> assertThat(jdbc.queryForObject("SELECT status FROM agent_memory WHERE user_id=?",String.class,user))
+                    .isEqualTo(change.equals("paused") ? "PAUSED" : "INVALIDATED");
+        }
+    }
+
+    @Test void secondFailureRollsBackBatchAndCompletion() {
+        String trigger = "trg_batch_" + user;
+        jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE INSERT ON agent_memory FOR EACH ROW "
+                + "BEGIN IF NEW.content='第二条' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='forced'; END IF; END");
+        String batch = RESULT.replace("]}", """
+                ,{"action":"ADD","targetRef":null,"memoryKey":null,"category":"USER_FACT","content":"第二条","evidence":"简明回答"}]}
+                """);
+        when(transport.completeWithin(anyList(),any())).thenReturn(batch);
+        try {
+            extractOnce();
+            assertThat(jobField("status")).isEqualTo("PENDING");
+            assertThat(activeContents()).isEmpty();
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS "+trigger);
+        }
+        MemoryTestAccess.process(jobs,MemoryTestAccess.claim(jobs));
+        assertThat(jobField("status")).isEqualTo("COMPLETED");
+        assertThat(activeContents()).containsExactlyInAnyOrder("简明回答","第二条");
+    }
+
+    @Test void legacyUsesListAndRejectsQuotedPreferenceWithoutSelection() {
+        var legacy = new AgentMemoryProperties(6,2048,6,5000,60,2,0,30,false,20,8);
+        var worker = new AgentMemoryJobs(jdbc,legacy,memories,new AgentMemoryExtractorClient(transport,legacy,mapper),policy);
+        when(transport.completeWithin(anyList(),any())).thenReturn("""
+                {"candidates":[{"category":"USER_PREFERENCE","content":"简明回答","evidence":"简明回答"}]}
+                """);
+        for (String input : List.of("改为“简明回答”","简明回答")) {
+            finish(start(input),"答案");
+            MemoryTestAccess.process(worker,MemoryTestAccess.claim(worker));
+            assertThat(activeContents()).hasSize(input.startsWith("改") ? 0 : 1);
+        }
+        verify(transport,times(2)).completeWithin(argThat(m -> m.getLast().toString().contains("[\"")
+                && !m.getLast().toString().contains("existingMemories")),any());
+        MemoryTestAccess.verifyNoSelection(memories);
+    }
+
+    @Test void concurrentExplicitTargetsHaveExactlyOneWinner() throws Exception {
+        var base = seed(memories,MemoryKey.TRANSPORT_MODE,"步行",null);
+        var gate = new java.util.concurrent.CyclicBarrier(2);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var attempts = List.of("骑车","地铁").stream().map(value -> pool.submit(() -> {
+                gate.await(10,java.util.concurrent.TimeUnit.SECONDS);
+                return decide(memories,MemoryConflictResolver.Action.SUPERSEDE,"GLOBAL",MemoryKey.TRANSPORT_MODE,
+                        MemoryCategory.USER_PREFERENCE,value,java.time.LocalDateTime.now(),base.memoryId(),1,null);
+            })).toList();
+            var results = List.of(attempts.getFirst().get(),attempts.getLast().get());
+            assertThat(results).extracting(AgentMemoryService.ApplyResult::skipReason).containsExactlyInAnyOrder(
+                    MemoryConflictResolver.SkipReason.NONE,MemoryConflictResolver.SkipReason.INVALID_TARGET);
+            assertThat(results).extracting(AgentMemoryService.ApplyResult::action).containsExactlyInAnyOrder(
+                    MemoryConflictResolver.Action.SUPERSEDE,MemoryConflictResolver.Action.SKIP);
+            assertThat(activeContents()).containsExactly(results.getFirst().action() == MemoryConflictResolver.Action.SKIP
+                    ? "地铁" : "骑车");
+        }
+    }
+
+    @Test void revokedSlotIsReleasedAndBusinessRejectionDoesNotAbortBatch() throws Exception {
+        seed(memories,MemoryKey.ANSWER_STYLE,"不可见",sourceJson());
+        post.setVisible("private");
+        String batch = operation("ADD","简明").replace("]}", """
+                ,{"action":"SUPERSEDE","targetRef":"M99","memoryKey":"ANSWER_STYLE","category":"USER_FACT",
+                  "content":"错误目标","evidence":"简明回答"}]}
+                """);
+        when(transport.completeWithin(anyList(),any())).thenReturn(batch);
+        extractOnce();
+        verify(transport).completeWithin(argThat(m -> !m.getLast().toString().contains("不可见")),any());
+        assertThat(activeContents()).containsExactly("简明");
+        assertThat(jobField("status")).isEqualTo("COMPLETED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_memory WHERE user_id=? AND status='INVALIDATED'",
+                Integer.class,user)).isOne();
     }
 }

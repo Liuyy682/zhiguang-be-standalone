@@ -220,4 +220,28 @@ class MemoryConflictResolverTest {
         assertThat(missing.action()).isEqualTo(SKIP);
         assertThat(missing.reason()).isEqualTo(INVALID_TARGET);
     }
+
+    @Test void explicitTargetCannotRedirectOrReconfirmStaleVersion() {
+        var id = UUID.randomUUID();
+        var target = record(id,"GLOBAL",BUDGET_LIMIT,USER_PREFERENCE,"预算",ACTIVE,2,T1,AUTO);
+        for (var action : List.of(SKIP,SUPERSEDE)) {
+            for (var request : List.of(cmd(action,"OTHER",BUDGET_LIMIT,USER_PREFERENCE,"预算",T2,id,2),
+                    cmd(action,"GLOBAL",BUDGET_LIMIT,USER_PREFERENCE,"预算",T2,id,1),
+                    cmd(action,"GLOBAL",MemoryKey.TITLE_STYLE,USER_PREFERENCE,"预算",T2,id,2))) {
+                var result = MemoryConflictResolver.resolve(request,List.of(target),List.of(target),target,1,6);
+                assertThat(result.reason()).isEqualTo(INVALID_TARGET);
+                assertThat(result.advanceEventTime()).isFalse();
+            }
+        }
+        assertThat(MemoryConflictResolver.resolve(cmd(SUPERSEDE,"GLOBAL",null,USER_PREFERENCE,"新",T2,id,2),
+                List.of(),List.of(),target,1,6).reason()).isEqualTo(INVALID_TARGET);
+        var free = record(UUID.randomUUID(),"GLOBAL",null,USER_PREFERENCE,"旧",ACTIVE,1,T1,AUTO);
+        var upgrade = cmd(SUPERSEDE,"GLOBAL",BUDGET_LIMIT,USER_PREFERENCE,"新",T2,free.memoryId(),1);
+        assertThat(MemoryConflictResolver.resolve(upgrade,List.of(),List.of(),free,1,6).action()).isEqualTo(SUPERSEDE);
+        assertThat(MemoryConflictResolver.resolve(upgrade,List.of(),List.of(target),free,1,6).reason())
+                .isEqualTo(INVALID_TARGET);
+        var paused = record(id,"GLOBAL",BUDGET_LIMIT,USER_PREFERENCE,"预算",PAUSED,2,T1,AUTO);
+        assertThat(MemoryConflictResolver.resolve(upgrade,List.of(),List.of(paused),free,1,6).reason())
+                .isEqualTo(PAUSED_PROTECTED);
+    }
 }

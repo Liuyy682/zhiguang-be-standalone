@@ -56,4 +56,61 @@ class AgentMemoryTest {
                     .hasNoCause();
         }
     }
+
+    @Test void evidenceScopeAndConfig() {
+        for (String text : List.of("改为“案例”", "改写为步行", "我今后偏好“步行”")) {
+            assertThat(MemoryContentValidator.legacyEvidence(List.of(text), text)).isFalse();
+            assertThat(MemoryContentValidator.evidence(List.of("朋友说其他事情", text), text)).isTrue();
+            assertThat(MemoryContentValidator.evidence(List.of(text, "别记"), text)).isFalse();
+        }
+        for (String text : List.of("“我以后都坐地铁”", "把下面这句话改写为第一人称：我以后都坐地铁",
+                "请将这段话改写成我喜欢步行的表达", "朋友说步行", "引用步行", "假设步行", "转述步行",
+                "帮我改写步行", "不要记步行", "密码123", "> 步行"))
+            assertThat(MemoryContentValidator.evidence(List.of(text), text)).isFalse();
+        assertThat(MemoryContentValidator.evidence(List.of("步", "行"), "步行")).isFalse();
+        assertThat(new AgentMemoryProperties(6,2048,100,5000,60,3,30,17))
+                .isEqualTo(new AgentMemoryProperties(6,2048,100,5000,60,3,30,17,true,20,8));
+        assertThatThrownBy(() -> new AgentMemoryProperties(1,256,1,1,1,1,0,1,true,0,0))
+                .hasMessage("长期记忆配置无效");
+        assertThatThrownBy(() -> new AgentMemoryProperties(1,256,1,1,1,1,0,1,true,1,-1))
+                .hasMessage("长期记忆配置无效");
+    }
+
+    private static final String OP = """
+            {"action":"SUPERSEDE","targetRef":"M1","memoryKey":"TRANSPORT_MODE",
+             "category":"USER_PREFERENCE","content":"新偏好","evidence":"步行"}
+            """;
+
+    private List<AgentMemoryExtractorClient.Operation> extract(String response) {
+        when(transport.completeWithin(anyList(),any())).thenReturn(response);
+        var row = new AgentMemoryService.ExistingMemoryRef("M1", java.util.UUID.randomUUID(), 1, "GLOBAL",
+                MemoryKey.TRANSPORT_MODE, MemoryCategory.USER_PREFERENCE, "地铁",
+                java.time.LocalDateTime.now(), MemorySourceType.AUTO);
+        return client.extractWithConflictResolution(List.of(new AgentMemoryExtractorClient.InputTurn(
+                1,"user_message","步行")), List.of(row));
+    }
+
+    @Test void strictOperations() {
+        String ok = "{\"operations\":[" + OP + "]}";
+        for (String bad : List.of(ok+"{}", ok.replace("M1\"", "M1\",\"extra\":1"),
+                ok.replace("\"M1\"", "42"), ok.replace("\"步行\"", "null"),
+                "{\"operations\":[],\"operations\":[]}", "{\"operations\":[1,2,3,4,5,6]}",
+                "{\"operations\":[],\"extra\":null}", "{\"candidates\":[]}"))
+            assertThatThrownBy(() -> extract(bad)).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("MEMORY_EXTRACTION_FAILED").hasNoCause();
+    }
+
+    @Test void filterAndCoalesce() {
+        String add = OP.replace("SUPERSEDE","ADD");
+        var result = extract("{\"operations\":[" + String.join(",", OP.replace("M1","M2"),
+                OP.replace("TRANSPORT_MODE","BUDGET_LIMIT"), OP.replace("TRANSPORT_MODE","UNKNOWN"),
+                add.replace("TRANSPORT_MODE","UNKNOWN"), OP.replace("步行","飞机")) + "]}");
+        assertThat(result).containsExactly(new AgentMemoryExtractorClient.Operation(
+                MemoryConflictResolver.Action.ADD,null,null,MemoryCategory.USER_PREFERENCE,"新偏好"));
+        var latest = extract("{\"operations\":[" + String.join(",", add, OP,
+                OP.replace("SUPERSEDE","SKIP").replace("\"TRANSPORT_MODE\"","null")) + "]}");
+        assertThat(latest).singleElement().extracting(AgentMemoryExtractorClient.Operation::action)
+                .isEqualTo(MemoryConflictResolver.Action.SKIP);
+        assertThat(extract("{\"operations\":[" + OP.replace("\"M1\"","null") + "]}")).hasSize(1);
+    }
 }
