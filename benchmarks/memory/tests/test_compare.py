@@ -82,6 +82,36 @@ class Compare(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "observed_protocols"):
                 c.compare([b])
 
+    def test_offline_rescore(self):
+        from analyze import analyze, SCORING_FILES
+
+        batch = self.batch("A", 1)
+        case = self.cases[0]
+        row = dict(group="A", case_id=case["case_id"], case=case, user_id=1,
+                   before_query=[], after_query=[], turns=[dict(
+                       spec=case["query"], before=[], after=[], reply=dict(answer="技术文章示例"),
+                       events=[dict(kind="agent_decision", messages=[], llm_call_ms=2)])])
+        (batch/"details.jsonl").write_text(json.dumps(row))
+        self.edit(batch, "manifest", lambda m: m.update(window=dict(errors=[], pending=0)))
+        original = {f:f.read_bytes() for f in batch.iterdir()}
+        out = self.root/"rescored"
+        analyze(batch, out=out)
+        self.assertEqual(original, {f:f.read_bytes() for f in batch.iterdir()})
+        with self.assertRaises(FileExistsError):
+            analyze(batch, out=out)
+        result = c.compare([out])
+        self.assertEqual(result["groups"]["A"]["metrics"]["adherence"]["hit"], 1)
+        self.assertEqual(next(c.rows(out/"scored.jsonl"))["metrics"]["adherence"], [1,1])
+        self.assertEqual(set(result["scoring_hashes"]), set(SCORING_FILES))
+        self.assertEqual(result["hashes"]["scorers.py"], "a"*64)
+        b = self.batch("B", 1)
+        for paths in [[out, b], [b, out]]:
+            with self.assertRaisesRegex(ValueError, "scoring_hashes"):
+                c.compare(paths)
+        self.edit(b, "manifest", lambda m: m.update(scoring_hashes={"budget.py":"bad"}))
+        with self.assertRaisesRegex(ValueError, "scoring_hashes"):
+            c.compare([b])
+
     def test_baselines(self):
         a = self.batch("A")
         changes = [dict(git="other"), dict(dirty=True), dict(dirty=0), dict(mock_version="2"),

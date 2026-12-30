@@ -1,11 +1,14 @@
+import argparse
+import hashlib
 import json
-import sys
+import shutil
 from collections import defaultdict
 from pathlib import Path
 from scorers import score,usage
 
 
 TIMINGS=("sync_e2e_ms","first_llm_prepare_ms","post_persist_prepare_ms","extraction_wait_ms","llm_call_ms")
+SCORING_FILES = ("scorers.py", "budget.py", "analyze.py")
 
 
 def distribution(values):
@@ -24,8 +27,18 @@ def rates(metrics):
     return {k:dict(hit=h,total=n,rate=h/n if n else "N/A") for k,(h,n) in metrics.items()}
 
 
-def analyze(dest):
-    manifest=json.loads((dest/"manifest.json").read_text())
+def analyze(source, *, out=None):
+    manifest=json.loads((source/"manifest.json").read_text())
+    dest = source if out is None else out
+    if out is not None:
+        dest.mkdir(parents=True, exist_ok=False)
+        shutil.copyfile(source/"details.jsonl", dest/"details.jsonl")
+        manifest["rescored_from"] = str(source)
+    # hashes 是采集时的指纹，离线重评单独标记实际使用的评分代码。
+    manifest["scoring_hashes"] = {
+        name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+        for name in SCORING_FILES
+    }
     rows=[json.loads(line) for line in (dest/"details.jsonl").read_text().splitlines()]
     summary={}
     models=set()
@@ -111,4 +124,8 @@ def analyze(dest):
         raise SystemExit(1)
 
 if __name__=="__main__":
-    analyze(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--out", type=Path, help="离线重评到一个新目录，保留原批次")
+    args = parser.parse_args()
+    analyze(args.source, out=args.out)

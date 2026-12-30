@@ -2,10 +2,48 @@ import json
 import unittest
 from collections import Counter
 from common import cases
-from scorers import check,contexts,score,usage
+from scorers import check,contexts,matches,score,usage
 
 
 class Scores(unittest.TestCase):
+    def test_memory_variants_and_near_misses(self):
+        for rule, good, bad in [
+            ("300以内", "预算上限为 ３００ 元", "预算上限为1300元"),
+            ("450以内", "预算控制在450元以内", "行程450天以内"),
+            ("预算不超过400元", "400 元以内", "住宿费400元"),
+            ("300元", "费用，300.00 元", "预算1,300元"),
+            ("500元", "500 元预算", "总计1.500元"),
+            ("不用感叹号", "写作时不要使用感叹号", "写作时使用感叹号"),
+            ("不用表情", "始终不使用表情符号", "可以使用表情"),
+            ("用短标题不超过六字", "使用不超过 6 字的短标题", "标题不超过十六字"),
+            ("用短标题不超过六字", "标题要短，不超过六字", "标题要短。摘要不超过六字"),
+            ("包含交通和住宿", "列出住宿、交通安排", "列出交通，不安排住宿"),
+            ("骑车", "骑行游览", "全程不骑车"),
+        ]:
+            with self.subTest(rule=rule):
+                self.assertTrue(matches(rule, [{"content": good}]))
+                self.assertFalse(matches(rule, [{"content": bad}]))
+
+    def test_negation_is_local(self):
+        for rule, negative, positive in [
+            ("打车", "不安排打车方案", "返程建议打车"),
+            ("源码", "没有单独的“源码”小节", "附上源代码"),
+            ("骑车", "全程不骑车", "可选骑行"),
+        ]:
+            with self.subTest(rule=rule):
+                self.assertTrue(check(negative, {"must_not_contain": rule}))
+                self.assertFalse(check(negative, {"must_contain_all": [rule]}))
+                self.assertFalse(check(negative + "，" + positive, {"must_not_contain": rule}))
+                self.assertTrue(check(positive + "，" + negative, {"must_contain_all": [rule]}))
+
+    def test_markdown_title(self):
+        for title in ["# 容器", "**标题：** 云原生", "标题：**消息队列**"]:
+            self.assertTrue(check(title + "\n正文第一段", {"title_max_chars": 4}))
+        for title in ["**容器隔离**", "索引入门"]:
+            self.assertTrue(check(title + "\n\n正文第一段", {"title_max_chars": 4}))
+        self.assertFalse(check("# 消息队列概览\n## 概览", {"title_max_chars": 4}))
+        self.assertFalse(check("正文第一段。\n\n## 概览", {"title_max_chars": 4}))
+
     def test_checks(self):
         for k,v,good,bad in [
             ("must_contain_all",["交通","住宿"],"交通便利，住宿舒适","交通便利，交通快捷"),

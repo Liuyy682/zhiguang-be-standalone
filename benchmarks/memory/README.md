@@ -14,6 +14,18 @@ AGENT_MEMORY_CONFLICT_RESOLUTION_ENABLED=false AGENT_MEMORY_SCENE_ISOLATION_ENAB
 
 宿主机执行单测需要与容器依赖兼容的 Python 3.12，或本机安装 cryptography 和 PyMySQL。也可在准备后用 `docker compose run --rm runner python -m unittest discover -s tests -v`。容器评测默认自动准备当前工作树，容器评测支持在子命令后任意位置传 --rev <ref>，LOCAL 模式使用预构建包，不接受 --rev。jar 和 schema 从同一个归档提取。Git 脏状态默认包含未跟踪的评测源码，指定版本时表示归档本身。评测结束自动执行 docker compose down。LOCAL=1 仅用于已经单独启动各服务且完成构建的本地 Mock 调试，不会管理服务。--judge 仅接受 none。
 
+## 用原始记录离线重评
+
+只需 Python 3 和原批次的 `manifest.json`、`details.jsonl`。以下命令读取已保存的模型请求、回答和记忆快照，不启动服务，不需要密钥。每次指定一个不存在的输出目录。省略 `--out` 会原地更新评分结果。
+
+```bash
+./run.sh analyze .runtime/real-full/D --out results/重评示例/D
+```
+
+输出保留采集时的 `hashes`，另记来源 `rescored_from` 和本次评分代码 `scoring_hashes`。若原批次有工程或窗口错误，程序生成结果后仍返回 1。此时先核对 `summary.json` 和 `scored.jsonl` 中的失败项。严格的 `compare` 继续拒绝有错误的批次和混用评分版本的批次。
+
+离线重评不改变用例或模型输出。评分只支持有限的表达变体，不能判断任意语义等价。正向命中与禁止命中分开计算，同一次召回可以同时命中两类规则。
+
 ## 分组和构建复用
 
 |组|Settings.enabled|AGENT_MEMORY_CONFLICT_RESOLUTION_ENABLED|AGENT_MEMORY_SCENE_ISOLATION_ENABLED|提取协议|
@@ -65,6 +77,7 @@ results 下每批独立生成 manifest.json、details.jsonl、proxy.jsonl、scor
 1. 提取按原始 candidates 对逐轮规则计算命中率。误杀为已提取的期望规则在轮后未保留的比例，inferred_rejection_reason 仅为本地推断。A 的提取与误杀及无分母项均为 N/A。
 2. 逐轮持久化核对轮后活跃内容，禁止新增只查差集。存储主口径使用 before_query，after_query 的新增 ID 独立统计污染。
 3. 对 Query 决策的 user JSON 按 type 解析 memory_context，按规则统计首次、最终及所有决策的命中与禁止命中。字节数采用紧凑 UTF-8 JSON，缺失为零。
-4. 遵循率按最终回答逐例计算。至少四个有效文字或数字，禁止词检查完整回答，标题按独立“标题：”行，预算检查带单位或预算标记的金额。负例检查是否误体现禁止偏好。
+4. 匹配时统一全半角、空格和部分同义词，识别金额边界、标题长度约束和局部否定。每处提及单独检查，“不安排打车”不算推荐，后文另有“返程打车”仍算命中。正向与禁止规则共用匹配器。
+5. 遵循率按最终回答逐例计算。至少四个有效文字或数字，标题支持“标题：”、Markdown 一级标题及独占首段的简短标题。预算检查显式金额与区间，不能自动核算所有分项。保持原始对话历史，只有 `new_conversation=true` 的用例单独验证跨会话效果。
 
 分组下按类别汇总各项命中数与分母。耗时单位均为毫秒，报告均值及线性插值 P50、P95。sync_e2e_ms 为同步 HTTP 全程，first_llm_prepare_ms 从 Runner 发起到代理首次决策请求，包含初始召回。manifest 中用代理时钟和 Runner 往返时间给出 UTC 偏差区间。post_persist_prepare_ms 从 agent_run.created_at 到首次决策，不含 recallInitial。extraction_wait_ms 为同步返回到观测到任务终态，含轮询误差。llm_call_ms 为代理单次处理耗时。跨进程差值保留负数，均不表示首 Token 时间。缺失 usage 单列，真实零值保留，缓存率只对同时报告两项的请求取 cached_tokens 总和除以 prompt_tokens 总和。

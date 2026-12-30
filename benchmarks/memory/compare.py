@@ -8,7 +8,7 @@ from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 
-from analyze import TIMINGS, distribution
+from analyze import SCORING_FILES, TIMINGS, distribution
 from scorers import usage
 
 VERSION = "1.0"
@@ -77,6 +77,13 @@ def baseline(m, clean):
         check(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value), f"hashes {key}")
         hashes[key] = value
     result = dict(mode=mode, judge=m["parameters"]["judge"], git=m["git"], dirty=m["dirty"], hashes=hashes)
+    # 历史批次只有采集时的 scorers.py 指纹，禁止与新口径混合汇总。
+    scoring = m.get("scoring_hashes")
+    if "scoring_hashes" in m:
+        check(isinstance(scoring, dict) and set(scoring) == set(SCORING_FILES)
+              and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+                      for v in scoring.values()), "scoring_hashes")
+    result["scoring_hashes"] = scoring
     if mode == "mock":
         check(nonempty(m["mock_version"]), "mock_version")
         result["mock_version"] = m["mock_version"]
