@@ -84,7 +84,7 @@ class Scores(unittest.TestCase):
             if r["category"]=="scene_isolation_override":
                 self.assertIn(r["hard_checks"]["must_not_contain"],r["forbidden_recalled_rules"])
                 self.assertFalse(r["forbidden_active_before_query"])
-            self.assertEqual(r["new_conversation"],r["category"]=="cross_session_reuse")
+            self.assertEqual(r["new_conversation"],r["category"]!="ambiguous_followup")
             self.assertTrue(r["hard_checks"])
             self.assertTrue(r["turns"])
             for t in r["turns"]+[r["query"]]:

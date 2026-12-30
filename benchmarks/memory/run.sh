@@ -7,10 +7,11 @@ case "$cmd" in
   unit-test) exec python3 -m unittest discover -s tests -v ;;
   analyze) exec python3 analyze.py "$@" ;;
   compare) exec python3 compare.py "$@" ;;
+  judge) exec python3 judge.py "$@" ;;
   mock-smoke) set -- --cases cross_session_reuse1,preference_update3,preference_reversal1,scene_isolation_override1,negative_anti_pollution4,ambiguous_followup3 "$@" ;;
   mock-all) ;;
   real) : "${DEEPSEEK_API_KEY:?missing API key}" ;;
-  *) echo "mock-smoke | mock-all | real | compare DIR... | analyze DIR | unit-test"; exit 2 ;;
+  *) echo "mock-smoke | mock-all | real | compare DIR... | judge DIR... | analyze DIR | unit-test"; exit 2 ;;
 esac
 revision=()
 args=()

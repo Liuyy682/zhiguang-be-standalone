@@ -78,6 +78,16 @@ results 下每批独立生成 manifest.json、details.jsonl、proxy.jsonl、scor
 2. 逐轮持久化核对轮后活跃内容，禁止新增只查差集。存储主口径使用 before_query，after_query 的新增 ID 独立统计污染。
 3. 对 Query 决策的 user JSON 按 type 解析 memory_context，按规则统计首次、最终及所有决策的命中与禁止命中。字节数采用紧凑 UTF-8 JSON，缺失为零。
 4. 匹配时统一全半角、空格和部分同义词，识别金额边界、标题长度约束和局部否定。每处提及单独检查，“不安排打车”不算推荐，后文另有“返程打车”仍算命中。正向与禁止规则共用匹配器。
-5. 遵循率按最终回答逐例计算。至少四个有效文字或数字，标题支持“标题：”、Markdown 一级标题及独占首段的简短标题。预算检查显式金额与区间，不能自动核算所有分项。保持原始对话历史，只有 `new_conversation=true` 的用例单独验证跨会话效果。
+5. 遵循率按最终回答逐例计算。至少四个有效文字或数字，标题支持“标题：”、Markdown 一级标题及独占首段的简短标题。预算检查显式金额与区间，不能自动核算所有分项。除 `ambiguous_followup`（同会话 3 轮回退验证）外，其余 5 类 25 例均设为 `new_conversation=true` 跨会话查询。
+
+## 盲审 LLM 裁判（可选）
+
+需要用更强模型（默认 `deepseek-v4-pro`）做离线语义盲审时，可对已有 `scored.jsonl` 运行：
+
+```bash
+./run.sh judge results/批次A results/批次B results/批次C results/批次D --model deepseek-v4-pro --workers 4 --env-file .runtime/.env --out results/judge
+```
+
+裁判仅接收 `query`、`expected_rules`、`forbidden_rules`、`hard_checks` 与 `answer`，不包含组别与 `memory_context`，并输出 `judge_details.jsonl`、`judge_summary.json`、`judge_report.md`（与硬规则并列对比，不替代确定性回归）。
 
 分组下按类别汇总各项命中数与分母。耗时单位均为毫秒，报告均值及线性插值 P50、P95。sync_e2e_ms 为同步 HTTP 全程，first_llm_prepare_ms 从 Runner 发起到代理首次决策请求，包含初始召回。manifest 中用代理时钟和 Runner 往返时间给出 UTC 偏差区间。post_persist_prepare_ms 从 agent_run.created_at 到首次决策，不含 recallInitial。extraction_wait_ms 为同步返回到观测到任务终态，含轮询误差。llm_call_ms 为代理单次处理耗时。跨进程差值保留负数，均不表示首 Token 时间。缺失 usage 单列，真实零值保留，缓存率只对同时报告两项的请求取 cached_tokens 总和除以 prompt_tokens 总和。
