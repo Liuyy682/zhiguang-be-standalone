@@ -70,8 +70,13 @@ public class AgentMemoryExtractorClient {
             inputs 按 index 时间升序，后续 user_guidance 覆盖先前输入时仅输出最终有效结论。
             排除仅这次、这篇等临时要求、引用、转述、待改写材料、示例、假设、扮演、第三方、敏感信息、
             “不要记住”及无依据推断。新增用 ADD，替换用 SUPERSEDE，明确重申用 SKIP，后两者引用对应 ref。
-            单值键 BUDGET_LIMIT TRANSPORT_MODE CONTENT_STYLE TITLE_STYLE TONE_STYLE EMOJI_STYLE ANSWER_STYLE OUTPUT_FORMAT LOCATION
-            多值键 REQUIRED_SECTION FORBIDDEN_RULE TECH_STACK INTEREST_TOPIC LONG_TERM_GOAL PAST_EXPERIENCE，无合适键填 null。
+            单值键（同维度互斥、新值覆盖旧值，命中时优先于多值键和 null）：
+            BUDGET_LIMIT(预算上限) TRANSPORT_MODE(出行/交通方式) CONTENT_STYLE(内容侧重如案例/源码/原理/实战)
+            TITLE_STYLE(标题风格/字数) TONE_STYLE(语气/标点如感叹号) EMOJI_STYLE(表情使用)
+            ANSWER_STYLE(回答详略/风格) OUTPUT_FORMAT(输出排版格式如Markdown/表格/列表) LOCATION(常驻地/城市)。
+            多值键（可并存累积）：REQUIRED_SECTION(固定必含结构板块，不用于交通方式或内容侧重)
+            FORBIDDEN_RULE(其他通用禁令，语气/表情优先用对应单值键) TECH_STACK(技术栈)
+            INTEREST_TOPIC(兴趣主题) LONG_TERM_GOAL(长期目标) PAST_EXPERIENCE(过往经历)；均不适用填 null。
             category 限 USER_PREFERENCE USER_FACT CREATION_PREFERENCE PAST_EXPERIENCE LONG_TERM_GOAL。
             只输出严格 JSON {"operations":[{"action":"ADD|SUPERSEDE|SKIP","targetRef":"M1或null","memoryKey":"受控键或null","category":"...","content":"简短事实","evidence":"用户原话片段"}]}
             空值用 JSON null。最多5条，每条 content 最多200码点。无新增、更新或重申时输出 {"operations":[]}，普通查询不用 SKIP。
@@ -89,7 +94,8 @@ public class AgentMemoryExtractorClient {
 
     private static final String SCENE_SYSTEM = SYSTEM.replace("\"memoryKey\":", "\"sceneKey\":\"场景键或null\",\"memoryKey\":")
             + "sceneKey 仅限 GLOBAL / TRAVEL_GUIDE / TECH_ARTICLE / GENERAL_CREATION。仅替换同场景目标。"
-            + "优先依据证据所在输入的明确范围，否则继承 topicScene，再考虑唯一单值目标。多目标无法消歧时不输出操作。";
+            + "优先依据证据所在输入的明确范围，否则继承 topicScene，再考虑唯一单值目标。多目标无法消歧时不输出操作。"
+            + "同一维度的偏好在 GLOBAL 与具体场景下须保持相同的 memoryKey，以支持局部覆盖全局。";
 
     private List<Operation> extract(List<InputTurn> inputs, List<AgentMemoryService.ExistingMemoryRef> existingMemories,
                                     String topicScene, boolean scenes) {

@@ -154,4 +154,20 @@ class AgentMemoryTest {
         assertThat(client.extractWithConflictResolution(turns,rows,null))
                 .extracting(AgentMemoryExtractorClient.Operation::sceneKey).containsExactly("GLOBAL","TRAVEL_GUIDE");
     }
+
+    @Test void promptGuidanceForMemoryKeyAndScene() {
+        var captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        when(transport.completeWithin(captor.capture(), any())).thenReturn("{\"operations\":[]}");
+        var inputs = List.of(new AgentMemoryExtractorClient.InputTurn(1, "user_message", "测试"));
+        client.extractWithConflictResolution(inputs, List.of());
+        client.extractWithConflictResolution(inputs, List.of(), "TECH_ARTICLE");
+        var calls = captor.getAllValues();
+        var cPrompt = ((org.springframework.ai.deepseek.api.DeepSeekApi.ChatCompletionMessage) calls.get(0).getFirst()).content();
+        var dPrompt = ((org.springframework.ai.deepseek.api.DeepSeekApi.ChatCompletionMessage) calls.get(1).getFirst()).content();
+        assertThat(cPrompt).startsWith("仅从用户本人").doesNotContain("sceneKey")
+                .contains("TRANSPORT_MODE(出行/交通方式)", "CONTENT_STYLE(内容侧重如案例/源码/原理/实战)",
+                        "不用于交通方式或内容侧重", "语气/表情优先用对应单值键");
+        assertThat(dPrompt).startsWith("仅从用户本人").contains("sceneKey",
+                "同一维度的偏好在 GLOBAL 与具体场景下须保持相同的 memoryKey，以支持局部覆盖全局。");
+    }
 }
