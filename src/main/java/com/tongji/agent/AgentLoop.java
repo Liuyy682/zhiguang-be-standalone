@@ -220,7 +220,7 @@ public class AgentLoop {
                     ? repository.pendingGuidance(state.userId(), state.runId())
                     : state.run().drain();
             for (var guidance : pending) {
-                state.addHistoryEntry(new AgentModel.UserGuidance(guidance.message()));
+                state.addHistoryEntry(new AgentModel.UserGuidance(guidance.message(), guidance.createdAtEpochMs()));
             }
             if (state.mode() == AgentRunState.Mode.ASYNC) {
                 state.setAppliedGuidanceIds(pending.stream().map(AgentRunRegistry.Guidance::messageId).toList());

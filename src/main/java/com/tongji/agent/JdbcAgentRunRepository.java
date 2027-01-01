@@ -3,6 +3,7 @@ package com.tongji.agent;
 import com.tongji.agent.approval.AgentApprovalProperties;
 import com.tongji.agent.conversation.AgentConversationProperties;
 import com.tongji.agent.conversation.ConversationAnchor;
+import com.tongji.agent.memory.MemorySceneResolver;
 import com.tongji.agent.conversation.ConversationBusyException;
 import com.tongji.agent.conversation.ConversationNotFoundException;
 import com.tongji.agent.conversation.TopicShiftDetector;
@@ -165,10 +166,21 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
 
     @Override
     public void create(AgentRunState state) {
-        if (memories != null) state.memorySnapshot(memories.recallInitial(state.userId(), state.message(),
-                state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT));
+        boolean readOnly = state.triggerSource() != AgentRunState.TriggerSource.USER_CHAT;
+        if (memories != null && state.conversationId() == null)
+            state.memorySnapshot(memories.recallInitial(state.userId(), state.message(), readOnly));
         transaction.executeWithoutResult(tx -> {
-            if (state.conversationId() != null) acquire(state);
+            if (state.conversationId() != null) {
+                acquire(state);
+                if (memories != null) {
+                    var a = state.conversationAnchor();
+                    var turns = MemorySceneResolver.recentTurns(jdbc, state.userId(), state.conversationId().toString(),
+                            a.topicBoundarySeq(), a.anchorSeq(), a.topicShifted());
+                    state.memorySnapshot(turns.isEmpty()
+                            ? memories.recallInitial(state.userId(), state.message(), readOnly)
+                            : memories.recallInitial(state.userId(), state.message(), turns, readOnly));
+                }
+            }
             jdbc.update("""
                         INSERT INTO agent_run
                             (user_id, run_id, status, message, checkpoint_json, decision_count, answer,
@@ -617,11 +629,14 @@ public class JdbcAgentRunRepository implements AgentRunRepository {
     @Override
     public List<AgentRunRegistry.Guidance> pendingGuidance(long userId, UUID runId) {
         return jdbc.query("""
-                        SELECT message_id, message FROM agent_guidance
+                        SELECT message_id, message, created_at FROM agent_guidance
                         WHERE user_id = ? AND run_id = ? AND applied_at IS NULL ORDER BY id
                         """,
-                (rs, rowNum) -> new AgentRunRegistry.Guidance(UUID.fromString(rs.getString("message_id")),
-                        rs.getString("message")), userId, runId.toString());
+                (rs, rowNum) -> {
+                    Timestamp ts = rs.getTimestamp("created_at");
+                    return new AgentRunRegistry.Guidance(UUID.fromString(rs.getString("message_id")),
+                            rs.getString("message"), ts == null ? null : ts.getTime());
+                }, userId, runId.toString());
     }
 
     @Override

@@ -206,6 +206,8 @@ class ProactiveRunTest {
         var row = mock(ResultSet.class);
         when(row.getString("memory_id")).thenReturn(id.toString());
         when(row.getString("status")).thenReturn("ACTIVE");
+        when(row.getString("scene_key")).thenReturn("GLOBAL");
+        when(row.getString("source_type")).thenReturn("AUTO");
         when(row.getString("category")).thenReturn("USER_PREFERENCE");
         when(row.getString("content")).thenReturn("已撤销");
         when(row.getInt("version")).thenReturn(1);

@@ -113,4 +113,11 @@ class ContextProjectorTest {
                 new OutputContract(Mode.ACTION_OR_FINAL))
                 .catalog(ToolCatalog.of(List.of(new ToolDefinition("read_post", "读取", List.of())))).build();
     }
+
+    @Test void sceneOnlyOnLocalEntries() {
+        var json = projector.memoryJson(List.of(new MemoryEntry("USER_FACT","旧"),
+                new MemoryEntry("USER_FACT","新","TECH_ARTICLE")));
+        assertThat(json.at("/memories/0").has("sceneKey")).isFalse();
+        assertThat(json.at("/memories/1/sceneKey").asText()).isEqualTo("TECH_ARTICLE");
+    }
 }

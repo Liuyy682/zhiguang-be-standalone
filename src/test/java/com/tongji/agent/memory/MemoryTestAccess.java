@@ -62,4 +62,19 @@ public final class MemoryTestAccess {
     public static void delete(AgentMemoryService service, long user, UUID id) {
         service.delete(user, id);
     }
+
+    public static AgentMemoryService.ApplyResult applyDecision(AgentMemoryService service, long user,
+                                                               AgentMemoryService.DecisionInput input) {
+        return service.applyDecision(user, input);
+    }
+
+    public static java.util.List<String> selected(AgentMemoryService service, long user, String input) {
+        return service.selectForExtraction(user, java.util.List.of(input)).stream()
+                .map(AgentMemoryService.ExistingMemoryRef::content).toList();
+    }
+
+    public static void verifyNoSelection(AgentMemoryService service) {
+        verify(service, never()).selectForExtraction(anyLong(), anyList());
+        verify(service, never()).selectForExtraction(anyLong(), anyList(), nullable(String.class));
+    }
 }
